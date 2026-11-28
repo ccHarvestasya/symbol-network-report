@@ -4,6 +4,7 @@
 import argparse
 import base64
 import json
+import hashlib
 import re
 import subprocess
 import urllib.request
@@ -34,6 +35,10 @@ def hash32(value):
     require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value),
             "invalid REST hash/seed")
     return bytes.fromhex(value)
+
+
+def checkpoint_fingerprint(chain_id, height, block_hash):
+    return hashlib.sha256(chain_id + height.to_bytes(8, "big") + block_hash).hexdigest()
 
 
 def bson_number(value, kind, maximum):
@@ -88,6 +93,9 @@ const result = {
          "block.finalizationPoint": 1, "block.hash": 1},
         "block.finalizationEpoch_-1_block.finalizationPoint_-1")
 };
+if (anchor.checkpointHeight !== null) {
+    result.checkpoint = block("CHECKPOINT", anchor.checkpointHeight);
+}
 print(JSON.stringify(EJSON.serialize(result, {relaxed: false})));
 """
 
@@ -105,7 +113,7 @@ def mongo_failure_reason(result):
     if "is not running" in lower and "container" in lower:
         return "Docker container not running"
     for code in ("EXPLAIN_FAILED", "UNEXPECTED_PLAN", "FIND_FAILED", "MISSING", "DUPLICATE"):
-        for label in ("NEMESIS", "FINALIZED_BLOCK", "FINALIZED_RECORD"):
+        for label in ("NEMESIS", "FINALIZED_BLOCK", "FINALIZED_RECORD", "CHECKPOINT"):
             marker = "SNR_" + code + "_" + label
             if re.search(r"\b" + marker + r"\b", diagnostic):
                 return marker
@@ -120,6 +128,8 @@ def main():
     connection = parser.add_mutually_exclusive_group(required=True)
     connection.add_argument("--mongo-container")
     connection.add_argument("--mongo-port", type=int, choices=[27018])
+    parser.add_argument("--fingerprints", action="store_true")
+    parser.add_argument("--checkpoint-height", type=int)
     args = parser.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
     if args.mongo_container is not None:
@@ -160,7 +170,13 @@ def main():
 
     nemesis_hash = rest_block(1)
     require(rest_block(height) == final_hash, "REST finalized hash mismatch")
-    anchor = json.dumps({"height": str(height), "epoch": epoch, "point": point})
+    checkpoint_hash = None
+    if args.checkpoint_height is not None:
+        require(args.fingerprints, "checkpoint requires fingerprints")
+        require(1 <= args.checkpoint_height <= height, "checkpoint above finalized height")
+        checkpoint_hash = rest_block(args.checkpoint_height)
+    anchor = json.dumps({"height": str(height), "epoch": epoch, "point": point,
+                         "checkpointHeight": str(args.checkpoint_height) if checkpoint_hash is not None else None})
     prefix = ["docker", "exec", args.mongo_container] if args.mongo_container else []
     mongo_port = 27017 if args.mongo_container else args.mongo_port
     result = subprocess.run(
@@ -192,7 +208,7 @@ def main():
             "finalized record point mismatch")
     require(bson_hash(record["hash"]) == final_hash, "finalized record hash mismatch")
 
-    print(json.dumps({
+    output = {
         "networkIdentifier": net,
         "generationHashSeedMatch": True,
         "nemesisBlockMatch": True,
@@ -204,7 +220,21 @@ def main():
         "mongoFinalizedRecordMatch": True,
         "hashLengthBytes": 32,
         "result": "pass"
-    }, indent=2))
+    }
+    if args.fingerprints:
+        chain_id = hashlib.sha256(bytes([net]) + seed + nemesis_hash).digest()
+        output["chainId"] = chain_id.hex()
+        output["anchorFingerprint"] = checkpoint_fingerprint(chain_id, height, final_hash)
+        if checkpoint_hash is not None:
+            doc = data["checkpoint"]
+            require(bson_number(doc["block"]["height"], "$numberLong", 2**63 - 1) == args.checkpoint_height,
+                    "checkpoint height mismatch")
+            require(bson_number(doc["block"]["network"], "$numberInt", 255) == net,
+                    "checkpoint network mismatch")
+            require(bson_hash(doc["meta"]["hash"]) == checkpoint_hash, "checkpoint hash mismatch")
+            output["checkpointHeight"] = str(args.checkpoint_height)
+            output["checkpointFingerprint"] = checkpoint_fingerprint(chain_id, args.checkpoint_height, checkpoint_hash)
+    print(json.dumps(output, indent=2))
 
 
 if __name__ == "__main__":
