@@ -1,0 +1,308 @@
+"""Explicit integration test against a disposable local Docker MongoDB only.
+
+Never accepts a MongoDB URI, host, port, container name, or production credentials.
+Requires an already-present official mongo:7.0.45 image and local Docker access.
+"""
+
+import json
+import secrets
+import subprocess
+import time
+from contextlib import contextmanager
+
+from bson import Int64, ObjectId
+from pymongo import MongoClient
+from pymongo.errors import OperationFailure, PyMongoError
+
+from symbol_network_report.models import NORMAL_BLOCK, TESTNET
+from symbol_network_report.mongo_reads import MongoReadError, _MongoReader
+
+IMAGE = "mongo:7.0.45"
+DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+HASH = b"h" * 32
+KEY = b"k" * 32
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def docker(*args, timeout=20):
+    return subprocess.run(
+        [*DOCKER, *args],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=timeout,
+    ).stdout.strip()
+
+
+@contextmanager
+def isolated_server():
+    token = secrets.token_hex(16)
+    name = f"snr-isolated-{token}"
+    password = secrets.token_hex(32)
+    container_id = None
+    try:
+        # No image pulls, bind mounts, existing volumes, or host networking.
+        docker("image", "inspect", IMAGE)
+        container_id = docker(
+            "run",
+            "--detach",
+            "--rm",
+            "--pull=never",
+            "--name",
+            name,
+            "--label",
+            f"snr.isolated={token}",
+            "--publish",
+            "127.0.0.1::27017",
+            "--memory=1g",
+            "--cpus=1",
+            "--tmpfs",
+            "/data/db:rw,size=256m",
+            "--tmpfs",
+            "/data/configdb:rw,size=64m",
+            "--env",
+            "MONGO_INITDB_ROOT_USERNAME=snr_fixture_admin",
+            "--env",
+            f"MONGO_INITDB_ROOT_PASSWORD={password}",
+            IMAGE,
+            "--wiredTigerCacheSizeGB",
+            "0.25",
+            timeout=45,
+        )
+        record = json.loads(docker("inspect", container_id))[0]
+        require(record["Id"] == container_id, "container identity mismatch")
+        require(record["Config"]["Labels"].get("snr.isolated") == token, "label mismatch")
+        require(record["HostConfig"]["NetworkMode"] != "host", "host networking forbidden")
+        require(not record["HostConfig"].get("Binds"), "bind mounts forbidden")
+        require(
+            all(mount["Type"] == "tmpfs" for mount in record["Mounts"]),
+            "persistent mounts forbidden",
+        )
+        ports = record["NetworkSettings"]["Ports"]["27017/tcp"]
+        require(len(ports) == 1 and ports[0]["HostIp"] == "127.0.0.1", "unsafe binding")
+        port = int(ports[0]["HostPort"])
+        require(1024 <= port <= 65535, "invalid allocated port")
+        with MongoClient(
+            host="127.0.0.1",
+            port=port,
+            username="snr_fixture_admin",
+            password=password,
+            authSource="admin",
+            directConnection=True,
+            serverSelectionTimeoutMS=1000,
+            connectTimeoutMS=1000,
+            socketTimeoutMS=5000,
+        ) as admin:
+            deadline = time.monotonic() + 90
+            while True:
+                try:
+                    admin.admin.command("ping")
+                    break
+                except PyMongoError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("isolated server readiness failed") from None
+                    time.sleep(1)
+            require(admin.server_info()["version"] == "7.0.45", "fixture version mismatch")
+            # The random root credential exists only in this newly created container.
+            yield admin, port
+    finally:
+        # Never remove a container by a user-provided or reused name.
+        if container_id:
+            try:
+                current = json.loads(docker("inspect", container_id))[0]
+            except subprocess.CalledProcessError:
+                current = None
+            if current is not None:
+                require(current["Config"]["Labels"].get("snr.isolated") == token, "cleanup mismatch")
+                docker("rm", "-f", container_id)
+
+
+def block(height):
+    return {
+        "block": {
+            "height": Int64(height),
+            "timestamp": Int64(height * 30000),
+            "difficulty": Int64(100),
+            "previousBlockHash": b"p" * 32,
+            "network": TESTNET,
+            "type": NORMAL_BLOCK,
+            "version": 1,
+            "signerPublicKey": KEY,
+            "beneficiaryAddress": b"a" * 24,
+            "feeMultiplier": 100,
+            "size": 376,
+        },
+        "meta": {
+            "hash": height.to_bytes(32, "big"),
+            "transactionsCount": 0,
+            "totalTransactionsCount": 0,
+            "totalFee": Int64(0),
+        },
+    }
+
+
+def seed(admin):
+    db = admin["catapult"]
+    db.blocks.create_index([("block.height", -1)], unique=True)
+    db.blocks.create_index([("block.timestamp", -1)], unique=True)
+    db.transactions.create_index([("meta.height", -1)])
+    db.finalizedBlocks.create_index(
+        [("block.finalizationEpoch", -1), ("block.finalizationPoint", -1)], unique=True
+    )
+    blocks = [block(height) for height in range(2, 602)]
+    blocks[0]["meta"].update(transactionsCount=1, totalTransactionsCount=2, totalFee=Int64(48000))
+    blocks[0]["block"]["size"] = 856
+    db.blocks.insert_many(blocks)
+    parent_id = ObjectId()
+    db.transactions.insert_many(
+        [
+            {
+                "_id": parent_id,
+                "meta": {"height": Int64(2), "index": 0, "hash": HASH},
+                "transaction": {
+                    "type": 0x4141,
+                    "version": 2,
+                    "network": TESTNET,
+                    "signerPublicKey": KEY,
+                    "size": 480,
+                    "maxFee": Int64(48000),
+                    "cosignatures": [{"signerPublicKey": KEY}],
+                },
+            },
+            {
+                "meta": {
+                    "height": Int64(2),
+                    "index": 0,
+                    "aggregateId": parent_id,
+                    "aggregateHash": HASH,
+                },
+                "transaction": {
+                    "type": 0x4154,
+                    "version": 1,
+                    "network": TESTNET,
+                    "signerPublicKey": KEY,
+                },
+            },
+            *[
+                {
+                    "meta": {"height": Int64(height), "index": 0, "hash": height.to_bytes(32, "big")},
+                    "transaction": {
+                        "type": 0x4154,
+                        "version": 1,
+                        "network": TESTNET,
+                        "signerPublicKey": KEY,
+                        "size": 160,
+                        "maxFee": Int64(16000),
+                    },
+                }
+                for height in range(10, 602)
+            ],
+        ]
+    )
+    db.finalizedBlocks.insert_many(
+        [
+            {
+                "block": {
+                    "height": Int64(epoch + 1),
+                    "finalizationEpoch": epoch,
+                    "finalizationPoint": 1,
+                    "hash": (epoch + 1).to_bytes(32, "big"),
+                }
+            }
+            for epoch in range(1, 601)
+        ]
+    )
+    db.create_collection("isolation_canary")
+    # A collection-scoped role, not a database-wide read grant.
+    db.command(
+        "createRole",
+        "snr_fixture_reader",
+        privileges=[
+            {
+                "resource": {"db": "catapult", "collection": name},
+                "actions": ["find"],
+            }
+            for name in ("blocks", "transactions", "finalizedBlocks")
+        ],
+        roles=[],
+    )
+    password = secrets.token_hex(32)
+    db.command(
+        "createUser",
+        "snr_fixture_user",
+        pwd=password,
+        roles=[{"role": "snr_fixture_reader", "db": "catapult"}],
+    )
+    return password
+
+
+def denied(operation):
+    try:
+        operation()
+    except OperationFailure as exc:
+        require(exc.code == 13, "expected authorization rejection")
+    else:
+        raise RuntimeError("unexpected permission grant")
+
+
+def verify(admin, port):
+    password = seed(admin)
+    with MongoClient(
+        host="127.0.0.1",
+        port=port,
+        username="snr_fixture_user",
+        password=password,
+        authSource="catapult",
+        directConnection=True,
+        retryReads=False,
+        retryWrites=False,
+        serverSelectionTimeoutMS=5000,
+        connectTimeoutMS=5000,
+        socketTimeoutMS=30000,
+    ) as client:
+        db = client["catapult"]
+        reader = _MongoReader(db, TESTNET)
+        require(reader.block_identity(2).block_hash == (2).to_bytes(32, "big"), "identity")
+        require([row.height for row in reader.blocks(2, 4)] == [2, 3, 4], "block range")
+        top, embedded = reader.transactions(2, 4)
+        require(len(top) == len(embedded) == 1, "transaction count")
+        require(top[0].cosigners == (KEY,), "cosigner projection")
+        require(embedded[0].aggregate_hash == top[0].transaction_hash, "aggregate parent")
+        require(reader.finalized_round(1, 1).height == 2, "finalization")
+        require(reader.first_at_or_after(90000).height == 3, "start boundary")
+        require(reader.last_before(90000).height == 2, "end boundary")
+        require(reader.transactions(3, 4) == ((), ()), "empty transaction range")
+        # Explicitly denied operations only in this disposable authenticated fixture.
+        denied(lambda: db.blocks.insert_one({"fixture_canary": True}))
+        denied(lambda: db.blocks.create_index("fixture_canary"))
+        denied(lambda: db.isolation_canary.find_one({}))
+        denied(lambda: client["admin"].command({"listDatabases": 1, "authorizedDatabases": False}))
+        require(admin["catapult"].blocks.count_documents({"fixture_canary": True}) == 0, "write")
+        # Remove an index only from the disposable fixture; read must fail closed.
+        admin["catapult"].blocks.drop_index("block.height_-1")
+        try:
+            reader.block_identity(2)
+        except MongoReadError:
+            pass
+        else:
+            raise RuntimeError("unsafe plan accepted")
+
+
+def main():
+    try:
+        with isolated_server() as (admin, port):
+            verify(admin, port)
+    except RuntimeError, OSError, ValueError, PyMongoError, subprocess.SubprocessError:
+        # No raw exception, command line, credentials, or server response.
+        print("isolated MongoDB: FAIL (fixture startup, assertion, or cleanup)")
+        return 1
+    print("isolated MongoDB: PASS (fixed reads, projection, authorization, plan rejection)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
