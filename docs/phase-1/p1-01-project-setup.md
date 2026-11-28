@@ -39,3 +39,9 @@ CLIはhelp/versionのみ。無引数でhelpを表示し、未実装コマンド�
 ## 4. 現時点の検証状況
 
 作業環境はPython 3.13.5 / uv 0.10.0、mise未導入。外部レジストリへの接続不可、対象Pythonと依存キャッシュ不足のため、uv.lock生成・固定環境へのインストール・対象版テスト・OS互換性確認は未実施。ロックを捏造せずP1-01の完了を保留する。実機での初回ロック生成と検証結果が必要。ノード接続・本番変更は行っていない。
+
+### 暫定スモーク試験（対象環境外）
+
+コミット済みCLIとtest_cli.pyの内容を一時ディレクトリへ転記し、配布メタデータだけをテスト用に配置して、Python 3.13.5 / pytest 9.0.2で `PYTHONPATH=src PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests/test_cli.py` を実行。4 passed (0.02s)。help、version、無引数、未知コマンド拒否のロジックのみ確認した。正式なパッケージインストールやエントリーポイントの検証ではない。
+
+`UV_PYTHON_DOWNLOADS=never uv python find 3.12.16` は対象インタープリター未導入のため失敗。正式なlock生成・Ruff・test_runtime.py・miseタスク・Ubuntu 24.04/26.04の確認は引き続き未完了。暫定スモーク試験をもってP1-01合格としない。
