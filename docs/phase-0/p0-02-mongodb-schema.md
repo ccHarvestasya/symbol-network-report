@@ -1,6 +1,6 @@
 # P0-02 — MongoDB実スキーマ・インデックス調査
 
-- 状態: Testnet主要3コレクションの初回限定構造確認済み / P0-03へ移行可能（残検証あり）
+- 状態: Testnet主要構造確認済み / Mainnetコレクション・索引一致、実行計画・BSON型確認待ち
 - 前提: [基本設計](../basic-design.md) 3-2、3-6、10-1、[P0-01](p0-01-environment.md)
 - Testnetから開始。Mainnetは独立して検証する。
 
@@ -411,3 +411,13 @@ printjson({sampleCount: rows.length, shapes:
 基本設計3-2/3-7のモデル分離と親子識別方針を維持。Embeddedのsize/maxFee欠損は構造上正常な候補でありトップレベルにのみ要求する。meta.aggregateIdは存在と型の両方を検証し、親の_id/Hash/Height/typeと内部indexの整合を確認する。Cosignature配列の要素型・空配列や省略条件、typeCodeの正式な対応名/対象版意味、親子の値の一致、サイズと手数料の意味、値域・バイナリ長、完全性・負荷は後続検証とする。
 
 Testnetの初回8調査項目（接続、DB名、コレクション、索引、計画、blocks/transactions/finalizedBlocksの代表BSON型）は確認済み。これは対象版の全面的な対応プロファイル確定やP0-02全ネットワーク完了を意味しない。P0-03のREST/DB同一チェーン・確定確認へ進み、その後P0-04/05で追加サンプルと整合性・値域を確認する。Mainnetの同等調査とReport実行ユーザーの直接接続は未実施。
+
+## 12. Mainnet P0-02-1〜3 コレクション・既存索引実測（2026-11-28）
+
+運用者提供結果。候補OSユーザーから確認済みMainnetのloopbackへ無資格情報で接続し、固定catapultに対するlistCollections/listIndexesが成功した。両カーソルの終了確認を通過。認証設定自体は未照合であり書込拒否の証明ではない（P0-01 13節）。コレクション20件は5節のTestnet一覧と全件一致。主要索引blocks 7、transactions 12、finalizedBlocks 4の合計23件は、5節の定義と名前・キー順・明示unique・partial条件が一致。partialはtransactionsの5件のみで条件はすべて対象フィールドのexists:true。Mainnetではsparse/hiddenはいずれもfalse。_id_のunique:falseは明示属性を真偽値変換した出力であり、_id索引の暗黙一意性を否定しない。v等の今回未出力属性は比較対象外。Testnet側の既存記録でsparse/hiddenの明示比較が不足する場合も全面互換を主張しない。
+
+索引追加は不要。Height・timestamp・finalizationの取得候補は維持し、共通アダプター候補とする。実データ型、計画、プロトコル照合、確定境界、負荷は独立に確認する。
+
+### Mainnet P0-02-4〜7 次の限定型調査
+
+前回REST確定Height5991920以下に限定する。blocksは5991911〜5991920の10件、transactionsは確定Height以下の最新30文書（親子完全性や実件数の検証ではない）、finalizedBlocksは確定Height以下の最新1件。8/10節のサーバー側$type投影方式を再利用し、タイプコードのみ追加で取得する。各findの前に同一形状queryPlannerを確認し、期待索引以外、COLLSCAN/SORT、multikeyの想定外使用、計画不明は停止。追加でTx Height範囲と日時境界のqueryPlannerを確認する。日時境界のtimestampは形状確認用の仮値（100000000000）であり日時への対応は主張しない。生文書・鍵・Hash・主体IDは出力しない。通常/Importance/Aggregate/Embedded等の不足は未確認として扱う。統計用の値取得と完全性照合はP0-03以降。基本設計・調査コード変更なし。
