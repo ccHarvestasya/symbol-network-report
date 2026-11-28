@@ -1,4 +1,4 @@
-"""Bundled candidate profile contracts; no user-controlled registry or live authorization."""
+"""Bundled profile contracts; the schema pins which exact profiles may be enabled."""
 
 import json
 from dataclasses import dataclass

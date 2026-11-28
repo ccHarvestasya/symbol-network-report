@@ -17,13 +17,21 @@ def test_bundled_profile_schema(source: str) -> None:
     profile = next(item for item in list_profiles() if item.source == source)
     assert profile.profile_id == document["profile_id"]
     assert profile.supported_versions == tuple(document["supported_versions"])
-    assert not profile.runtime_enabled
+    assert profile.runtime_enabled is (source != "nodewatch")
 
 
 @pytest.mark.parametrize(
     ("key", "value"),
     [
-        ("runtime_enabled", True),
+        ("runtime_enabled", 1),
+        ("runtime_enabled", "true"),
+        ("profile_id", "mongodb-other"),
+        ("profile_version", "3"),
+        ("supported_versions", ["catapult:1.0.3.11", "mongodb:7.0.46"]),
+        ("supported_versions", ["catapult:1.0.3.11"]),
+        ("supported_versions", ["mongodb:7.0.45", "catapult:1.0.3.11"]),
+        ("source", "symbol-rest"),
+        ("source", "nodewatch"),
         ("verified_at", "2026-02-30"),
         ("model_version", "2"),
         ("supported_versions", []),
@@ -37,6 +45,42 @@ def test_invalid_metadata_rejected(key: str, value: object) -> None:
     with pytest.raises(ProfileError) as exc:
         validate_profile_document(document)
     assert "secret-value" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("profile_id", "symbol-rest-2.5.3"),
+        ("profile_version", "3"),
+        ("supported_versions", ["rest:2.5.3"]),
+        ("supported_versions", ["rest:2.5.2", "rest:2.5.3"]),
+        ("source", "mongodb"),
+        ("source", "nodewatch"),
+    ],
+)
+def test_enabled_rest_profile_is_pinned(key: str, value: object) -> None:
+    document = load_profile_document("symbol-rest")
+    document[key] = value
+    with pytest.raises(ProfileError):
+        validate_profile_document(document)
+
+
+def test_nodewatch_cannot_be_enabled() -> None:
+    document = load_profile_document("nodewatch")
+    validate_profile_document(document)
+    document["runtime_enabled"] = True
+    with pytest.raises(ProfileError):
+        validate_profile_document(document)
+
+
+@pytest.mark.parametrize("source", ["mongodb", "symbol-rest"])
+def test_profiles_can_be_withdrawn_but_not_left_unstated(source: str) -> None:
+    document = load_profile_document(source)
+    document["runtime_enabled"] = False
+    validate_profile_document(document)
+    del document["runtime_enabled"]
+    with pytest.raises(ProfileError):
+        validate_profile_document(document)
 
 
 def test_duplicate_required_optional_rejected() -> None:

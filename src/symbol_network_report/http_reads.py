@@ -1,4 +1,4 @@
-"""Fixed HTTP reads; production factories remain blocked by candidate profiles."""
+"""Fixed HTTP reads; production factories require an enabled profile."""
 
 import json
 from collections.abc import Callable, Iterator

@@ -7,7 +7,7 @@
   ],
   "model_version": "1",
   "verified_at": "2026-11-28",
-  "runtime_enabled": false,
+  "runtime_enabled": true,
   "operations": {
     "chain_info": {
       "status": "implemented",

@@ -36,7 +36,7 @@
       "format": "date"
     },
     "runtime_enabled": {
-      "const": false
+      "type": "boolean"
     },
     "operations": {
       "type": "object",
@@ -59,6 +59,54 @@
     "runtime_enabled",
     "operations"
   ],
+  "if": {
+    "properties": {
+      "runtime_enabled": {
+        "const": true
+      }
+    }
+  },
+  "then": {
+    "anyOf": [
+      {
+        "properties": {
+          "profile_id": {
+            "const": "mongodb-catapult-1.0.3.11-mongo7"
+          },
+          "profile_version": {
+            "const": "2"
+          },
+          "source": {
+            "const": "mongodb"
+          },
+          "supported_versions": {
+            "const": [
+              "catapult:1.0.3.11",
+              "mongodb:7.0.45"
+            ]
+          }
+        }
+      },
+      {
+        "properties": {
+          "profile_id": {
+            "const": "symbol-rest-2.5.2"
+          },
+          "profile_version": {
+            "const": "2"
+          },
+          "source": {
+            "const": "symbol-rest"
+          },
+          "supported_versions": {
+            "const": [
+              "rest:2.5.2"
+            ]
+          }
+        }
+      }
+    ]
+  },
   "$defs": {
     "field": {
       "type": "object",

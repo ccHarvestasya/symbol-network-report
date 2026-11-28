@@ -240,7 +240,6 @@ def test_driver_failure_hides_credentials(
     simulated.proof.write_text(proof)
     monkeypatch.setenv("SNR_T_USER", SECRET + "-user")
     monkeypatch.setenv("SNR_T_PASS", SECRET + "-pass")
-    monkeypatch.setattr("symbol_network_report.mongo_reads.require_runtime_profile", lambda *_: 0)
     monkeypatch.setattr("symbol_network_report.cli.open_mongo", open_mongo)
     rest = simulated.chain.rest()
     monkeypatch.setattr("symbol_network_report.cli.open_rest", lambda *_a, **_k: nullcontext(rest))
@@ -264,7 +263,6 @@ CHILD = """
             time.sleep(60)
 
     chain.before_find = block
-    cli.require_runtime_profile = lambda *_a: None
     cli.check_start = cli.check_capacity = lambda _p: None
     cli.open_rest = lambda *_a, **_k: nullcontext(chain.rest())
     cli.open_mongo = lambda *_a, **_k: nullcontext(chain.mongo())

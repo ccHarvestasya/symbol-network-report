@@ -1,4 +1,4 @@
-"""Fixed MongoDB read boundary; no live factory until profiles are approved."""
+"""Fixed MongoDB read boundary; the factory requires an enabled profile."""
 
 import os
 import re

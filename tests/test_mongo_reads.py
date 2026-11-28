@@ -1,7 +1,7 @@
 """Fixed MongoDB command boundary tested with an isolated fake database."""
 
 from contextlib import nullcontext
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from bson import Int64
@@ -194,25 +194,53 @@ def test_connection_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _client_options(auth)["authSource"] == "catapult"
 
 
-def test_unapproved_factory_never_constructs_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    factory = Mock(side_effect=AssertionError("unexpected client"))
-    monkeypatch.setattr("symbol_network_report.mongo_reads.MongoClient", factory)
-    config = NetworkConfig(
+def factory_config(*, enabled: bool = True) -> NetworkConfig:
+    return NetworkConfig(
         "testnet",
-        True,
+        enabled,
         MongoConfig("127.0.0.1", 27017, "none", False),
         RestConfig("127.0.0.1", 3000, False),
     )
-    with (
-        pytest.raises(ProfileError),
-        open_mongo(
-            config,
-            profile_id="mongodb-catapult-1.0.3.11-mongo7",
-            versions=("catapult:1.0.3.11", "mongodb:7.0.45"),
-        ),
-    ):
+
+
+PROFILE = "mongodb-catapult-1.0.3.11-mongo7"
+VERSIONS = ("catapult:1.0.3.11", "mongodb:7.0.45")
+
+
+@pytest.mark.parametrize(
+    ("enabled", "profile", "versions", "error"),
+    [
+        (False, PROFILE, VERSIONS, MongoReadError),
+        (True, PROFILE, ("catapult:1.0.3.11", "mongodb:7.0.46"), ProfileError),
+        (True, PROFILE, (), ProfileError),
+        (True, "mongodb-other", VERSIONS, ProfileError),
+        (True, "symbol-rest-2.5.2", ("rest:2.5.2",), ProfileError),
+    ],
+)
+def test_refused_factory_never_constructs_client(
+    enabled: bool,
+    profile: str,
+    versions: tuple[str, ...],
+    error: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = Mock(side_effect=AssertionError("unexpected client"))
+    monkeypatch.setattr("symbol_network_report.mongo_reads.MongoClient", factory)
+    config = factory_config(enabled=enabled)
+    with pytest.raises(error), open_mongo(config, profile_id=profile, versions=versions):
         pytest.fail("unexpected reader")
     factory.assert_not_called()
+
+
+def test_enabled_factory_uses_fixed_options_and_closes(monkeypatch: pytest.MonkeyPatch) -> None:
+    factory = MagicMock()
+    monkeypatch.setattr("symbol_network_report.mongo_reads.MongoClient", factory)
+    config = factory_config()
+    with open_mongo(config, profile_id=PROFILE, versions=VERSIONS):
+        factory.assert_called_once_with(**_client_options(config.mongo))
+        factory.return_value.close.assert_not_called()
+    factory.return_value.__getitem__.assert_called_once_with("catapult")
+    factory.return_value.close.assert_called_once_with()
 
 
 def test_server_version(database) -> None:

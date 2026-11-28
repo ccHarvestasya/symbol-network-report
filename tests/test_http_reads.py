@@ -141,7 +141,7 @@ def test_disabled_and_unapproved_factories(monkeypatch: pytest.MonkeyPatch) -> N
         pytest.fail("unexpected reader")
     with (
         pytest.raises(ProfileError),
-        open_rest(config(), profile_id="symbol-rest-2.5.2", versions=("rest:2.5.2",)),
+        open_rest(config(), profile_id="symbol-rest-2.5.2", versions=("rest:2.5.3",)),
     ):
         pytest.fail("unexpected reader")
     with (
@@ -153,6 +153,14 @@ def test_disabled_and_unapproved_factories(monkeypatch: pytest.MonkeyPatch) -> N
         ),
     ):
         pytest.fail("unexpected reader")
+
+
+def test_enabled_rest_factory(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = httpx.Client()
+    monkeypatch.setattr("symbol_network_report.http_reads._client", lambda: client)
+    with open_rest(config(), profile_id="symbol-rest-2.5.2", versions=("rest:2.5.2",)):
+        assert not client.is_closed
+    assert client.is_closed
 
 
 def test_rest_origin_validation() -> None:
