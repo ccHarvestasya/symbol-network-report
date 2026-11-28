@@ -1,6 +1,6 @@
 # P0-05 — 期間境界・ファイナライズ・設定履歴
 
-- 状態: Testnet日時境界の限定調査手順追加・実機結果待ち
+- 状態: Testnet週次境界・確定履歴端点確認済み / 特殊境界の追加実機調査待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-3、3-5、3-8、3-9、4-8、10-1
 - 前段: [P0-04](p0-04-protocol.md) Testnet主要限定実機検証成功
 
@@ -29,3 +29,59 @@ timeout 300s python3 tools/phase0/inspect_period_boundary.py \
 - finalizedBlocks保持範囲と欠落/重複の意味、観測時刻との区別。
 - epochAdjustment、maxTransactionsPerBlock、blockGenerationTargetTime、importanceGrouping等の適用履歴およびforkHeightsの対象版の意味。設定値の観測と過去Heightへの適用は分離し、根拠不足なら依存する指標はunavailable。
 - Mainnetの独立検証およびReportユーザーの直接接続、P0-07の取得負荷実測。
+
+## 3. P0-05-1 Testnet実機結果（2026-11-28）
+
+運用者提供結果。result=pass、boundaryRestMatch=true、boundaryAdjacencyMatch=true。週次の半開区間は2026-11-15 00:00 JST〜2026-11-22 00:00 JST未満、UTCでは2026-11-14 15:00〜2026-11-21 15:00。観測したepochAdjustmentは1667250467秒、Symbol Timestamp範囲は[127417933000,128022733000) ms。
+
+| 境界 | Height | Symbol Timestamp ms | UTC |
+|---|---:|---:|---|
+| 開始直前 | 3891374 | 127417914408 | 2026-11-14 14:59:41.408 |
+| 開始以上の最初 | 3891375 | 127417939333 | 2026-11-14 15:00:06.333 |
+| 終了未満の最後 | 3911510 | 128022697372 | 2026-11-21 14:59:24.372 |
+| 終了以上の最初 | 3911511 | 128022735241 | 2026-11-21 15:00:02.241 |
+
+解決Height両端含む3891375〜3911510、期待件数20136。固定確定上限3930920以下に全境界が存在し、隣接Height・Hashリンク・時刻順序・REST照合に成功。週全体の完全性を確認したものではない。
+
+finalizedBlocksのepoch/point複合索引端点は最古Height=1, epoch=1, point=1、最新Height=3930920, epoch=5461, point=27。最新端点は今回のREST確定上限と一致。中間記録が全て存在することや実際の確定時刻は未確認。
+
+## 4. Catapult対応版候補のソース確認
+
+ref `client/catapult/v1.0.3.11` の以下を取得・確認した。P0-04の稼働版タグ照合と組み合わせて根拠とする（ビルドコミットの一致までは未確認）。
+
+- [ChainUtils.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/chain/ChainUtils.cpp): IsChainLinkはHeightの1増加とprevious hash一致に加え、親Timestampが子Timestamp未満であることを要求。
+- [BlockchainCheckConsumer.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/consumers/BlockchainCheckConsumer.cpp): チェーン検査でIsChainLinkを使用。
+- [NetworkTime.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/utils/NetworkTime.cpp): Unix時刻とネットワーク時刻の変換はepochAdjustmentのms値の減算/加算。epochより前・加算オーバーフローの検査あり。
+- [MongoFinalizationStorage.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/MongoFinalizationStorage.cpp): 確定通知をepoch/pointの組でreplace_one/upsertする。記録の粒度は通知単位であり、全pointが保存されているとは仮定しない。同じroundは置換され得る。記録は確定時刻ではない。
+- [BlockchainConfiguration.h](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/BlockchainConfiguration.h) / [BlockchainConfiguration.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/BlockchainConfiguration.cpp): epochAdjustment、生成目標、Grouping、maxTransactionsPerBlock等はネットワーク設定からロードする。forkHeightsには単一Heightと例外Height集合が混在する。P0-03で空文字だったskipSecretLockUniquenessChecks、skipSecretLockExpirations、forceSecretLockExpirationsは集合型に対応する。0の個別適用条件や実際の設定変更履歴をこの宣言だけで判断しない。
+
+境界検索の前提である厳密単調性とms変換のソース根拠が得られた。実データでは引き続きチャンク全域でHeight/Hash/Timestampを確認する。finalizedBlocksはepoch/point単位の観測済み履歴として扱い、欠けたroundを欠損とは断定しない。確定通知時刻・ファイナライズ遅延はブロック生成時刻から推定せず、Reportの観測UTC時刻を別管理する。
+
+設定適用履歴は現時点のREST設定および公開ソースの一般仕様からは確定できない。過去の設定ファイル・適用記録などの独立根拠を得た範囲だけverifiedとする。根拠不足の場合は容量率・理論生成数等の設定依存指標のみ理由付きunavailableとし、必須の設定非依存指標に波及させない。epochAdjustmentの履歴も同一世代に対する確認を残す。
+
+## 5. P0-05-2 特殊境界の追加検証
+
+コミット `75021e04be5bb015e33e49c4a3642a9d041ef792` で日時指定（ミリ秒精度・タイムゾーン必須）と、実確定上限を超えない模擬上限のオプションを追加。以下の3ケースは実機未検証。既存4境界の読み取り制約を維持する。
+
+```bash
+git pull --ff-only
+
+# A: 開始時刻に一致するブロック1件
+timeout 300s python3 tools/phase0/inspect_period_boundary.py \
+  --rest-port 63000 --mongo-container testnet-db-1 \
+  --start 2026-11-15T00:00:06.333+09:00 \
+  --end 2026-11-15T00:00:06.334+09:00
+
+# B: 終了時刻と一致するブロックは対象外（正常な空期間）
+timeout 300s python3 tools/phase0/inspect_period_boundary.py \
+  --rest-port 63000 --mongo-container testnet-db-1 \
+  --start 2026-11-15T00:00:00+09:00 \
+  --end 2026-11-15T00:00:06.333+09:00
+
+# C: 最終対象Heightまで確定したが直後は未確定という条件の模擬
+timeout 300s python3 tools/phase0/inspect_period_boundary.py \
+  --rest-port 63000 --mongo-container testnet-db-1 \
+  --week-start 2026-11-15 --simulate-finalized-cap 3911510
+```
+
+期待結果: AはHeight3891375の1件でpass、BはresolvedHeightRange=null・expectedBlockCount=0でpass、Cはsimulated=true・result=deferred（終了コード1）。Cは取得時点の実確定状態を変えるものではなく、判定ロジックの模擬。実機の同期遅延・本当の未確定/欠損、ジェネシス前や世代境界などは別途合成試験および対応条件で確認する。設定変更・DB書込・全件走査は行わない。
