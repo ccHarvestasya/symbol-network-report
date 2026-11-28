@@ -1,6 +1,6 @@
 # P0-06 — NodeWatch API調査
 
-- 状態: OpenAPIの全件取得条件・Node/時系列スキーマ確認済み / 両ネットワークの実応答待ち
+- 状態: 両ネットワーク実応答確認済み / 観測母集団・識別・鮮度の追加検証待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-4、10-1
 - 前段: [P0-05](p0-05-period-finalization.md) Testnet主要期間境界確認済み。NodeWatch調査は独立。
 
@@ -101,3 +101,38 @@ timeout 180s python3 tools/phase0/inspect_nodewatch.py
 ```
 
 ツールは診断用であり、OpenAPI全項目の完全な型検証や全件性判定を実装していない。result=observations_onlyは合格・completeを意味しない。鮮度はHTTPヘッダや応答ハッシュのみから断定しない。実機未検証。NodeWatchの網羅性・識別仕様・更新頻度・過去履歴採否は結果確認後に判断する。基本設計は変更しない。
+
+## 7. P0-06-3 初回実応答（2026-11-28 10:35 UTC）
+
+運用者提供結果。8 GET全てHTTP 200。約3秒で取得完了。result=observations_onlyでありcompleteではない。
+
+| 項目 | Mainnet | Testnet |
+|---|---:|---:|
+| API-only一覧 | 0 | 0 |
+| Peer一覧 | 196 | 12 |
+| role=1 / 2 / 3 / 4 / 5 / 6 / 7（両一覧の観測行数） | 7 / 0 / 162 / 0 / 5 / 0 / 22 | 0 / 0 / 6 / 0 / 0 / 0 / 6 |
+| Peer / API / Votingビット別行数 | 196 / 184 / 27 | 12 / 12 / 6 |
+| mainPublicKeyの有効ユニーク数 | 196 | 12 |
+| nodePublicKeyの有効ユニーク数 | 185 | 12 |
+| nodePublicKeyなし | 9 | 0 |
+| nodePublicKey重複グループ | 1 | 0 |
+| 非空endpointのユニーク数 | 175 | 10 |
+| 中央値Height | 5991843 | 3931123 |
+| 中央値Finalized Height | 5991824 | 3931100 |
+| nodes/count時系列 | 空配列 | 空配列 |
+
+両一覧ともlimit=0、only_ssl=false、order省略。API-onlyは空配列で、両一覧の共通キー数は0だが空の側との比較のため重複排除方式の実証にはならない。Peer一覧にAPIビット保有者が含まれる。Voting-onlyや未収集ノードの網羅性は未確認。
+
+Mainnet Catapult版分布は1.0.3.11=182、1.0.3.10=4、1.0.3.9=10。REST版は2.5.2=175、2.5.1=11、欠損等=10（型観測はnull10）。Testnet Catapult1.0.3.11=12、REST2.5.2=12。いずれも観測行ベースで物理ノード数・実稼働の独立証明ではない。
+
+Mainnetではheightの正整数条件違反1、finalizedHeightの正整数条件違反1、finalizedAboveHeight1。異常が同じ行に重なるかは初回集計からは不明。全必須項目は型として存在するがcoreFieldsValid=false。isHealthy null13、isSslEnabled null10、restVersion null10、finalizedHash null1。geoLocationは両ネット全件null（OpenAPIではnull許容が明記されない）。両ネットでnetworkIdentifier/lastSeen/lastUpdated/timestampは全件欠如。endpointは全件文字列だが非空数はMainnet175、Testnet10。重複非空endpoint群0であり、空文字列はそれぞれ21/2行と推定できる。空endpointは欠損として扱う。実URI型・値の詳細を追加確認する。
+
+MainnetのnodePublicKeyは187行に存在、185ユニーク、重複群1で複数mainPublicKey・複数endpointと対応。重複群の行数は3と推定できるが対応の詳細は初回結果だけで断定しない。nodePublicKey単独の重複排除は不適切。全mainPublicKeyが一意であっても物理ノード一意性を保証しない。[Symbolネットワーク設定資料](https://docs.symboltest.net/en/devbook/reference/config/network-properties/) にnodeEqualityStrategyという設定が存在し、プロトコル接続同一性とNodeWatch集計レコード同一性は別概念として扱う。NodeWatch提供元の内部集計キーは未確認。
+
+HTTP Dateは取得時刻近傍、Last-Modified/Ageは全応答なし。データ自体の観測日時は不明。時系列空配列は観測履歴なし（unavailable）であってノード数0ではない。API-only空配列も単独では完全性の証明にならない。現在一覧から過去時系列を復元しない。
+
+### 暫定の技術判断
+
+- 集計単位をNodeWatch観測レコードと明示し、mainPublicKeyの正規化値で識別品質を検査する。現段階でmainPublicKeyを物理ノードIDと確定しない。完全同一レコードの重複と、キー衝突・同一キーの属性矛盾を分ける。異なるmainPublicKeyの行をnodePublicKey一致だけで削除しない。欠損/矛盾を理由付きで保持し、物理ノード一意数は根拠不足ならunavailable。
+- 全一覧の条件、対象ロール、鮮度を証明できない場合にcompleteを付与しない。観測行数、版/ロール分布は母集団を明示した診断値。実際の統計では依存指標別にinvalid/partial/unavailableを区別し、異常Heightを0に補正したり中央値に混入させない。異常Heightは識別・版・ロールと別に検証する。
+- NodeWatchはオンチェーン取得から独立。時系列の利用可否と観測周期は追加結果に応じる。今回の1回の取得から更新頻度を推定しない。基本設計変更はなし。
