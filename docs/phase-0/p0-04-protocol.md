@@ -1,6 +1,6 @@
 # P0-04 — ブロック・Tx・プロトコル照合
 
-- 状態: Testnet主要限定調査完了 / Mainnet通常・Standalone・Importance・Complete・Padding照合合格 / Bonded・Cosignature実例待ち
+- 状態: Mainnet/Testnet主要限定実機調査完了（残検証あり）
 - 基本設計: [basic-design.md](../basic-design.md) 3-2、3-6〜3-9、10-1
 - 前段: [P0-03](p0-03-rest-chain-identity.md) Testnetの初回チェーン照合成功
 
@@ -208,3 +208,9 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 ```
 
 基本設計変更なし。歴史的な古いサンプルが選ばれ得るため現在のネットワーク設定の適用を仮定しない。
+
+## 15. Mainnet Bonded・Cosignature実測とP0-04判定（2026-11-28）
+
+運用者提供結果。限定型索引探索モードの確定上限5991944、対象Height193、result=pass。S/A/E=0/1/1、T/O/V=1/1/2、Aggregate Bonded(16961) 1、Cosignature 2、aggregateParentsWithoutEmbedded=0。メタ件数1/2、ヘッダ376 bytes、トップレベルTxサイズ480 bytes、Padding0、計算/実測ブロックサイズ856/856 bytes、計算/実測手数料48000/48000（最小単位）。全件数・手数料・サイズ・index連続性・親子関係・取得対象バイナリ長/subtypeの照合合格。Cosignatureの2は署名文書内の件数であり、ユニーク署名者数や署名の暗号学的検証を意味しない。importanceSampleCovered=false、nonzeroInterTxPaddingCovered=falseは今回のモードのカバレッジであり以前の合格を取り消さない。
+
+Mainnetの15対象Height、Testnetの14対象Heightで、通常/Importance、単独/Complete/Bonded/Embedded、Cosignature非空、末尾paddingなし、非ゼロTx間paddingの代表実例が揃った。T/Vとメタ件数、実支払手数料、サイズ計算の共通ロジックを維持する。Mainnet Bondedはチェーン初期の保存データであり現行版で生成されたことや全歴史版との互換性を意味しない。過去設定の遡及適用はしない。符号境界の合成試験、未知タイプ・版差、設定適用履歴、実装性能、正式対応プロファイルは残課題とする。P0-04の両ネットワーク主要限定実機調査を完了し、Mainnet P0-05へ移行する。基本設計変更なし。
