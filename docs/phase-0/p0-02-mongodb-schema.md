@@ -1,6 +1,6 @@
 # P0-02 — MongoDB実スキーマ・インデックス調査
 
-- 状態: Testnet接続・DB一覧確認済み / コレクション・索引確認待ち
+- 状態: Testnet接続・DB・コレクション・索引一覧確認済み / queryPlanner確認待ち
 - 前提: [基本設計](../basic-design.md) 3-2、3-6、10-1、[P0-01](p0-01-environment.md)
 - Testnetから開始。Mainnetは独立して検証する。
 
@@ -83,3 +83,117 @@ for (const name of ["blocks", "transactions", "finalizedBlocks"]) {
 ```
 
 索引の先頭キー・複合キー順・unique/sparse/partial/hiddenの有無からクエリ候補を判断する。partial等の特殊条件があれば必要に応じ定義を追加確認する。存在確認だけで索引使用や負荷を保証せず、次に固定クエリのqueryPlannerを確認する。実行結果が得られるまでは未検証。
+
+## 5. P0-02-2/3 Testnet実機結果（2026-11-28）
+
+運用者提供のgetCollectionNames/getIndexes結果により、catapult内20コレクションと主要3コレクションの索引を確認した。MongoDB 7.0.45。mongoshのローカル設定ディレクトリ警告は継続したが一覧取得は成功。Mainnetは未確認。
+
+コレクション（20件）: accountRestrictions, accounts, addressResolutionStatements, blocks, chainStatistic, finalizedBlocks, hashLocks, metadata, mosaicResolutionStatements, mosaicRestrictions, mosaics, multisigs, namespaces, partialTransactions, secretLocks, system.profile, transactionStatements, transactionStatuses, transactions, unconfirmedTransactions。
+
+初期取得対象はblocks、transactions、finalizedBlocks（履歴の用途は条件付き）。transactionStatements/addressResolutionStatements/mosaicResolutionStatementsは後続候補。chainStatisticは存在のみ確認し用途・採否は保留。他コレクションへの取得範囲拡大は行わない。
+
+### 既存索引（全件、v:2）
+
+| コレクション | キー（順序含む） | Unique | Partial条件 |
+|---|---|---|---|
+| blocks | _id:1 | 暗黙 | なし |
+| blocks | block.signerPublicKey:1 | なし | なし |
+| blocks | block.timestamp:-1 | あり | なし |
+| blocks | block.height:-1 | あり | なし |
+| blocks | block.type:1, block.height:-1 | あり | なし |
+| blocks | block.signerPublicKey:1, block.height:-1 | あり | なし |
+| blocks | block.beneficiaryAddress:1, block.height:-1 | あり | なし |
+| transactions | _id:1 | 暗黙 | なし |
+| transactions | transaction.signerPublicKey:1, _id:-1 | なし | なし |
+| transactions | transaction.recipientAddress:1, _id:-1 | なし | なし |
+| transactions | meta.hash:1 | あり | meta.hash exists:true |
+| transactions | meta.addresses:1 | なし | meta.addresses exists:true |
+| transactions | meta.aggregateId:1 | なし | meta.aggregateId exists:true |
+| transactions | meta.height:-1 | なし | なし |
+| transactions | transaction.deadline:-1 | なし | なし |
+| transactions | transaction.cosignatures.signerPublicKey:1 | なし | transaction.cosignatures.signerPublicKey exists:true |
+| transactions | transaction.id:1, transaction.type:1 | なし | transaction.id exists:true |
+| transactions | transaction.mosaics.id:1 | なし | なし |
+| transactions | transaction.type:1 | なし | なし |
+| finalizedBlocks | _id:1 | 暗黙 | なし |
+| finalizedBlocks | block.finalizationEpoch:-1 | なし | なし |
+| finalizedBlocks | block.height:-1 | なし | なし |
+| finalizedBlocks | block.finalizationEpoch:-1, block.finalizationPoint:-1 | あり | なし |
+
+### 技術判断
+
+- 基本設計の主要索引候補は全て存在する。現段階で索引追加は不要。索引の存在はクエリプラン・性能・型・データ完全性を保証しない。
+- blocksはHeight範囲と昇順、transactionsは同じHeight範囲とHeight昇順（ブロック内順序はクライアント側）を候補とする。meta.height+meta.indexの複合索引は存在しないためDB側の複合ソートは要求しない。チャンク内Txを親子照合しN+1検索を避ける。meta.aggregateIdの部分索引は限定的な補助調査候補とし、全Tx取得のために強制使用しない。
+- timestampの一意降順索引は開始/終了境界検索候補。逆方向走査を含め実行計画で確認する。finalizedBlocksのHeight索引は非一意なので1 Heightに1記録と仮定しない。finalizationEpoch/Pointの複合索引は降順の最新記録候補。実データの意味・型・保持範囲は後続確認。
+- block.type+heightはImportance Block等のサンプル探索候補。種別値の確認後に使う。
+- 取得結果のBSON型、必須フィールド、親子構造、計数、実測負荷はまだ未検証。
+
+## 6. P0-02-4 queryPlanner（候補クエリ）
+
+以前取得したREST確定Height 3930480の直近10 Heightを計画確認用の値とする。Timestamp境界は形状確認用の仮値であり実日時の対応を主張しない。NumberLongは型候補でありBSON型の確認は後続。hintを付けずに選択計画を確認し、winningPlanのstage/indexName/directionのみ出力する。queryPlannerは結果文書やexecutionStatsを取得しないが、プラン評価に伴う負荷までゼロとは保証しない。実際の文書取得は索引付きの計画を確認してから行う。
+
+```bash
+timeout 30s docker exec "$MONGO_CONTAINER" mongosh --norc --quiet \
+  'mongodb://127.0.0.1:27017/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000' \
+  --eval '
+const d = db.getSiblingDB("catapult");
+const lo = NumberLong("3930471");
+const hi = NumberLong("3930480");
+const ts = NumberLong("100000000000");
+function summarize(node) {
+  if (!node || typeof node !== "object") return [];
+  const out = [];
+  if (node.stage) out.push({
+    stage: node.stage, indexName: node.indexName,
+    direction: node.direction
+  });
+  for (const v of Object.values(node))
+    if (v && typeof v === "object") out.push(...summarize(v));
+  return out;
+}
+function plan(label, q) {
+  print("=== " + label + " ===");
+  const r = d.runCommand({
+    explain: q, verbosity: "queryPlanner", maxTimeMS: 5000
+  });
+  if (!r.ok || !r.queryPlanner?.winningPlan)
+    throw Error("queryPlanner failed");
+  const winning = r.queryPlanner.winningPlan;
+  printjson(summarize(winning.queryPlan || winning));
+}
+plan("blocks / height range", {
+  find: "blocks",
+  filter: {"block.height": {$gte: lo, $lte: hi}},
+  sort: {"block.height": 1},
+  projection: {_id: 0, "block.height": 1, "block.timestamp": 1, "meta.hash": 1}
+});
+plan("transactions / height range", {
+  find: "transactions",
+  filter: {"meta.height": {$gte: lo, $lte: hi}},
+  sort: {"meta.height": 1},
+  projection: {"meta.height": 1, "meta.index": 1, "meta.aggregateId": 1, "transaction.type": 1}
+});
+plan("blocks / timestamp start", {
+  find: "blocks",
+  filter: {"block.timestamp": {$gte: ts}},
+  sort: {"block.timestamp": 1},
+  projection: {_id: 0, "block.height": 1, "block.timestamp": 1},
+  limit: 1
+});
+plan("blocks / timestamp end", {
+  find: "blocks",
+  filter: {"block.timestamp": {$lt: ts}},
+  sort: {"block.timestamp": -1},
+  projection: {_id: 0, "block.height": 1, "block.timestamp": 1},
+  limit: 1
+});
+plan("finalizedBlocks / height range", {
+  find: "finalizedBlocks",
+  filter: {"block.height": {$gte: lo, $lte: hi}},
+  sort: {"block.height": 1},
+  projection: {_id: 0, "block.height": 1, "block.finalizationEpoch": 1, "block.finalizationPoint": 1}
+});
+'
+```
+
+期待結果はIXSCANと対応索引、不要なSORT/COLLSCANがないこと。FETCHは非被覆クエリで正常に生じ得る。実際のprojection・型・範囲で再確認する必要がある。計画不適合なら文書取得を保留し、索引追加ではなくクエリ形状を先に見直す。統計用取得・照合はP0-03のチェーン一致・確定確認後とする。
