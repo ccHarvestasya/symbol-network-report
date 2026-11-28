@@ -1,6 +1,7 @@
 """The guard that keeps every test away from real services."""
 
 import socket
+import threading
 
 import httpx
 import pytest
@@ -31,6 +32,9 @@ def test_drivers_are_covered(refused_connections: list[str]) -> None:
     with MongoClient("127.0.0.1", 27017, serverSelectionTimeoutMS=200) as client:
         with pytest.raises(PyMongoError):
             client.admin.command("ping")
+    for thread in threading.enumerate():
+        if thread.name.startswith("pymongo_"):
+            thread.join(5)
     assert refused_connections
     refused_connections.clear()
 

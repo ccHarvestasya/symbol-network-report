@@ -1,6 +1,7 @@
 """Tests never reach a real service: only loopback ports bound by the test itself."""
 
 import socket
+import threading
 from collections.abc import Iterator
 
 import pytest
@@ -11,6 +12,7 @@ LOOPBACK = ("127.0.0.1", "::1")
 @pytest.fixture(autouse=True)
 def refused_connections(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     """Refuse other connections, and fail the test even if the code under test hides it."""
+    before = set(threading.enumerate())
     bound: set[int] = set()
     refused: list[str] = []
     real_bind = socket.socket.bind
@@ -45,4 +47,7 @@ def refused_connections(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
         monkeypatch.setattr(socket.socket, name, guarded(name))
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     yield refused
+    # Driver threads may outlive close() briefly; keep their attempts inside this test.
+    for thread in set(threading.enumerate()) - before:
+        thread.join(5)
     assert refused == []
