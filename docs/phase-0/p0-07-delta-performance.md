@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet基準負荷確認済み / 100 Height限定測定待ち
+- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定合格 / 取得後負荷確認待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -404,3 +404,18 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 ```
 
 測定直後に21節の両ネットワーク基準負荷・REST確認を再実施する。短時間サンプルは取得中ピークを証明しない。両ネットワークの健康・同期・資源悪化、件数上限、検証不一致、タイムアウト、想定外計画で停止し、自動拡大しない。100 Height結果と直後状態を確認してから10/30分相当へ移る。基本設計・調査コード変更なし。
+
+## 23. Mainnet P0-07-2 100 Height限定取得の実測（2026-11-28）
+
+運用者提供結果。候補OSユーザーから明示Mainnet・直接loopback接続。固定確定上限5991964、対象5991741〜5991840、100ブロック、result=pass。S/A/E=8/2/8、T/O/V=10/16/18。空93、Tx含有7、Importance1、Aggregate Complete2、Cosignature0、最大Tx文書数/ブロック5。総ブロックサイズ40658 bytes、Tx間padding合計21 bytes、手数料265114最小単位。既存のプロトコル照合・index連続性・クエリ計画ガードを通過。
+
+| 対象 | index | explain ms | find ms | 行数 |
+|---|---|---:|---:|---:|
+| blocks | block.height_-1 | 27 | 14 | 101 |
+| transactions | meta.height_-1 | 4 | 5 | 18 |
+
+直前参照1行を含むblocks101行。identitySeconds=0.810788、queryProcessSeconds=0.722398、validationSeconds=0.008941、totalSeconds=1.542133、EJSON87365 bytes、Python最大RSS26940 KiB、子プロセス最大RSS219592 KiB。
+
+5節のTestnet 100 Height（Tx文書1件、全体1.481199秒、EJSON79321 bytes、Python26408 KiB、子216152 KiB）と比較して、MainnetはTx文書18件・全体約1.54秒で同程度の時間規模。異なるサンプル・時点・キャッシュ状態の単発計測であり、速度差の有意性や高Tx密度での性能を主張しない。find時間はクライアント側計測、EJSONはBSON転送量と異なり、子RSSはプロセスツリー合計でない。取得中ピークとDB内部走査量は未測定。
+
+100 Height限定取得自体は合格。21節と同じ両ネットワークのホスト/コンテナ/データFS/REST状態の取得後確認は未提供であり、拡大は保留する。既存運用者が状態を確認し、問題なければ次はTestnetと同じ2026-11-22 00:00 JSTを終点とする10分/30分区間の実Height境界を解決する。安全条件と上限を維持。基本設計・調査コード変更なし。
