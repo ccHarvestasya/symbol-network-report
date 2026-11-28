@@ -1,6 +1,6 @@
 # P0-03 — REST・チェーン識別の検証
 
-- 状態: Testnetのネットワーク設定・REST間Seed照合確認済み / MongoDB・REST照合待ち
+- 状態: Testnetの初回チェーン照合成功 / Chain ID符号化確定・補助調査残あり
 - 基本設計: [basic-design.md](../basic-design.md) 3-3、3-8、3-9、10-1
 - 前段: [P0-02](p0-02-mongodb-schema.md)
 - Mainnetは独立して検証する。
@@ -134,3 +134,23 @@ forkHeightsの確認値（全9項目）:
 運用者提供の初回実行では `MongoDB query failed (plan, missing record, or connection)` が返った。コード上、REST側の検証を通過してDocker経由のmongosh起動/実行の非ゼロ終了に達したと判断できる。MongoDBとの照合は未完了。P0-01でDockerソケットへのアクセスが拒否されたOSユーザーで今回実行されており、Docker権限不足を第一候補とするが原因は未確定。既存のDocker操作権限を持つ運用ユーザーで再実行する。Report用OSユーザーへのDocker権限付与やソケット権限変更は行わない。
 
 調査ツールをコミット `06bf483150dba7b7b97c1bbc8d32c6601ed50227` で改訂し、Docker権限、コンテナ状態、接続、クエリ計画、文書欠損/重複の既知エラーを固定診断コードで区別する。生の標準出力/標準エラーを表示しない。修正版の実機再実行は未実施。エラーが解消しない場合は診断コードから原因を切り分け、既定の確定ゲートを緩和しない。
+
+## 6. P0-03-2 Testnet実機照合結果（2026-11-28）
+
+既存のDocker操作権限を持つ運用ユーザーで修正版を実行し、result=passを確認した。初回の失敗は実行ユーザー変更後に解消したが、初回の詳細stderrがないため権限不足は有力推定に留める。
+
+| 確認 | 結果 |
+|---|---|
+| Network Identifier | 152 |
+| REST間Generation Hash Seed | 一致 |
+| REST/MongoDB Nemesis Block Hash | 一致 |
+| REST chain/infoとblocksの確定Hash | 一致 |
+| MongoDB blocksの確定Hash | 一致 |
+| MongoDB finalizedBlocksの確定Hash/Height/epoch/point | 一致 |
+| 確定Height | 3930872 |
+| epoch / point | 5461 / 24 |
+| Hash長 | 32 bytes |
+
+基本設計3-8のChain ID符号化を具体化する。Network Identifierの符号なし1バイト（0〜255）、Seedの32バイト、Nemesis Block Hashの32バイトをこの順に連結した65バイトをSHA-256に入力する。内部は32バイトdigest、文字列は小文字16進64文字。RESTの16進表記を検証してバイナリにデコードする。ネットワーク名称・版・現在Heightは含めない。識別入力が同一の履歴分岐を検出するため保存済み確定Hashの照合も必須。Chain IDの実値算出・世代登録・本体実装試験は未実施。これは既存設計の技術的詳細化であり、他の凍結方針を変えない。
+
+P0-04の限定調査に進める。各取得時にチェーン一致と確定上限を再確認する。ローカル設定ファイルによるSeedの独立確認、補助GET /network/fees/transaction、設定適用履歴、Report実行ユーザーからの直接接続、Mainnetは未検証。信頼した取得元の整合性確認であり、チェーンの暗号学的独立検証ではない。
