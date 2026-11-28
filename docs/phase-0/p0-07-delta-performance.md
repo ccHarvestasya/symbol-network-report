@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分境界解決待ち
+- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分境界解決合格 / 範囲取得測定待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -454,3 +454,30 @@ timeout 200s python3 tools/phase0/inspect_period_boundary.py \
 ```
 
 両方pass、非空・各100 Height以内、同じ終了Heightで10分範囲が30分範囲に包含されることを確認後、実測Height範囲で取得・照合・性能計測を行う。異常、空範囲、件数上限超過時は自動拡大しない。500/2000 Height試験は後段で判断する。基本設計・調査コード変更なし。
+
+## 26. Mainnet P0-07-3 日時境界の実機結果（2026-11-28）
+
+運用者提供結果。明示Mainnet・直接loopback接続。10分・30分ともresult=pass、boundaryRestMatch=true、boundaryAdjacencyMatch=true、simulated=false。epochAdjustment=1615853185秒、実確定上限5991964、最新観測確定epoch4163/point6、最古Height1/epoch1/point1。
+
+| 対象（JST、終了除外） | Symbol timestamp範囲 ms | 開始直前 | 開始Height | 終了Height | 終了直後 | 期待件数 |
+|---|---|---:|---:|---:|---:|---:|
+| 2026-11-21 23:50〜翌00:00 | [179419415000,179420015000) | 5972215 | 5972216 | 5972234 | 5972235 | 19 |
+| 2026-11-21 23:30〜翌00:00 | [179418215000,179420015000) | 5972173 | 5972174 | 5972234 | 5972235 | 61 |
+
+開始以上の最初の時刻は10分側23:50:13.914 JST、30分側23:30:10.728 JST。共通の最後23:59:53.762、終了直後は翌00:00:02.088。10分範囲は30分範囲に包含され、共通終了境界を確認。30分範囲は前半42 Height（5972174〜5972215）と後半19 Heightに分割できる。Testnetの同一日時サンプルは19/62 Height。期待件数であり、対象範囲全件の連続性・Tx完全性は次の取得で確認する。単発過去サンプルであり周期別件数の上限や長期代表性、過去設定の適用根拠を保証しない。
+
+### P0-07-3 実Height範囲の取得
+
+24節の状態確認後、既存監視と現在資源が正常で4節の暫定ガードに該当しない場合、候補OSユーザーで以下を順次実行する。両試験とも100 Height以内、Tx1000文書上限、チェーン照合、確定上限再確認、固定索引/投影、5秒maxTimeMS、有限タイムアウトを維持。先行試験が失敗したら後続を実行しない。先行試験後の負荷・健康悪化時も停止する。
+
+```bash
+timeout 200s python3 tools/phase0/inspect_block_tx.py \
+    --network mainnet --rest-port 53000 --mongo-port 27017 \
+    --height-range 5972216 5972234
+
+timeout 200s python3 tools/phase0/inspect_block_tx.py \
+    --network mainnet --rest-port 53000 --mongo-port 27017 \
+    --height-range 5972174 5972234
+```
+
+取得後に両ネットワークの資源・REST健康状態を確認する。DB側内部走査量、測定中ピーク、実PyMongoカーソル、永続状態は未検証。前半42 Heightの加算一致試験は両範囲の結果を確認した後に行う。500/2000 Heightへの拡大は結果・負荷確認まで保留。日時境界解決と取得は別実行であり、本体での世代・境界一致確認が必要。基本設計・調査コード変更なし。
