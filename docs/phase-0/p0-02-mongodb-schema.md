@@ -1,6 +1,6 @@
 # P0-02 — MongoDB実スキーマ・インデックス調査
 
-- 状態: Testnet主要構造確認済み / Mainnetコレクション・索引一致、実行計画・BSON型確認待ち
+- 状態: Testnet主要構造確認済み / Mainnet主要構造確認済み / P0-03へ移行可能（Importance/Bonded等は後続確認）
 - 前提: [基本設計](../basic-design.md) 3-2、3-6、10-1、[P0-01](p0-01-environment.md)
 - Testnetから開始。Mainnetは独立して検証する。
 
@@ -421,3 +421,30 @@ Testnetの初回8調査項目（接続、DB名、コレクション、索引、�
 ### Mainnet P0-02-4〜7 次の限定型調査
 
 前回REST確定Height5991920以下に限定する。blocksは5991911〜5991920の10件、transactionsは確定Height以下の最新30文書（親子完全性や実件数の検証ではない）、finalizedBlocksは確定Height以下の最新1件。8/10節のサーバー側$type投影方式を再利用し、タイプコードのみ追加で取得する。各findの前に同一形状queryPlannerを確認し、期待索引以外、COLLSCAN/SORT、multikeyの想定外使用、計画不明は停止。追加でTx Height範囲と日時境界のqueryPlannerを確認する。日時境界のtimestampは形状確認用の仮値（100000000000）であり日時への対応は主張しない。生文書・鍵・Hash・主体IDは出力しない。通常/Importance/Aggregate/Embedded等の不足は未確認として扱う。統計用の値取得と完全性照合はP0-03以降。基本設計・調査コード変更なし。
+
+## 13. Mainnet P0-02-4〜7 実行計画・BSON型実測（2026-11-28）
+
+運用者提供結果。固定範囲5991911〜5991920、既測確定上限以下。実行計画6件が期待索引の単一IXSCANを選択し、COLLSCAN/SORT/multikeyのガードを通過。
+
+| クエリ | indexName | direction | stages（外側から） |
+|---|---|---|---|
+| Tx height range | meta.height_-1 | backward | FETCH / IXSCAN |
+| Timestamp start | block.timestamp_-1 | backward | LIMIT / FETCH / IXSCAN |
+| Timestamp end | block.timestamp_-1 | forward | LIMIT / FETCH / IXSCAN |
+| blocks | block.height_-1 | backward | LIMIT / PROJECTION_DEFAULT / FETCH / IXSCAN |
+| transactions | meta.height_-1 | forward | LIMIT / PROJECTION_DEFAULT / FETCH / IXSCAN |
+| finalizedBlocks | block.height_-1 | forward | LIMIT / PROJECTION_DEFAULT / FETCH / IXSCAN |
+
+blocks 10件、すべて通常型33091、9節の通常構造と全型一致。Importance固有4フィールドmissing。finalizedBlocks 1件の型も9節と一致。transactionsは最新側30文書、単独20、Aggregate Complete2、Embedded8。11節の対応構造のBSON型と全て一致。
+
+| typeCode | 単独 | Aggregate | Embedded |
+|---|---:|---:|---:|
+| 16724 | 14 | 0 | 2 |
+| 16705 | 0 | 2 | 0 |
+| 16716 | 2 | 0 | 2 |
+| 16963 | 2 | 0 | 2 |
+| 16972 | 2 | 0 | 2 |
+
+同じtypeCodeが単独/Embedded双方に現れることを確認。meta.aggregateIdの存在/型を基準に親子を識別する。サンプルの件数は全体の構成比・親子完全性を示さない。Importance、Aggregate Bondedは未出現のためP0-04に持ち越す。バイナリ長/サブタイプ、値域、実値・親子・計数/手数料/サイズ照合、実行性能は未検証。
+
+P0-02の両ネットワーク主要構造調査を完了。共通取得アダプター候補を維持する。全履歴・全プロトコル互換性を保証しない。MainnetのP0-03へ進む。統計用取得はチェーン照合合格後。索引やDB設定変更なし。
