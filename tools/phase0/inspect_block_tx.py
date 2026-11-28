@@ -81,7 +81,7 @@ function atHeight(h) {
 }
 let result;
 if (rangeMode) {
-    result = {range100: sample(NumberLong("3930175"), NumberLong("3930274"), NumberLong("3930174"))};
+    result = {range100: sample(NumberLong(rangeParams.lo), NumberLong(rangeParams.hi), NumberLong(rangeParams.prev))};
 } else if (paddingMode) {
     result = {};
     const groups = new Map();
@@ -290,10 +290,15 @@ def main():
     mode.add_argument("--aggregate-samples", action="store_true")
     mode.add_argument("--padding-sample", action="store_true")
     mode.add_argument("--range-100", action="store_true")
+    mode.add_argument("--height-range", nargs=2, type=int, metavar=("LO", "HI"),
+                      help="Bounded confirmed range, at most 100 heights")
     args = p.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
     if args.mongo_container is not None:
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
+    range_mode = args.range_100 or args.height_range is not None
+    lo, hi = args.height_range or (3930175, 3930274)
+    require(2 <= lo <= hi <= 2**63 - 1 and hi - lo < 100, "invalid bounded range")
     start = time.monotonic()
     connection_args = (["--mongo-container", args.mongo_container] if args.mongo_container
                        else ["--mongo-port", str(args.mongo_port)])
@@ -306,7 +311,7 @@ def main():
     require(anchor["result"] == "pass" and anchor["networkIdentifier"] == 152,
             "chain identity recheck failed")
     h = uint(anchor["finalizedHeight"], 2**63 - 1, "invalid finalized height")
-    require(h >= (3930274 if args.range_100 else 3930480), "sample is above current finalized boundary")
+    require(h >= (hi if range_mode else 3930480), "sample is above current finalized boundary")
     identity_seconds = time.monotonic() - start
     prefix = ["docker", "exec", args.mongo_container] if args.mongo_container else []
     mongo_port = 27017 if args.mongo_container else args.mongo_port
@@ -316,7 +321,8 @@ def main():
          f"mongodb://127.0.0.1:{mongo_port}/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000",
          "--eval", "const aggregateMode = " + json.dumps(args.aggregate_samples)
          + "; const paddingMode = " + json.dumps(args.padding_sample)
-         + "; const rangeMode = " + json.dumps(args.range_100) + ";\n" + JS],
+         + "; const rangeMode = " + json.dumps(range_mode)
+         + "; const rangeParams = " + json.dumps({"lo": str(lo), "hi": str(hi), "prev": str(lo - 1)}) + ";\n" + JS],
         capture_output=True, text=True, timeout=60)
     if result.returncode:
         raise ValueError(mongo_failure_reason(result))
@@ -325,9 +331,9 @@ def main():
     raw = result.stdout.strip().splitlines()[-1]
     require(len(raw.encode("utf-8")) <= 16 * 1024 * 1024, "diagnostic output too large")
     data = json.loads(raw)
-    timings = data["timings"] if args.range_100 else None
-    samples = {k: check_sample(v, h, 100 if args.range_100 else 10)
-               for k, v in (data["samples"] if args.range_100 else data).items()}
+    timings = data["timings"] if range_mode else None
+    samples = {k: check_sample(v, h, 100 if range_mode else 10)
+               for k, v in (data["samples"] if range_mode else data).items()}
     if not samples and args.padding_sample:
         print(json.dumps({"finalizedHeight": str(h), "samples": {},
             "result": "coverage_incomplete", "reason": "no padding candidate in 100 Tx documents"}, indent=2))
@@ -348,10 +354,10 @@ def main():
         args.padding_sample and not padding_covered)
     status = "candidate_mismatch" if not passed else (
         "coverage_incomplete" if incomplete else "pass")
-    if args.range_100:
+    if range_mode:
         sample = samples["range100"]
         rows = sample["rows"]
-        require(len(rows) == 100, "incomplete range100")
+        require(len(rows) == hi - lo + 1, "incomplete bounded range")
         require(all(r["topLevelIndexZeroBasedContiguous"] and r["embeddedIndexZeroBasedContiguous"] for r in rows), "index continuity mismatch")
         summary = {k: sum(r[k] for r in rows) for k in ("standalone", "aggregate", "embedded", "topLevel", "operations", "documents", "blockSize", "interTxPaddingBytes")}
         summary["totalFee"] = str(sum(int(r["calculatedFee"]) for r in rows))
