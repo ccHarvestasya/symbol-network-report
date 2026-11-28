@@ -7,8 +7,12 @@ Requires an already-present official mongo:7.0.45 image and local Docker access.
 import json
 import secrets
 import subprocess
+import sys
+import tempfile
 import time
 from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
 
 from bson import Int64, ObjectId
 from pymongo import MongoClient
@@ -17,6 +21,10 @@ from pymongo.errors import OperationFailure, PyMongoError
 from symbol_network_report.models import NORMAL_BLOCK, TESTNET
 from symbol_network_report.mongo_reads import MongoReadError, _MongoReader
 
+# The synthetic chain and run harness are shared with the ordinary tests.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
+
+VERTICAL = "snr_vertical"
 IMAGE = "mongo:7.0.45"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 HASH = b"h" * 32
@@ -146,7 +154,9 @@ def isolated_server():
             except subprocess.CalledProcessError:
                 current = None
             if current is not None:
-                require(current["Config"]["Labels"].get("snr.isolated") == token, "cleanup mismatch")
+                require(
+                    current["Config"]["Labels"].get("snr.isolated") == token, "cleanup mismatch"
+                )
                 docker("rm", "-f", container_id)
             print("isolated MongoDB: cleanup complete or container absent", flush=True)
 
@@ -222,7 +232,11 @@ def seed(admin):
             },
             *[
                 {
-                    "meta": {"height": Int64(height), "index": 0, "hash": height.to_bytes(32, "big")},
+                    "meta": {
+                        "height": Int64(height),
+                        "index": 0,
+                        "hash": height.to_bytes(32, "big"),
+                    },
                     "transaction": {
                         "type": 0x4154,
                         "version": 1,
@@ -252,8 +266,9 @@ def seed(admin):
     )
     step("seed collection-scoped role and user")
     db.create_collection("isolation_canary")
-    # A collection-scoped role, not a database-wide read grant.
-    db.command(
+    # A collection-scoped role, not a database-wide read grant. The role lives in admin
+    # because it spans the fixture database and the synthetic vertical database.
+    admin["admin"].command(
         "createRole",
         "snr_fixture_reader",
         privileges=[
@@ -261,6 +276,10 @@ def seed(admin):
                 "resource": {"db": "catapult", "collection": name},
                 "actions": ["find"],
             }
+            for name in ("blocks", "transactions", "finalizedBlocks")
+        ]
+        + [
+            {"resource": {"db": VERTICAL, "collection": name}, "actions": ["find"]}
             for name in ("blocks", "transactions", "finalizedBlocks")
         ],
         roles=[],
@@ -270,9 +289,50 @@ def seed(admin):
         "createUser",
         "snr_fixture_user",
         pwd=password,
-        roles=[{"role": "snr_fixture_reader", "db": "catapult"}],
+        roles=[{"role": "snr_fixture_reader", "db": "admin"}],
     )
     return password
+
+
+def seed_vertical(admin):
+    from sim_chain import SimChain
+
+    step("seed vertical synthetic chain")
+    # More than one batch of blocks and transactions, so real cursors issue getMore.
+    chain = SimChain(tip=1300, finalized=1250, step_ms=30_000)
+    db = admin[VERTICAL]
+    db.blocks.create_index([("block.height", -1)], unique=True)
+    db.blocks.create_index([("block.timestamp", -1)], unique=True)
+    db.transactions.create_index([("meta.height", -1)])
+    db.finalizedBlocks.create_index(
+        [("block.finalizationEpoch", -1), ("block.finalizationPoint", -1)], unique=True
+    )
+    for name, rows in (
+        ("blocks", chain.blocks),
+        ("transactions", chain.transactions),
+        ("finalizedBlocks", chain.final_rounds),
+    ):
+        db[name].insert_many([dict(row) for row in rows])
+    return chain
+
+
+def verify_vertical(chain, database, temporary):
+    """Acquire, verify, aggregate, and save with real cursors; REST stays simulated."""
+    from test_collector import Bench
+    from test_gate import evidence
+
+    results = []
+    for width in (2000, 137):
+        step(f"vertical run with chunk width {width}")
+        bench = Bench(Path(temporary) / str(width), chain)
+        reader = _MongoReader(database, TESTNET, remaining=lambda: 120.0)
+        require(bench.init().state == "completed", "vertical start")
+        scope = replace(evidence(chain), max_heights_per_run=2000)
+        result = bench.run(width=width, mongo=reader, evidence=scope)
+        require(result.state == "completed" and result.caught_up, "vertical run")
+        require(result.blocks == 1249, "vertical block count")
+        results.append(bench.snapshot())
+    require(results[0] == results[1], "vertical chunk independence")
 
 
 def denied(operation):
@@ -286,6 +346,7 @@ def denied(operation):
 
 def verify(admin, port):
     password = seed(admin)
+    chain = seed_vertical(admin)
     step("reader connection")
     with MongoClient(
         host="127.0.0.1",
@@ -302,6 +363,8 @@ def verify(admin, port):
     ) as client:
         db = client["catapult"]
         reader = _MongoReader(db, TESTNET)
+        step("read server version")
+        require(reader.server_version() == IMAGE.partition(":")[2], "server version")
         step("read block identity")
         require(reader.block_identity(2).block_hash == (2).to_bytes(32, "big"), "identity")
         step("read block range")
@@ -319,6 +382,8 @@ def verify(admin, port):
         require(reader.last_before(90000).height == 2, "end boundary")
         step("read empty transaction range")
         require(reader.transactions(3, 4) == ((), ()), "empty transaction range")
+        with tempfile.TemporaryDirectory() as temporary:
+            verify_vertical(chain, client[VERTICAL], temporary)
         # Explicitly denied operations only in this disposable authenticated fixture.
         step("deny insert")
         denied(lambda: db.blocks.insert_one({"fixture_canary": True}))
@@ -338,6 +403,18 @@ def verify(admin, port):
             pass
         else:
             raise FixtureCheckError("unsafe plan accepted")
+        # The hint itself must fail too, independently of the advisory plan check.
+        step("reject hinted find without index")
+        try:
+            list(
+                db.blocks.find(
+                    {"block.height": Int64(2)}, {"_id": 0}, limit=2, hint="block.height_-1"
+                )
+            )
+        except OperationFailure as exc:
+            require(exc.code == 2, "expected invalid hint rejection")
+        else:
+            raise FixtureCheckError("missing hint index accepted")
 
 
 def main():
