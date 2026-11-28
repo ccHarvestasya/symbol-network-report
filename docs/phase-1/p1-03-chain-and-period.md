@@ -1,6 +1,6 @@
 # P1-03 — Chain ID・世代・期間・確定境界
 
-- 状態: A実装済み、固定環境試験待ち、実行許可なし
+- 状態: A合格、B〜D実施中、実行許可なし
 - 正本: [基本設計](../basic-design.md) 1-4、3-5、3-8〜3-11、5-3、5-7、10-2
 - 根拠: [P0-03](../phase-0/p0-03-rest-chain-identity.md)、[P0-05](../phase-0/p0-05-period-finalization.md)、[P0-08](../phase-0/p0-08-integration-review.md)、[P1-02](p1-02-models-and-profiles.md)
 
@@ -25,3 +25,7 @@
 確定はchain/infoの固定Height/epoch/point/hash、両取得元の同一Heightブロック、MongoDB確定roundを照合する。欠損はdeferred、ネットワーク・Height・hash・roundの矛盾はblocked。取得済み矛盾が判明している場合は欠損より優先する（chain/info自体がない場合は比較不可）。登録済み識別の相違と旧確定アンカーのhash相違はblocked。旧アンカーは両取得元で確認する。確定Height後退・旧アンカー欠損はdeferredとし、別世代登録や保存済み進捗の巻戻しを行わない。照合成功は取得元間の限定的な整合性であって暗号学的証明でも実行許可でもない。
 
 固定digest試験ベクトル、型境界、Seed/ネットワーク/Nemesis/確定round不一致、欠損、genesis、旧アンカーを合成試験で確認する。固定環境は未実行。Bで登録承認と世代管理、Cで期間解決、Dで証拠取得順序/版・独立Seed・統合ゲート、最終再確認を実装する。観測型の直接生成は許可証ではない。現時点でCLI/永続状態/実機接続・プロファイル変更なし。
+
+## A固定環境試験結果（2026-11-29）
+
+sakia・tsuduri（Ubuntu 26.04、Python 3.15.2、uv 0.13.10）、commit f50d8a4。`mise run check`: lock 21 packages、Ruff lint合格、24 files already formatted、pytest 144/144合格（1.14秒、うちchain_identity 35件）。実装・期待値の変更なし。固定ベクトル2件はPython hashlibを使わず、65/72バイト列を16進で構成してcoreutils `sha256sum` で計算し一致を確認した。実機接続なし。
