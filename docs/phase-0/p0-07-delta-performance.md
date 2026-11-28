@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnetの2000 Height・非空分割合格 / 拡大後の負荷確認・実確定差分検証待ち
+- 状態: Testnetの2000 Height・非空分割・実確定空差分合格 / 拡大後の負荷確認・実確定非空差分待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -302,3 +302,11 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 ```
 
 最初の実行でempty_deltaなら、通常運用の中で実確定上限が進行した後に同じ旧境界で再実行し、非空差分を観測する。最初に非空差分が得られた場合は、その成功結果のfinalizedHeightとcheckpointFingerprintを次の旧境界として再実行し、空差分を確認する機会とする。上限が動き続ける等で空差分を観測できない場合は未確認として記録し、ループや無限待機を行わない。旧境界が変化しない場合の再取得は診断範囲に限り同じ入力で比較可能だが、永続DBの二重加算防止は未実装・未検証。診断は手動で、永続状態の書き込みや本番タイマー開始は行わない。Mainnetの独立検証とP0-08の判定は残る。基本設計変更なし。
+
+## 18. P0-07-8 実確定空差分の実機結果（2026-11-28）
+
+運用者提供結果。候補OSユーザーによる直接接続で、networkIdentifier=152、確定Height3931144、epoch5461/point41。Generation Hash Seed・Nemesis・REST確定Hash・MongoDB確定ブロック/確定記録の全照合が成立し、Chain IDと境界フィンガープリントを取得した。プレースホルダーをそのまま指定した初回試行はinvalid previous heightで拒否された。実測引数での再試行はresult=pass、status=empty_delta、simulated=false。previousHeight=finalizedHeight=3931144、blocks=0、rangeQueries=0、checkpointFingerprintは前回anchorFingerprintと一致。
+
+実確定上限が進行しない場合、旧境界の照合後にblocks/transactionsの範囲検索を省略できることを確認した。点検索やREST取得も省略する意味ではない。チェックポイント値の保存・更新や重複加算防止の永続原子性は未実装であり、今回の結果からその成立を主張しない。生のHash等は記録せず、識別値の一致結果のみを保持する。
+
+次は同じ実測旧境界3931144・対応するフィンガープリントを指定し、実確定上限の進行後の非空差分を確認する。差分が100 Height超の場合は既存ガードでdeferredとなるため、自動拡大しない。空差分が再度観測されても失敗ではない。500/2000 Height以降の資源・REST health/chain/infoの実測記録は依然未提供。同期・負荷の既定確認条件は維持する。基本設計と調査コードの変更なし。
