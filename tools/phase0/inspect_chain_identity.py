@@ -50,11 +50,11 @@ def bson_hash(value):
 
 JS = r"""
 const d = db.getSiblingDB("catapult");
-function readOne(name, filter, projection, expectedIndex) {
+function readOne(label, name, filter, projection, expectedIndex) {
     const q = {find: name, filter, projection, limit: 2,
         batchSize: 2, singleBatch: true, maxTimeMS: 5000};
     const e = d.runCommand({explain: q, verbosity: "queryPlanner", maxTimeMS: 5000});
-    if (!e.ok || !e.queryPlanner?.winningPlan) throw Error("explain failed");
+    if (!e.ok || !e.queryPlanner?.winningPlan) throw Error("SNR_EXPLAIN_FAILED_" + label);
     const p = e.queryPlanner.winningPlan;
     const stages = [];
     function walk(x) {
@@ -66,21 +66,22 @@ function readOne(name, filter, projection, expectedIndex) {
     const scans = stages.filter(x => x.stage === "IXSCAN");
     if (scans.length !== 1 || scans[0].indexName !== expectedIndex ||
         stages.some(x => ["COLLSCAN", "SORT"].includes(x.stage)))
-        throw Error("unexpected query plan: " + name);
+        throw Error("SNR_UNEXPECTED_PLAN_" + label);
     const r = d.runCommand(q);
-    if (!r.ok || !r.cursor || r.cursor.firstBatch.length !== 1)
-        throw Error("missing or duplicate document: " + name);
+    if (!r.ok || !r.cursor) throw Error("SNR_FIND_FAILED_" + label);
+    if (r.cursor.firstBatch.length === 0) throw Error("SNR_MISSING_" + label);
+    if (r.cursor.firstBatch.length !== 1) throw Error("SNR_DUPLICATE_" + label);
     return r.cursor.firstBatch[0];
 }
-function block(h) {
-    return readOne("blocks", {"block.height": NumberLong(h)},
+function block(label, h) {
+    return readOne(label, "blocks", {"block.height": NumberLong(h)},
         {_id: 0, "block.height": 1, "block.network": 1, "meta.hash": 1},
         "block.height_-1");
 }
 const result = {
-    nemesis: block("1"),
-    finalizedBlock: block(anchor.height),
-    finalizedRecord: readOne("finalizedBlocks",
+    nemesis: block("NEMESIS", "1"),
+    finalizedBlock: block("FINALIZED_BLOCK", anchor.height),
+    finalizedRecord: readOne("FINALIZED_RECORD", "finalizedBlocks",
         {"block.finalizationEpoch": NumberInt(anchor.epoch),
          "block.finalizationPoint": NumberInt(anchor.point)},
         {_id: 0, "block.height": 1, "block.finalizationEpoch": 1,
@@ -89,6 +90,28 @@ const result = {
 };
 print(JSON.stringify(EJSON.serialize(result, {relaxed: false})));
 """
+
+
+def mongo_failure_reason(result):
+    # Never echo subprocess output. Match only fixed diagnostic categories.
+    diagnostic = result.stderr + "\n" + result.stdout
+    lower = diagnostic.lower()
+    if "docker" in lower and "permission denied" in lower and (
+        "docker.sock" in lower or "docker daemon" in lower or "docker api" in lower
+    ):
+        return "Docker socket permission denied"
+    if "no such container" in lower:
+        return "Docker container not found"
+    if "is not running" in lower and "container" in lower:
+        return "Docker container not running"
+    for code in ("EXPLAIN_FAILED", "UNEXPECTED_PLAN", "FIND_FAILED", "MISSING", "DUPLICATE"):
+        for label in ("NEMESIS", "FINALIZED_BLOCK", "FINALIZED_RECORD"):
+            marker = "SNR_" + code + "_" + label
+            if re.search(r"\b" + marker + r"\b", diagnostic):
+                return marker
+    if "mongoserverselectionerror" in lower or "econnrefused" in lower:
+        return "MongoDB connection failed"
+    return "MongoDB query failed (unclassified)"
 
 
 def main():
@@ -141,7 +164,8 @@ def main():
          "--eval", "const anchor = " + anchor + ";\n" + JS],
         capture_output=True, text=True, timeout=30,
     )
-    require(result.returncode == 0, "MongoDB query failed (plan, missing record, or connection)")
+    if result.returncode != 0:
+        raise ValueError(mongo_failure_reason(result))
     data = json.loads(result.stdout.strip().splitlines()[-1])
 
     for label, h, expected_hash in (
