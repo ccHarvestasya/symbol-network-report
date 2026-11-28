@@ -185,7 +185,13 @@ class SimChain:
     # REST ----------------------------------------------------------------
 
     def _rest_hash(self, height: int) -> str:
-        return self.rest_hashes.get(height, self.blocks[height - 1]["meta"]["hash"]).hex()
+        if height in self.rest_hashes:
+            return self.rest_hashes[height].hex()
+        for row in self.blocks:
+            if row["block"]["height"] == height:
+                return row["meta"]["hash"].hex()
+        # Removed from MongoDB only; REST still serves the original block.
+        return digest("block", self.network, self.tag, height).hex()
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"

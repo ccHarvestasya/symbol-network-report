@@ -713,6 +713,7 @@ class DataRoot:
         self._path = path
         self._connections: list[sqlite3.Connection] = []
         self._lock: int | None = None
+        self._jobs: JobStore | None = None
 
     def __enter__(self) -> DataRoot:
         _directory(self._path)
@@ -734,6 +735,7 @@ class DataRoot:
         for connection in self._connections:
             connection.close()
         self._connections.clear()
+        self._jobs = None
         if self._lock is not None:
             os.close(self._lock)
             self._lock = None
@@ -749,7 +751,9 @@ class DataRoot:
         return RegistryStore(self._open(self._path / "registry.sqlite3", "registry"))
 
     def jobs(self) -> JobStore:
-        return JobStore(self._open(self._path / "jobs.sqlite3", "jobs"))
+        if self._jobs is None:
+            self._jobs = JobStore(self._open(self._path / "jobs.sqlite3", "jobs"))
+        return self._jobs
 
     def statistics(
         self, generation: Generation, *, fault: Callable[[str], None] | None = None
