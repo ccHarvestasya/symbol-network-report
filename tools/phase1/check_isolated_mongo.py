@@ -23,9 +23,29 @@ HASH = b"h" * 32
 KEY = b"k" * 32
 
 
+class FixtureCheckError(RuntimeError):
+    """Only fixed, source-code-defined assertion messages."""
+
+
 def require(condition, message):
     if not condition:
-        raise RuntimeError(message)
+        raise FixtureCheckError(message)
+
+
+def step(label):
+    print(f"isolated MongoDB: STEP {label}", flush=True)
+
+
+def report_failure(exc):
+    # Do not print arbitrary exception messages, command arguments, or logs.
+    detail = type(exc).__name__
+    if isinstance(exc, FixtureCheckError):
+        detail += f": {exc}"
+    elif isinstance(exc, OperationFailure) and type(exc.code) is int:
+        detail += f": code={exc.code}"
+    elif isinstance(exc, subprocess.CalledProcessError):
+        detail += f": exit={exc.returncode}"
+    print(f"isolated MongoDB: ERROR {detail}", flush=True)
 
 
 def docker(*args, timeout=20):
@@ -46,7 +66,9 @@ def isolated_server():
     container_id = None
     try:
         # No image pulls, bind mounts, existing volumes, or host networking.
+        step("image inspect")
         docker("image", "inspect", IMAGE)
+        step("container run")
         container_id = docker(
             "run",
             "--detach",
@@ -73,6 +95,7 @@ def isolated_server():
             "0.25",
             timeout=45,
         )
+        step("container identity, mounts, port")
         record = json.loads(docker("inspect", container_id))[0]
         require(record["Id"] == container_id, "container identity mismatch")
         require(record["Config"]["Labels"].get("snr.isolated") == token, "label mismatch")
@@ -86,6 +109,7 @@ def isolated_server():
         require(len(ports) == 1 and ports[0]["HostIp"] == "127.0.0.1", "unsafe binding")
         port = int(ports[0]["HostPort"])
         require(1024 <= port <= 65535, "invalid allocated port")
+        step("authenticated server readiness")
         with MongoClient(
             host="127.0.0.1",
             port=port,
@@ -104,14 +128,19 @@ def isolated_server():
                     break
                 except PyMongoError:
                     if time.monotonic() >= deadline:
-                        raise RuntimeError("isolated server readiness failed") from None
+                        raise FixtureCheckError("isolated server readiness failed") from None
                     time.sleep(1)
+            step("server version")
             require(admin.server_info()["version"] == "7.0.45", "fixture version mismatch")
             # The random root credential exists only in this newly created container.
             yield admin, port
+    except Exception as exc:
+        report_failure(exc)
+        raise
     finally:
         # Never remove a container by a user-provided or reused name.
         if container_id:
+            step("cleanup generated container")
             try:
                 current = json.loads(docker("inspect", container_id))[0]
             except subprocess.CalledProcessError:
@@ -119,6 +148,7 @@ def isolated_server():
             if current is not None:
                 require(current["Config"]["Labels"].get("snr.isolated") == token, "cleanup mismatch")
                 docker("rm", "-f", container_id)
+            print("isolated MongoDB: cleanup complete or container absent", flush=True)
 
 
 def block(height):
@@ -147,17 +177,20 @@ def block(height):
 
 def seed(admin):
     db = admin["catapult"]
+    step("seed indexes")
     db.blocks.create_index([("block.height", -1)], unique=True)
     db.blocks.create_index([("block.timestamp", -1)], unique=True)
     db.transactions.create_index([("meta.height", -1)])
     db.finalizedBlocks.create_index(
         [("block.finalizationEpoch", -1), ("block.finalizationPoint", -1)], unique=True
     )
+    step("seed blocks")
     blocks = [block(height) for height in range(2, 602)]
     blocks[0]["meta"].update(transactionsCount=1, totalTransactionsCount=2, totalFee=Int64(48000))
     blocks[0]["block"]["size"] = 856
     db.blocks.insert_many(blocks)
     parent_id = ObjectId()
+    step("seed transactions")
     db.transactions.insert_many(
         [
             {
@@ -203,6 +236,7 @@ def seed(admin):
             ],
         ]
     )
+    step("seed finalization records")
     db.finalizedBlocks.insert_many(
         [
             {
@@ -216,6 +250,7 @@ def seed(admin):
             for epoch in range(1, 601)
         ]
     )
+    step("seed collection-scoped role and user")
     db.create_collection("isolation_canary")
     # A collection-scoped role, not a database-wide read grant.
     db.command(
@@ -246,11 +281,12 @@ def denied(operation):
     except OperationFailure as exc:
         require(exc.code == 13, "expected authorization rejection")
     else:
-        raise RuntimeError("unexpected permission grant")
+        raise FixtureCheckError("unexpected permission grant")
 
 
 def verify(admin, port):
     password = seed(admin)
+    step("reader connection")
     with MongoClient(
         host="127.0.0.1",
         port=port,
@@ -266,39 +302,52 @@ def verify(admin, port):
     ) as client:
         db = client["catapult"]
         reader = _MongoReader(db, TESTNET)
+        step("read block identity")
         require(reader.block_identity(2).block_hash == (2).to_bytes(32, "big"), "identity")
+        step("read block range")
         require([row.height for row in reader.blocks(2, 4)] == [2, 3, 4], "block range")
+        step("read transactions and projection")
         top, embedded = reader.transactions(2, 4)
         require(len(top) == len(embedded) == 1, "transaction count")
         require(top[0].cosigners == (KEY,), "cosigner projection")
         require(embedded[0].aggregate_hash == top[0].transaction_hash, "aggregate parent")
+        step("read finalization round")
         require(reader.finalized_round(1, 1).height == 2, "finalization")
+        step("read timestamp start boundary")
         require(reader.first_at_or_after(90000).height == 3, "start boundary")
+        step("read timestamp end boundary")
         require(reader.last_before(90000).height == 2, "end boundary")
+        step("read empty transaction range")
         require(reader.transactions(3, 4) == ((), ()), "empty transaction range")
         # Explicitly denied operations only in this disposable authenticated fixture.
+        step("deny insert")
         denied(lambda: db.blocks.insert_one({"fixture_canary": True}))
+        step("deny index creation")
         denied(lambda: db.blocks.create_index("fixture_canary"))
+        step("deny unrelated collection read")
         denied(lambda: db.isolation_canary.find_one({}))
+        step("deny unrestricted database listing")
         denied(lambda: client["admin"].command({"listDatabases": 1, "authorizedDatabases": False}))
         require(admin["catapult"].blocks.count_documents({"fixture_canary": True}) == 0, "write")
         # Remove an index only from the disposable fixture; read must fail closed.
+        step("reject missing index")
         admin["catapult"].blocks.drop_index("block.height_-1")
         try:
             reader.block_identity(2)
         except MongoReadError:
             pass
         else:
-            raise RuntimeError("unsafe plan accepted")
+            raise FixtureCheckError("unsafe plan accepted")
 
 
 def main():
     try:
         with isolated_server() as (admin, port):
             verify(admin, port)
-    except RuntimeError, OSError, ValueError, PyMongoError, subprocess.SubprocessError:
-        # No raw exception, command line, credentials, or server response.
-        print("isolated MongoDB: FAIL (fixture startup, assertion, or cleanup)")
+    except Exception as exc:
+        # The first failure is reported before cleanup; also identify cleanup errors.
+        report_failure(exc)
+        print("isolated MongoDB: FAIL (see STEP and ERROR above)")
         return 1
     print("isolated MongoDB: PASS (fixed reads, projection, authorization, plan rejection)")
     return 0
