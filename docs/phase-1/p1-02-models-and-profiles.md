@@ -1,6 +1,6 @@
 # P1-02 — 型・正規化・取得元プロファイル・読取制約
 
-- 状態: C-3通常試験合格 / 隔離試験初回失敗、原因調査中
+- 状態: 工程内受入合格 / P1-03移行可
 - 正本: [基本設計](../basic-design.md) 3-7、3-11、9-2、10-1、12
 - 根拠: [P0-08](../phase-0/p0-08-integration-review.md)、[P0-02](../phase-0/p0-02-mongodb-schema.md)、[P0-04](../phase-0/p0-04-protocol.md)
 
@@ -106,3 +106,12 @@ catapult固定DB、blocks/transactions/finalizedBlocksのみ。公開factoryはe
 運用者提供ログ（0869a54、sakia）: tsuduriでpytest 109/109合格（1.17秒）、harvestasyaの独立環境でも109/109合格（2.15秒）。両方ともPython 3.15.2、lock 21 packages、Ruff lint/format合格、22 files already formatted。MongoDB 7.0.45の既存image確認済み。試験前available RAM 10 GiB、Mainnet/Testnet MongoDBメモリ使用率63.95%/68.18%。別ユーザーのmise環境未導入による起動エラーは解消した。
 
 隔離試験初回はFAIL。元の出力が一律であり、起動/初期化/クエリ/権限/後処理のどこで失敗したか未判定。固定段階ラベル、固定assert理由、例外クラス、許可した数値エラーコードのみを表示する診断に変更する。資格情報、任意例外メッセージ、Docker inspect全文/ログは表示しない。成功判定・権限制約・本体の実行無効は変更しない。再試験前に残存隔離コンテナと資源状態を確認する。wheel未確認、P1-02受入保留。
+
+
+## 15. C-3再試験・wheel確認・P1-02受入判定
+
+運用者提供ログ（b561031、sakia、harvestasya）: 再実行前に隔離コンテナ残存なし。MongoDB 7.0.45の新規コンテナ生成、識別/マウント/ポート確認、認証、版確認、合成データ/索引/限定ロール設定、固定6操作、親子projection、空Tx、insert/index作成/対象外コレクション/無制限DB一覧拒否、欠損索引拒否、cleanupが全てPASS。初回失敗の原因は未特定。再試験で成功した事実のみ記録する。
+
+同一運用者がuv build --wheelを実行し symbol_network_report-0.1.0.dev0-py3-none-any.whl の生成成功。schema.json、mongodb.json、symbol-rest.json、nodewatch.jsonの4資源の同梱確認PASS。wheelを別環境にインストールした完全動作試験ではない。
+
+**判定: P1-02の工程内受入合格、P1-03へ移行可。** 通常109件、固定projection契約、実DB隔離権限/固定操作、wheel資源を受入証拠とする。本番プロファイルは全て実行無効。初回隔離試験失敗の再現性、実ソケットTLS、運用ログ/trace全体の秘匿、実配置/認証/同期監視/資源基準、独立Seed/実版/digest根拠、Ubuntu 24.04互換性、負荷/チャンク完全性は後続の該当ゲートで扱う。未実装補助経路・指標別品質を完了扱いしない。本番ノード変更・実機読取開始・定期起動なし。
