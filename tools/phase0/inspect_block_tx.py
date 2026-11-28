@@ -12,7 +12,7 @@ import time
 import resource
 
 from inspect_chain_identity import (
-    require, uint, bson_number, mongo_failure_reason,
+    require, uint, bson_number, mongo_failure_reason, checkpoint_fingerprint,
 )
 
 MAX_TX = 1000
@@ -299,6 +299,8 @@ def main():
                       help="Fixed 500-height sample including known aggregates")
     mode.add_argument("--range-2000", action="store_true",
                       help="Fixed 2000-height sample containing the 500-height sample")
+    mode.add_argument("--live-delta", nargs=2, metavar=("PREVIOUS_HEIGHT", "FINGERPRINT"),
+                      help="Verify actual finalized delta of at most 100 heights")
     mode.add_argument("--split-check", action="store_true",
                       help="Fixed nonempty 100-height split comparison with simulated caps")
     mode.add_argument("--height-range", nargs=2, type=int, metavar=("LO", "HI"),
@@ -307,7 +309,7 @@ def main():
     require(1 <= args.rest_port <= 65535, "invalid REST port")
     if args.mongo_container is not None:
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
-    range_mode = args.range_100 or args.range_500 or args.range_2000 or args.split_check or args.height_range is not None
+    range_mode = args.range_100 or args.range_500 or args.range_2000 or args.split_check or args.live_delta is not None or args.height_range is not None
     max_blocks = 2000 if args.range_2000 else 500 if args.range_500 else 100
     fixed_range = ((3926451, 3926550) if args.split_check else
                    (3926001, 3928000) if args.range_2000 else
@@ -317,15 +319,40 @@ def main():
     start = time.monotonic()
     connection_args = (["--mongo-container", args.mongo_container] if args.mongo_container
                        else ["--mongo-port", str(args.mongo_port)])
+    identity_args = []
+    if args.live_delta is not None:
+        previous_height = uint(args.live_delta[0], 2**63 - 1, "invalid previous height")
+        previous_fingerprint = args.live_delta[1].lower()
+        require(previous_height >= 1 and re.fullmatch(r"[0-9a-f]{64}", previous_fingerprint),
+                "invalid checkpoint")
+        identity_args = ["--fingerprints", "--checkpoint-height", str(previous_height)]
     identity = subprocess.run(
         [sys.executable, str(Path(__file__).with_name("inspect_chain_identity.py")),
-         "--rest-port", str(args.rest_port)] + connection_args,
+         "--rest-port", str(args.rest_port)] + connection_args + identity_args,
         capture_output=True, text=True, timeout=120)
     require(identity.returncode == 0, "chain identity recheck failed")
     anchor = json.loads(identity.stdout)
     require(anchor["result"] == "pass" and anchor["networkIdentifier"] == 152,
             "chain identity recheck failed")
     h = uint(anchor["finalizedHeight"], 2**63 - 1, "invalid finalized height")
+    if args.live_delta is not None:
+        require(anchor["checkpointHeight"] == str(previous_height)
+                and anchor["checkpointFingerprint"] == previous_fingerprint,
+                "previous checkpoint mismatch")
+        require(h >= previous_height, "finalized height regressed")
+        delta = h - previous_height
+        if delta == 0:
+            require(anchor["anchorFingerprint"] == previous_fingerprint, "empty checkpoint mismatch")
+            print(json.dumps({"previousHeight": str(previous_height), "finalizedHeight": str(h),
+                "blocks": 0, "rangeQueries": 0, "checkpointFingerprint": previous_fingerprint,
+                "simulated": False, "result": "pass", "status": "empty_delta"}, indent=2))
+            return 0
+        if delta > 100:
+            print(json.dumps({"previousHeight": str(previous_height), "finalizedHeight": str(h),
+                "pendingBlocks": delta, "rangeQueries": 0,
+                "result": "deferred", "reason": "delta exceeds diagnostic cap"}, indent=2))
+            return 1
+        lo, hi = previous_height + 1, h
     require(h >= (hi if range_mode else 3930480), "sample is above current finalized boundary")
     identity_seconds = time.monotonic() - start
     prefix = ["docker", "exec", args.mongo_container] if args.mongo_container else []
@@ -411,6 +438,18 @@ def main():
         require(sample["range"] == [str(lo), str(hi)] and len(rows) == hi - lo + 1,
                 "incomplete bounded range")
         require(all(r["topLevelIndexZeroBasedContiguous"] and r["embeddedIndexZeroBasedContiguous"] for r in rows), "index continuity mismatch")
+        checkpoint = {}
+        if args.live_delta is not None:
+            raw_blocks = data["samples"]["range100"]["blocks"]
+            chain_id = bytes.fromhex(anchor["chainId"])
+            require(len(chain_id) == 32, "invalid chain ID")
+            require(checkpoint_fingerprint(chain_id, lo - 1, binary(raw_blocks[0]["meta"]["hash"], 32)) == previous_fingerprint,
+                    "range predecessor fingerprint mismatch")
+            require(checkpoint_fingerprint(chain_id, hi, binary(raw_blocks[-1]["meta"]["hash"], 32)) == anchor["anchorFingerprint"],
+                    "range end fingerprint mismatch")
+            checkpoint = {"previousHeight": str(previous_height), "simulated": False,
+                          "boundaryFingerprintsMatch": True, "rangeQueries": 2,
+                          "checkpointFingerprint": anchor["anchorFingerprint"] if status == "pass" else None}
         summary = {k: sum(r[k] for r in rows) for k in ("standalone", "aggregate", "embedded", "topLevel", "operations", "documents", "blockSize", "interTxPaddingBytes")}
         summary["totalFee"] = str(sum(int(r["calculatedFee"]) for r in rows))
         summary["emptyBlocks"] = sum(r["topLevel"] == 0 for r in rows)
@@ -427,6 +466,7 @@ def main():
         measurements = [{**{k: t[k] for k in ("label", "index")}, **{k: timer(t[k]) for k in ("explainMs", "queryMs", "rows")}} for t in timings]
         print(json.dumps({"finalizedHeight": str(h), "range": sample["range"],
             "blocks": len(rows), "summary": summary, "queryMeasurements": measurements,
+            **checkpoint,
             "identitySeconds": round(identity_seconds, 6), "queryProcessSeconds": round(query_seconds, 6),
             "validationSeconds": round(time.monotonic() - validation_start, 6),
             "totalSeconds": round(time.monotonic() - start, 6), "ejsonBytes": len(raw.encode("utf-8")),
