@@ -88,10 +88,13 @@ class RestNodeIdentity:
 
 
 @dataclass(frozen=True, slots=True)
-class RestBlockIdentity:
+class BlockIdentity:
     height: int
     network_identifier: int
     block_hash: bytes
+
+
+RestBlockIdentity = BlockIdentity  # Compatibility name for existing REST callers.
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,6 +1,6 @@
 # P1-02 — 型・正規化・取得元プロファイル・読取制約
 
-- 状態: B-3固定環境合格 / C-1 HTTP読取アダプター実装、試験待ち
+- 状態: C-1固定環境合格 / C-2 MongoDB読取アダプター実装、試験待ち
 - 正本: [基本設計](../basic-design.md) 3-7、3-11、9-2、10-1、12
 - 根拠: [P0-08](../phase-0/p0-08-integration-review.md)、[P0-02](../phase-0/p0-02-mongodb-schema.md)、[P0-04](../phase-0/p0-04-protocol.md)
 
@@ -71,3 +71,18 @@ RESTの5固定GETとNodeWatchのAPI/Peer固定GETを型付きメソッドで実�
 接続5秒/読取15秒、pool1、TLS検証有効、環境プロキシ等を無視、リダイレクト追従なし、応答16 MiB上限（Phase 0調査上限を採用）、JSON UTF-8のみ、重複キー/NaN/Infinity拒否、Content-Encodingはidentityのみを許可する。30秒の応答予算は受信中/終了時のチェックであり厳密な実時間強制終了ではない（単一読取タイムアウトとHTTPX内部バッファの影響あり）。再試行は初期実装では0回。予算内最大3試行とバックオフ/全体deadline、負荷検証はP1-04の実行制御で扱う。実装は応答全体を正規化前にメモリへ保持する。
 
 HTTP異常は入力URL/本文を含まないHttpReadErrorに変換し、invalid/unavailableを区別する。正規化エラーも別途保持する。通信失敗からのNodeSnapshot状態生成、NodeWatchの指標別品質統合は後続。node/server・node/health・NodeWatch補助経路は未実装。ログ設定やトレース/外部ライブラリの出力制御、実際のソケット/TLS検証は未検証。C-1のMockTransport試験を追加したが固定環境未実行。C-2 MongoDB固定読取・クエリ計画ガード、C-3 隔離環境と統合受入は残る。実機接続・定期起動・依存変更なし。
+
+
+## 10. C-1固定環境試験結果
+
+運用者提供ログ（539d5d3、sakia）: Python 3.15.2、lock 21 packages / 1ms、Ruff lint合格、19 files already formatted、pytest 84/84合格（0.98秒）、HTTP読取18件。初回import順序とwith整形差分は7e49899/539d5d3で修正。モック試験であり実ソケット/TLSの検証ではない。
+
+## 11. C-2 固定MongoDB読取境界
+
+catapult固定DB、blocks/transactions/finalizedBlocksのみ。公開factoryはenabled、認証/ホスト設定再検証、候補プロファイルの実行許可を接続前に検査する。現状全falseで実機接続不可。認証情報は接続時のみ指定環境変数から取得し欠損なら停止。無認証リモート禁止、認証リモートTLS、directConnection、SRV/任意URIなし、最大pool2、driver再試行なし。認証DBでの実際の権限・DNSによる接続先の信頼は別途検証する。
+
+固定操作は単一Heightの識別、連続Heightのblocks、同範囲のtransactions、epoch/pointの確定記録、timestamp開始/終了境界。識別用BlockIdentityは取得元非依存としREST既存名は互換alias。HeightのBSON long化、固定projection、既存索引のqueryPlannerを毎回確認し、許可する直列LIMIT/FETCH/PROJECTION/IXSCAN以外、期待索引/キー順/方向不一致、multikey/partial/sparseは停止。SBEのqueryPlanラッパーを許容する。explainと実検索は同一形状だが実行計画を固定・保証するものではない。索引追加/強制hintなし。任意find/commandやMongoClientの公開APIなし。PyMongo内部の接続・認証・カーソル管理コマンドは必要な通信であり業務書込ではない。
+
+暫定ガードはHeight最大2000、Tx文書20000、再BSON化サイズ合計32 MiB（操作別）、batchSize500、30秒のCSOTとmaxTimeMS。Txは上限+1で打ち切り超過拒否、blockは件数/連続Height確認、親子照合は正規化層。上限は運用確定値でなくP1-04で高密度・メモリ・分割再取得等を検証する。32 MiBはPython RSSやドライバー受信バッファの上限ではない。timestamp境界と確定記録はチェーン確定の証明ではない。取得範囲の確定ゲート・世代・実版照合はP1-03、Tx件数/fee/size完全性と実カーソル/予算はP1-04。確定round検索は符号付き非負範囲のみ、上位符号境界は保留。
+
+固定環境未試験。fake DBでクエリ形状、禁止計画、入力検証、上限、秘密非混入、候補実行拒否を確認する試験を追加した。実DBの権限強制、全操作の正規化/投影照合、ログ/traceの秘匿、C-3隔離環境試験、wheel資源同梱は残る。読み取り以外の業務経路を追加せず、実機接続・索引変更・本番timer・依存変更なし。
