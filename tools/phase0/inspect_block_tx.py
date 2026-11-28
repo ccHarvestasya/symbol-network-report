@@ -292,15 +292,19 @@ def main():
     mode.add_argument("--range-100", action="store_true")
     mode.add_argument("--range-500", action="store_true",
                       help="Fixed 500-height sample including known aggregates")
+    mode.add_argument("--range-2000", action="store_true",
+                      help="Fixed 2000-height sample containing the 500-height sample")
     mode.add_argument("--height-range", nargs=2, type=int, metavar=("LO", "HI"),
                       help="Bounded confirmed range, at most 100 heights")
     args = p.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
     if args.mongo_container is not None:
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
-    range_mode = args.range_100 or args.range_500 or args.height_range is not None
-    max_blocks = 500 if args.range_500 else 100
-    lo, hi = args.height_range or ((3926301, 3926800) if args.range_500 else (3930175, 3930274))
+    range_mode = args.range_100 or args.range_500 or args.range_2000 or args.height_range is not None
+    max_blocks = 2000 if args.range_2000 else 500 if args.range_500 else 100
+    fixed_range = ((3926001, 3928000) if args.range_2000 else
+                   (3926301, 3926800) if args.range_500 else (3930175, 3930274))
+    lo, hi = args.height_range or fixed_range
     require(2 <= lo <= hi <= 2**63 - 1 and hi - lo < max_blocks, "invalid bounded range")
     start = time.monotonic()
     connection_args = (["--mongo-container", args.mongo_container] if args.mongo_container
