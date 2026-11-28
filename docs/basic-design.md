@@ -1,9 +1,9 @@
 # Symbol Network Report — 基本設計・決定記録
 
-- 状態: 策定中（STEP 3-2 まで承認済み、全体凍結前）
+- 状態: 策定中（STEP 3-3 まで承認済み、全体凍結前）
 - 更新日: 2026-11-28
 - 対象: v1.0
-- 次の検討: STEP 3-3 Symbol REST API
+- 次の検討: STEP 3-4 NodeWatch API
 
 本書は承認済み設計方針の正本とする。未決事項、実装検証待ち事項、将来拡張案は確定仕様と区別する。以降のSTEPでは本書を参照し、承認された内容を逐次追記・修正する。例示データは仕様ではないため保存対象外とする。
 
@@ -207,6 +207,15 @@ v1.0は独立運用可能な基盤: MongoDB/REST、両ネットワーク・世�
 - ブロック容量上限の計数方法は稼働版のCatapult実装と設定値でも確認する。
 - 結果と対象バージョン、取得可否、差異、条件付き指標の採否をリポジトリの検証記録へ残す。接続情報・認証情報はコミットしない。結果に応じ設計変更を明示承認し、実機未検証の状態を検証済みにしない。
 
+### 3-3 Symbol REST API — C案（基本情報取得・整合性検証）
+- 必須取得先: GET /chain/info、/network/properties、/node/info、/blocks/{height}。補助: /node/server、/node/health、/network/fees/transaction。ブロック・Tx履歴の全量取得、accountsによる状態復元、/node/peersによる一覧代替、ファイナライズ証明詳細、WebSocketは初期対象外。
+- ネットワーク設定の原本と正規化値を保存する。候補: network.identifier/generationHashSeed/epochAdjustment、chain.blockGenerationTargetTime/blockTimeSmoothingFactor/maxDifficultyBlocks/maxTransactionsPerBlock/currencyMosaicId/importanceGrouping/votingSetGrouping/minHarvesterBalance/minVoterBalance/defaultDynamicFeeMultiplier、forkHeights。正確な名称・型・単位・存在条件は実機確認する。
+- MongoDBとの同一チェーン確認: ネットワーク識別子、設定されたGeneration Hash Seed、Nemesis Blockのハッシュ、共通のファイナライズ済みHeightのハッシュ、対象期間の取得可能範囲を検証する。MongoDBのmeta.generationHashはブロック固有でありSeedと直接比較しない。チェーン不一致時は中止。厳密な照合手順は3-8/3-9で定義。
+- ネットワーク設定の差分と取得日時を記録し、変更検出日時と適用Heightを区別する。過去Heightには検証済みの適用設定のみ使用し、不明なら設定依存指標を算出不能とする。
+- チェーン識別・ファイナライズ確認・必須ブロック照合の失敗時は新規統計を確定しない。設定取得失敗時は対象Heightに適用可能な検証済み設定のみ再利用する。補助情報の失敗は取得不能として続行。確定済み統計からのレポート再生成はREST不要。
+- 自前ノードを接続先とし、NodeWatch等からの自動接続先切替は行わない。GETのみ、実行開始時の取得結果を再利用し必要なハッシュだけ照合する。接続/読み取りタイムアウト・再試行に上限を設け、終了時にHTTP接続を解放する。定期ヘルスチェック・常駐処理なし。暫定値は接続5秒、読取15秒、最大3試行（3-6等で確定）。
+- 実機検証は未実施。実装前に対象Mainnet/TestnetのREST APIの稼働バージョン、各エンドポイント、レスポンス構造、設定名・単位・数値文字列表現、ハッシュ照合、異常応答を読み取り専用で確認し、結果をリポジトリに記録する。
+
 ### STEP 3の検討順序
 3-2 MongoDBスキーマ・取得項目、3-3 Symbol REST API、3-4 NodeWatch API、3-5 日時・Height範囲の解決、3-6 取得効率・負荷制御、3-7 共通データモデル・正規化、3-8 ネットワーク・チェーン世代識別、3-9 整合性・完全性検証、3-10 取得障害・欠損処理、3-11 プロトコル・スキーマ変更対応。
 
@@ -229,8 +238,9 @@ v1.0は独立運用可能な基盤: MongoDB/REST、両ネットワーク・世�
 | 2-12 | 指標優先度・初期実装範囲 | C案確定（全バージョン非常駐） |
 | 3-1 | データ取得アーキテクチャ | C案確定 |
 | 3-2 | MongoDBスキーマ・取得項目 | C案確定（実機検証待ち） |
-| 3-3 | Symbol REST API | 次回 |
-| 3-4〜3-11 | データ取得・正規化の詳細 | 未決定 |
+| 3-3 | Symbol REST API | C案確定（実機検証待ち） |
+| 3-4 | NodeWatch API | 次回 |
+| 3-5〜3-11 | データ取得・正規化の詳細 | 未決定 |
 | 4 | 集計エンジン | 未決定 |
 | 5 | 永続化・履歴 | 未決定 |
 | 6 | 可視化 | 未決定 |
