@@ -8,8 +8,8 @@ from symbol_network_report.http_reads import (
     HttpReadError,
     _JsonReader,
     _NodeWatchReader,
-    _RestReader,
     _rest_origin,
+    _RestReader,
     open_nodewatch,
     open_rest,
 )
