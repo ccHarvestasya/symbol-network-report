@@ -80,7 +80,12 @@ function atHeight(h) {
     return sample(h, h, prev);
 }
 let result;
-if (rangeMode) {
+if (splitMode) {
+    result = {};
+    result.whole = sample(NumberLong("3926451"), NumberLong("3926550"), NumberLong("3926450"));
+    result.first = sample(NumberLong("3926451"), NumberLong("3926500"), NumberLong("3926450"));
+    result.second = sample(NumberLong("3926501"), NumberLong("3926550"), NumberLong("3926500"));
+} else if (rangeMode) {
     result = {range100: sample(NumberLong(rangeParams.lo), NumberLong(rangeParams.hi), NumberLong(rangeParams.prev))};
 } else if (paddingMode) {
     result = {};
@@ -294,15 +299,18 @@ def main():
                       help="Fixed 500-height sample including known aggregates")
     mode.add_argument("--range-2000", action="store_true",
                       help="Fixed 2000-height sample containing the 500-height sample")
+    mode.add_argument("--split-check", action="store_true",
+                      help="Fixed nonempty 100-height split comparison with simulated caps")
     mode.add_argument("--height-range", nargs=2, type=int, metavar=("LO", "HI"),
                       help="Bounded confirmed range, at most 100 heights")
     args = p.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
     if args.mongo_container is not None:
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
-    range_mode = args.range_100 or args.range_500 or args.range_2000 or args.height_range is not None
+    range_mode = args.range_100 or args.range_500 or args.range_2000 or args.split_check or args.height_range is not None
     max_blocks = 2000 if args.range_2000 else 500 if args.range_500 else 100
-    fixed_range = ((3926001, 3928000) if args.range_2000 else
+    fixed_range = ((3926451, 3926550) if args.split_check else
+                   (3926001, 3928000) if args.range_2000 else
                    (3926301, 3926800) if args.range_500 else (3930175, 3930274))
     lo, hi = args.height_range or fixed_range
     require(2 <= lo <= hi <= 2**63 - 1 and hi - lo < max_blocks, "invalid bounded range")
@@ -329,6 +337,7 @@ def main():
          "--eval", "const aggregateMode = " + json.dumps(args.aggregate_samples)
          + "; const paddingMode = " + json.dumps(args.padding_sample)
          + "; const rangeMode = " + json.dumps(range_mode)
+         + "; const splitMode = " + json.dumps(args.split_check)
          + "; const rangeParams = " + json.dumps({"lo": str(lo), "hi": str(hi), "prev": str(lo - 1),
                                                    "blockLimit": hi - lo + 2}) + ";\n" + JS],
         capture_output=True, text=True, timeout=60)
@@ -340,7 +349,8 @@ def main():
     require(len(raw.encode("utf-8")) <= 16 * 1024 * 1024, "diagnostic output too large")
     data = json.loads(raw)
     timings = data["timings"] if range_mode else None
-    samples = {k: check_sample(v, h, max_blocks if range_mode else 10)
+    simulated_caps = {"whole": 3926550, "first": 3926500, "second": 3926550} if args.split_check else {}
+    samples = {k: check_sample(v, simulated_caps.get(k, h), max_blocks if range_mode else 10)
                for k, v in (data["samples"] if range_mode else data).items()}
     if not samples and args.padding_sample:
         print(json.dumps({"finalizedHeight": str(h), "samples": {},
@@ -362,6 +372,39 @@ def main():
         args.padding_sample and not padding_covered)
     status = "candidate_mismatch" if not passed else (
         "coverage_incomplete" if incomplete else "pass")
+    if args.split_check:
+        expected_ranges = {"whole": ["3926451", "3926550"],
+                           "first": ["3926451", "3926500"],
+                           "second": ["3926501", "3926550"]}
+        require(set(samples) == set(expected_ranges), "split sample labels mismatch")
+        require(all(samples[k]["range"] == bounds for k, bounds in expected_ranges.items()),
+                "split sample ranges mismatch")
+        source = data["samples"]
+        whole, first, second = (source[k] for k in ("whole", "first", "second"))
+        whole_rows, first_rows, second_rows = (samples[k]["rows"] for k in ("whole", "first", "second"))
+        def by_id(docs):
+            keys = [oid(d["_id"]) for d in docs]
+            require(len(set(keys)) == len(keys), "duplicate Tx ObjectId in split sample")
+            return dict(zip(keys, docs))
+        a, b, c = by_id(whole["txs"]), by_id(first["txs"]), by_id(second["txs"])
+        checks = {
+            "allProtocolChecks": passed,
+            "blockProjectionMatch": whole["blocks"] == first["blocks"] + second["blocks"][1:],
+            "boundaryReferenceMatch": first["blocks"][-1] == second["blocks"][0],
+            "transactionProjectionMatch": not (a.keys() - (b.keys() | c.keys())) and not (b.keys() & c.keys()) and a == (b | c),
+            "perHeightStatisticsMatch": whole_rows == first_rows + second_rows,
+            "indexContinuityMatch": all(r["topLevelIndexZeroBasedContiguous"] and
+                r["embeddedIndexZeroBasedContiguous"] for sample in samples.values() for r in sample["rows"]),
+            "nonemptyBothParts": bool(b) and bool(c),
+        }
+        result = "pass" if all(checks.values()) else "candidate_mismatch"
+        print(json.dumps({"actualFinalizedHeight": str(h), "simulated": True,
+            "effectiveFinalizedCaps": simulated_caps, "ranges": expected_ranges,
+            "blocks": {k: len(v["rows"]) for k, v in samples.items()},
+            "txDocuments": {k: len(v["txs"]) for k, v in source.items()},
+            "checks": checks, "totalSeconds": round(time.monotonic() - start, 6),
+            "result": result}, indent=2))
+        return 0 if result == "pass" else 1
     if range_mode:
         sample = samples["range100"]
         rows = sample["rows"]
