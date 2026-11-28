@@ -113,9 +113,7 @@ def _projection(fields: tuple[str, ...]) -> dict:
     return {"_id": int("_id" in fields), **dict.fromkeys(fields, 1)}
 
 
-def _check_plan(
-    result: dict, index: tuple[tuple[str, int], ...], *, direction: str | None
-) -> None:
+def _check_plan(result: dict, index: tuple[tuple[str, int], ...], *, direction: str | None) -> None:
     """Only a classic linear indexed winning plan is supported initially."""
     planner = result.get("queryPlanner")
     if type(planner) is not dict:
