@@ -51,7 +51,7 @@ B-2は合成入力による試験を追加したが固定環境では未実行�
 
 ## 7. B-3 プロファイル契約
 
-パッケージ内 `src/symbol_network_report/profile_data/` のmongodb.json、symbol-rest.json、nodewatch.jsonを固定候補レジストリの正本に変更し、schema.json（JSON Schema Draft 2020-12）でメタデータとフィールド表の構造を検証する。パッケージ資源として読取り、任意パス・任意ユーザーJSONから登録しない。従来のlist_profiles/require_runtime_profile契約を維持する。runtime_enabledは現段階ではSchemaでもfalse固定。verified_atはPhase 0限定調査日であり本体の正式対応認定日ではない。
+パッケージ内 `src/symbol_network_report/profile_data/` のmongodb.json、symbol-rest.json、nodewatch.jsonを固定候補レジストリの正本に変更し、schema.json（JSON Schema Draft 2020-12）でメタデータとフィールド表の構造を検証する。パッケージ資源として読取り、任意パス・任意ユーザーJSONから登録しない。従来のlist_profiles/require_runtime_profile契約を維持する。runtime_enabledは現段階ではSchemaでもfalse固定（2026-11-29に試験専用として変更。[P1-06準備書](p1-06-live-preparation.md)11節）。verified_atはPhase 0限定調査日であり本体の正式対応認定日ではない。
 
 operation単位でrequired_fields、optional_fields、conditional_fields（条件・必須・禁止）を定義し、BSON型・JSON型・符号復元・値域・適用条件とhandling（normalized/diagnostic/deferred）を記録する。MongoDBの条件表は通常/Importance/Nemesis・トップレベル/Embedded・Aggregateの区別を反映する。RESTは必要4経路と手数料、NodeWatchは一覧のフィールド表を定義する。未実装経路/項目はdeferredで明示する。NodeWatchの必須は提供元契約であり、欠損時に行全体を破棄する指示ではない。
 

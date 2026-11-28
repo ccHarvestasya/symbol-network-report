@@ -1,7 +1,7 @@
 # P1-06 — 実機小範囲試験の事前調査・準備
 
 - 作成日: 2026-11-29
-- 状態: **準備・中断処理の修正は完了。D1（REST/Dockerの限定確認）は許可済みで運用者の実施待ち。本番MongoDBの読取・プロファイル有効化・世代登録/有効化は未承認・未実行**（判断は8節、確認結果は9節）
+- 状態: **試験専用のプロファイル有効化とTestnet T1手順の準備まで完了。T0/T1は未実施で管理者の実行待ち。世代登録・有効化（D12）とcollectは未承認・未実行**（判断は8節、確認結果は9〜10節、T1手順は11節。2〜9節の未承認・未実施の記述は当時の経過）
 - 正本: [基本設計](../basic-design.md) 3-8〜3-10、5-9、10-1
 - 前段: [P1-06](p1-06-vertical-and-live.md)。隔離MongoDB試験は2026-11-29に管理者が合格を受け入れ、追加の隔離再試験は行わない。
 
@@ -123,7 +123,7 @@ curl --noproxy '*' -fsS --connect-timeout 5 --max-time 15 $BASE/chain/info | pyt
 - 証拠の値: `max_heights_per_run = 20`、有効期間は実施予定を含む最大3日（実装上限は90日）、`approved_at` / `expires_at` はUTC。雛形は `examples/operator-evidence.toml`、`examples/config.toml`。
 - データの扱い: 受入用の試験データとし、正式データの起点にはしない案を推奨する。物理削除は8節D8の承認後に限る。
 
-## 6. プロファイル有効化の変更範囲（未実施）
+## 6. プロファイル有効化の変更範囲（計画時の記述。実施結果は11節）
 
 - `runtime_enabled` はプロファイル単位で、**ネットワーク別ではない。** Testnetのために有効化するとMainnetもプロファイル上は許可される。Mainnetは設定の `enabled=false` または設定・証拠の未作成で止める。
 - 変更箇所: `mongodb.json`、`symbol-rest.json`、`schema.json`（現在は `const: false`）、`test_profiles.py`、`test_profile_contracts.py`、`test_cli.py`。`nodewatch.json` はfalseのまま、Schemaでもnodewatchのtrueを拒否する。
@@ -174,7 +174,7 @@ C=(--config $L/config/$N.toml --evidence $L/evidence/$N.toml --network $N --data
 | D7〜D11 | 推奨どおり。実機試験中は開発エージェントを終了し、管理者が設定・証拠を作成して実行 |
 | D12 | **保留。** `chain inspect` 合格後にネットワーク別に承認 |
 
-本番MongoDBの読取は未承認。`chain inspect` はMongoDBを読むため、D2・D6の承認とMongoDB読取の承認が揃うまで実行できない。以下は判断時に提示した内容。
+（回答時点。その後のD2・D6・D9の承認は10節）本番MongoDBの読取は未承認。`chain inspect` はMongoDBを読むため、D2・D6の承認とMongoDB読取の承認が揃うまで実行できない。以下は判断時に提示した内容。
 
 | ID | 判断 | 推奨 | 理由・影響 |
 |---|---|---|---|
@@ -254,3 +254,134 @@ python3 -I tools/phase1/check_live_readiness.py --client 名 --broker 名 --db �
 管理者は2026-11-29 07:47 JSTに、(1)両ネットワークの同期正常、(2)認証なしの残余リスク受容、(3)試験専用プロファイル有効化と限定MongoDB読取を承認・確認した。D2は同一ホストloopback・固定読取に限定したnoneのリスク受容、D6は試験専用コミット方式、D9は同期正常の管理者確認として記録する。D1/D5の事前確認条件は満たす。D3/D4/D7/D8/D10/D11は8節の決定を維持する。実際の認証モードは管理者が手元で確認して設定に記入し、相違時は停止する。
 
 次は開発エージェントがMongoDB/REST候補だけを試験用に有効化する独立コミットを作り、全通常試験と無効設定・証拠欠損・未知版の拒否を確認する。NodeWatchは無効のまま。エージェントは実機接続せず、私有設定・証拠・digestを読まない。管理者がコミットを確認し、エージェントを終了後、Testnet専用設定・証拠をGit外で作成してT0/T1のみ実行する。証拠は最大3日、20 Height/120秒の試験条件を維持。実行直前の資源・同期・認証を再確認する。Mainnet設定・証拠はTestnet合格まで作らない。D12は未承認のまま、T1成功時点で停止して固定コードと一致判定のみを報告する。登録・有効化・collect・本番運用・mainマージ・データ削除は今回の承認に含めない。実機接続・有効化の実施そのものはまだ未実行。
+
+
+## 11. 試験専用の有効化とTestnet T1の手順（2026-11-29）
+
+### 11-1. 実施したこと
+
+| コミット | 内容 |
+|---|---|
+| f102bbf、fc03c3f | 通常試験の接続ガード。試験自身がbindしたloopbackポート以外への接続と名前解決を拒否し、拒否が起きた試験を失敗させる。有効化後は候補の拒否だけで試験の接続を防げないため先に追加した。revertの対象外 |
+| **62fa597** | 試験専用の有効化。mongodb / symbol-rest の `runtime_enabled` をtrueにした。D6により両ネットワークの試験終了後にこの1件をrevertする |
+
+- NodeWatchは無効のまま。Schemaは、有効にできる組を次の完全一致2件に固定した（NodeWatchや、ID・版・対応版を変えた文書をtrueにすると読込自体が失敗する）。
+  - `mongodb-catapult-1.0.3.11-mongo7` 版2（catapult:1.0.3.11、mongodb:7.0.45）
+  - `symbol-rest-2.5.2` 版2（rest:2.5.2）
+- 維持した拒否（いずれも接続・データルート作成より前、終了コード4）: 設定なし/無効、証拠の欠落・権限・不備・確認false・期限切れ・期間逆転・認証/配置の相違、未知版、片方でも無効化されたプロファイル。live操作4種（inspect / register / collect init / collect run）のそれぞれで確認した（期限切れはinspectのみ）。
+- 実行時の版の相違（`source_version_mismatch`）とSeedの相違（`independent_seed_mismatch`）の停止も試験した。模擬試験は許可判定を差し替えず、実際の判定を通す。
+- Mainnet: プロファイルはネットワーク別でないため、Testnet専用ファイルに `--network mainnet` を指定すると `network_disabled`、証拠だけない場合は `operator_evidence_missing` となることを試験した。
+- `mise run check`: **640件合格**（最終状態で5回連続）。修正前は、有効化後の5回中2回で接続ガードのteardownエラーが1件出た（試験本体は合格）。pymongoの監視スレッドが `close()` 後も短時間残り、次の試験中に接続を試みたことが原因で（単独の再現で確認）、fc03c3fで発生元の試験内で待つようにした。
+- 変異確認: 判定を1箇所ずつ弱めた16件を全て検出（初回はsymbol-restのSchema固定1件が未検出で、試験を追加）。
+- revertの予行: 複製上で62fa597は競合なくrevertでき、543件合格。
+- **行っていないこと**: 実機接続、私有ファイル・digestの読取、`/home/tsuduri/snr-live-p106/` の作成・参照、Mainnetの設定・証拠の作成、世代登録・有効化、collect、mainへのマージ。
+
+### 11-2. 準備（管理者、開発エージェントの終了後）
+
+実行は全てtsuduriの同じbash端末で行う。記入した値をコマンド引数に書かない（履歴に残るため）。
+
+```bash
+umask 077
+cd /home/tsuduri/symbol-network-report
+git fetch origin && git status -sb            # feat/phase1-completion、差分なし、originと一致
+git merge-base --is-ancestor 62fa597 HEAD && echo enabled-commit-present
+git show --stat 62fa597                       # 有効化コミットの確認
+mise run check                                # 失敗したら中止
+
+L=/home/tsuduri/snr-live-p106
+N=testnet
+test ! -e "$L" && install -d -m 700 "$L" "$L"/{config,evidence,data,records}
+test ! -e "$L/config/$N.toml"   && install -m 600 examples/config.toml "$L/config/$N.toml"
+test ! -e "$L/evidence/$N.toml" && install -m 600 examples/operator-evidence.toml "$L/evidence/$N.toml"
+```
+
+`$L` が既にある場合は上書きせず、中身を管理者が確認する。雛形のままでは設定は `network_disabled`、証拠は `operator_confirmation_missing` で止まる。`data/trial` は作らない（T1では作成されない）。
+
+#### 設定 `config/testnet.toml`
+
+`vim -n -i NONE "$L/config/$N.toml"`（スワップと履歴を残さない）で編集する。`[networks.testnet]` だけを置き、mainnetの節は書かない。
+
+| キー | 記入 |
+|---|---|
+| `enabled` | 全ての記入と確認が終わった最後に `true` |
+| `mongo.host` / `rest.host` | `"127.0.0.1"`（認証なしはloopbackのIPリテラルだけを受け付ける） |
+| `mongo.port` / `rest.port` | **Testnetの**公開ポート。Mainnetのポートと取り違えない |
+| `mongo.auth` | 管理者が手元で確認した実態。`"none"` でなければ記入せず停止して報告 |
+| `mongo.tls` / `rest.tls` | `false` |
+
+#### 証拠 `evidence/testnet.toml`
+
+`vim -n -i NONE "$L/evidence/$N.toml"` で編集する。キーの追加・削除は拒否される。
+
+| キー | 記入 |
+|---|---|
+| `independent_seed` | 3-1の主根拠（Python SDK v3.3.3のTestnet）とbootstrapプリセットを管理者が自分で開き、一致を確認した64桁hex。**ノードRESTの値を写さない** |
+| `seed_reference` | `"symbol-sdk-py-v3.3.3"` |
+| `epoch_adjustment_seconds` | `1667250467`（3-2、D4） |
+| `catapult_version` / `mongodb_version` / `rest_version` | `"1.0.3.11"` / `"7.0.45"` / `"2.5.2"`。異なる値は `profile_not_approved` で止まる |
+| `catapult_image_digest` / `mongodb_image_digest` / `rest_image_digest` | 運用者のTestnet用digestファイルの `client` / `db` / `rest` の `sha256:…`（`broker` は `client` と同値） |
+| `mongo_auth` | 設定と同じ値 |
+| `deployment` | `"same_host"` |
+| `sync_monitoring_confirmed` / `resource_baseline_confirmed` / `read_approved` | 11-3のT0が全て開始条件内であることを確認した後に `true` |
+| `approval_reference` | 承認記録の名前。例 `"p106-testnet-20261129"`（英数字と `._:-`、64文字以内） |
+| `approved_at` / `expires_at` | `date -u +%FT%TZ` と `date -u -d '+3 days' +%FT%TZ` の出力。引用符なし。**3日以内は実装が強制しない**（上限90日）ため管理者が守る |
+| `max_heights_per_run` | `20` |
+
+確認（値は表示しない。`600 tsuduri` が2行）:
+
+```bash
+stat -c '%a %U' "$L/config/$N.toml" "$L/evidence/$N.toml"
+ls "$L/config" "$L/evidence"                  # testnet.tomlだけ（mainnetとエディターの控えがない）
+```
+
+### 11-3. T0（実行直前）
+
+4節の確認を両ノードについて行う。運用者はTestnet/Mainnetそれぞれで9-2のスクリプトを `--digest-file` なしで実行し、終了コード0と `problems` が空であることを確かめる。認証モード、既存監視の同期状態、低負荷の時間帯を管理者が再確認する。1つでも外れたら証拠の3項目をtrueにせず中止する。その後に証拠の3項目と設定の `enabled` をtrueにする。
+
+### 11-4. T1（chain inspect、1回だけ）
+
+```bash
+umask 077
+cd /home/tsuduri/symbol-network-report
+L=/home/tsuduri/snr-live-p106
+N=testnet
+S=(mise exec -- uv run --locked --no-sync symbol-network-report)
+C=(--config "$L/config/$N.toml" --evidence "$L/evidence/$N.toml" --network "$N" --data-root "$L/data/trial" --budget-seconds 120)
+
+{ date -u +%FT%TZ; git rev-parse HEAD; } | tee "$L/records/t1-$N.meta"
+timeout --preserve-status --signal=INT 180 "${S[@]}" chain inspect "${C[@]}" > "$L/records/t1-$N.json"; rc=$?
+echo "rc=$rc" | tee -a "$L/records/t1-$N.meta"; cat "$L/records/t1-$N.json"
+test ! -e "$L/data/trial" && echo no-data-root
+```
+
+- `--show-chain-id` を付けない。`C` にネットワーク名以外の変更を加えない。
+- 読取内容: RESTは `/node/health`、`/node/info`、`/node/server`、`/network/properties`、`/blocks/1` のGET各1回。MongoDBは `buildInfo`、Height 1の識別項目の `explain`（queryPlanner）と `find` 各1回、およびドライバーの接続確認（hello）。書込み、データルート作成、ジョブ記録はない。
+- 確定Height・Tx・確定記録は読まないため、T1の合格はそれらの互換性を示さない。
+
+合格条件: `rc=0`、`independent_seed_matched` が `true`、`no-data-root` が表示されること。
+
+```json
+{"independent_seed_matched": true, "versions": ["catapult:1.0.3.11", "mongodb:7.0.45", "rest:2.5.2"]}
+```
+
+| 終了コード / code | 意味 | 対応 |
+|---|---|---|
+| 2 | 引数の誤り | 接続なし。入力を確認 |
+| 4 `invalid_configuration`・`network_disabled` | 設定の不備・無効 | 接続なし。管理者が手元で修正 |
+| 4 `cannot_read_evidence`・`unsafe_evidence_file`・`invalid_operator_evidence`・`operator_confirmation_missing`・`invalid_approval_window`・`approval_not_valid_now`・`evidence_auth_mismatch`・`evidence_deployment_mismatch`・`operator_evidence_missing`・`invalid_approval_reference`・`invalid_epoch_adjustment` | 証拠の不備 | 接続なし。管理者が手元で修正 |
+| 4 `profile_not_approved` | 証拠の版が承認版と異なる、または有効化コミットでない | 接続なし。**実版に合わせて緩めず**報告 |
+| 3 `memory_guard`・`disk_guard`・`io_wait_guard`・`resource_unknown` | 資源条件 | 接続なし。解消後に管理者が判断 |
+| 3 `node_unhealthy`・`source_unavailable`・`source_evidence_missing`・`run_budget_exhausted` | 接続後の一時要因の可能性 | 繰り返さず報告 |
+| 4 `source_version_mismatch`・`network_mismatch`・`seed_mismatch`・`independent_seed_mismatch`・`nemesis_hash_mismatch`・`epoch_adjustment_mismatch`・`identity_evidence_missing`・`nemesis_evidence_missing`・`source_invalid`・`source_read_limit`・`source_setup_failed` | 接続後の矛盾・契約外 | **その場で停止**。証拠を実機の値に合わせない |
+| 5 / 6 | 内部エラー / 中断 | 停止して報告 |
+
+「接続なし」の記入修正後の再実行以外は、再試行しない。表にない `code` は停止して報告する。`deployment` / `auth` の相違（`evidence_auth_mismatch` / `evidence_deployment_mismatch`）は記入の誤りか実態の相違かを確認する。`internal error:` は標準エラーにクラス名だけが出る。
+
+### 11-5. T1後の停止
+
+- 終了直後に4節の資源・健康を両ノードで再確認する。
+- 開発側へ伝えるのは、終了コード、`code`（あれば）、`independent_seed_matched`、`no-data-root` の有無、前後の資源判定だけ。Chain ID、Seed、Hash、ポート、digest、設定・証拠の内容は伝えない。
+- **D12（世代登録・有効化）は未承認。** T1が合格しても `--show-chain-id`、`chain register` / `activate`、`collect` へ進まない。Mainnetの設定・証拠も作らない。T1の結果を管理者が確認し、D12を別途判断する。
+- 判断まで間が空く場合は、設定の `enabled` を `false` に戻す。
+
+状態: **手順の準備まで完了。T0/T1は未実施（管理者の実行待ち）。**

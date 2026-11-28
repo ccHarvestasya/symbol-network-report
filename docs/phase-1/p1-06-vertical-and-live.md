@@ -10,7 +10,7 @@
 
 `preflight.py` は接続前にavailable 4GiB未満、データルートの親FS空き10%未満、1秒×3回連続のwa 10%以上で延期する（Phase 0暫定値）。DBコンテナの上限比85%と再同期はReportから観測できないため管理者が実行前に確認する。
 
-CLI: `profiles list`、`metrics list|validate`、`chain list|inspect|register|activate`、`collect init|run`、`jobs list|unblock`。終了コードは0完了、2引数、3 deferred、4 blocked、5 failed、6中断（Ctrl-C時に6を返さない不具合は修正済み、[準備書](p1-06-live-preparation.md) 9-1）。出力は固定コードと件数のみで、Chain IDは管理者が `--show-chain-id` を付けた場合だけ表示する。実行には (1) enabled設定、(2) 有効な管理者確認ファイル、(3) 実行許可済みプロファイル、(4) 登録・有効化済み世代の全てが必要。(3)は全候補がfalseのため、現時点では全live操作が接続・データルート作成前に `profile_not_approved` で停止する。
+CLI: `profiles list`、`metrics list|validate`、`chain list|inspect|register|activate`、`collect init|run`、`jobs list|unblock`。終了コードは0完了、2引数、3 deferred、4 blocked、5 failed、6中断（Ctrl-C時に6を返さない不具合は修正済み、[準備書](p1-06-live-preparation.md) 9-1）。出力は固定コードと件数のみで、Chain IDは管理者が `--show-chain-id` を付けた場合だけ表示する。実行には (1) enabled設定、(2) 有効な管理者確認ファイル、(3) 実行許可済みプロファイル、(4) 登録・有効化済み世代の全てが必要。(3)は当時は全候補がfalseで、全live操作が接続・データルート作成前に `profile_not_approved` で停止していた（62fa597以降の状態は末尾の追記）。
 
 ## 2. 模擬縦断試験（2026-11-29、sakia・tsuduri）
 
@@ -132,3 +132,5 @@ mise exec -- uv run --locked --no-sync python tools/phase1/check_isolated_mongo.
 
 
 2026-11-29追記: [実機試験準備書10節](p1-06-live-preparation.md#10-運用者確認と管理者承認2026-11-29)にD1/D5の運用者確認とD2/D6/D9の管理者承認を記録した。現在は試験専用有効化コミットとTestnet T1の準備段階。世代登録・有効化、collect、Mainnet試験は後続判定まで保留する。上記の未承認・未実施記述は当時の経過として扱う。
+
+2026-11-29追記2: 62fa597で試験専用にMongoDB・Symbol RESTプロファイルを有効化した（NodeWatchは無効のまま、通常試験640件合格）。Testnetの設定・証拠の作成とT1の手順は[準備書11節](p1-06-live-preparation.md#11-試験専用の有効化とtestnet-t1の手順2026-11-29)。T1は未実施、D12は未承認。4〜5節の手順は要約であり、T1は準備書11節に従い、5節の2以降へ進まない。

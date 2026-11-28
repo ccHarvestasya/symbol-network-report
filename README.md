@@ -1,6 +1,6 @@
 # Symbol Network Report
 
-Symbol Mainnet / Testnetの確定済みオンチェーンデータを継続的に差分集計し、統計と定型レポートを提供する独立した有限バッチ基盤。現在はPhase 1（v0.1）の開発中で、取得から保存までの最小構成を模擬環境で検証済み。実機読取は未許可で、本番集計は未開始。
+Symbol Mainnet / Testnetの確定済みオンチェーンデータを継続的に差分集計し、統計と定型レポートを提供する独立した有限バッチ基盤。現在はPhase 1（v0.1）の開発中で、取得から保存までの最小構成を模擬環境で検証済み。限定的な実機試験の準備中で、本番集計は未開始。
 
 - [基本設計（正本）](docs/basic-design.md)
 - [Phase 0 統合評価](docs/phase-0/p0-08-integration-review.md)
