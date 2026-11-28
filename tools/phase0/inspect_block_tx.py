@@ -68,7 +68,7 @@ if (!rangeMode && !latest.length) throw Error("SNR_NO_TX_SAMPLE");
 function sample(lo, hi, prev) {
     const blocks = read("BLOCK_RANGE", "blocks",
         {"block.height": {$gte: prev, $lte: hi}},
-        {"block.height": 1}, blockProjection, rangeMode ? 101 : 12, "block.height_-1");
+        {"block.height": 1}, blockProjection, rangeMode ? rangeParams.blockLimit : 12, "block.height_-1");
     const txs = read("TX_RANGE", "transactions",
         {"meta.height": {$gte: lo, $lte: hi}},
         {"meta.height": 1}, txProjection, 1001, "meta.height_-1");
@@ -290,15 +290,18 @@ def main():
     mode.add_argument("--aggregate-samples", action="store_true")
     mode.add_argument("--padding-sample", action="store_true")
     mode.add_argument("--range-100", action="store_true")
+    mode.add_argument("--range-500", action="store_true",
+                      help="Fixed 500-height sample including known aggregates")
     mode.add_argument("--height-range", nargs=2, type=int, metavar=("LO", "HI"),
                       help="Bounded confirmed range, at most 100 heights")
     args = p.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
     if args.mongo_container is not None:
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
-    range_mode = args.range_100 or args.height_range is not None
-    lo, hi = args.height_range or (3930175, 3930274)
-    require(2 <= lo <= hi <= 2**63 - 1 and hi - lo < 100, "invalid bounded range")
+    range_mode = args.range_100 or args.range_500 or args.height_range is not None
+    max_blocks = 500 if args.range_500 else 100
+    lo, hi = args.height_range or ((3926301, 3926800) if args.range_500 else (3930175, 3930274))
+    require(2 <= lo <= hi <= 2**63 - 1 and hi - lo < max_blocks, "invalid bounded range")
     start = time.monotonic()
     connection_args = (["--mongo-container", args.mongo_container] if args.mongo_container
                        else ["--mongo-port", str(args.mongo_port)])
@@ -322,7 +325,8 @@ def main():
          "--eval", "const aggregateMode = " + json.dumps(args.aggregate_samples)
          + "; const paddingMode = " + json.dumps(args.padding_sample)
          + "; const rangeMode = " + json.dumps(range_mode)
-         + "; const rangeParams = " + json.dumps({"lo": str(lo), "hi": str(hi), "prev": str(lo - 1)}) + ";\n" + JS],
+         + "; const rangeParams = " + json.dumps({"lo": str(lo), "hi": str(hi), "prev": str(lo - 1),
+                                                   "blockLimit": hi - lo + 2}) + ";\n" + JS],
         capture_output=True, text=True, timeout=60)
     if result.returncode:
         raise ValueError(mongo_failure_reason(result))
@@ -332,7 +336,7 @@ def main():
     require(len(raw.encode("utf-8")) <= 16 * 1024 * 1024, "diagnostic output too large")
     data = json.loads(raw)
     timings = data["timings"] if range_mode else None
-    samples = {k: check_sample(v, h, 100 if range_mode else 10)
+    samples = {k: check_sample(v, h, max_blocks if range_mode else 10)
                for k, v in (data["samples"] if range_mode else data).items()}
     if not samples and args.padding_sample:
         print(json.dumps({"finalizedHeight": str(h), "samples": {},
@@ -357,12 +361,19 @@ def main():
     if range_mode:
         sample = samples["range100"]
         rows = sample["rows"]
-        require(len(rows) == hi - lo + 1, "incomplete bounded range")
+        require(sample["range"] == [str(lo), str(hi)] and len(rows) == hi - lo + 1,
+                "incomplete bounded range")
         require(all(r["topLevelIndexZeroBasedContiguous"] and r["embeddedIndexZeroBasedContiguous"] for r in rows), "index continuity mismatch")
         summary = {k: sum(r[k] for r in rows) for k in ("standalone", "aggregate", "embedded", "topLevel", "operations", "documents", "blockSize", "interTxPaddingBytes")}
         summary["totalFee"] = str(sum(int(r["calculatedFee"]) for r in rows))
         summary["emptyBlocks"] = sum(r["topLevel"] == 0 for r in rows)
         summary["importanceBlocks"] = sum(r["blockType"] == 33347 for r in rows)
+        summary["cosignatureCount"] = sum(r["cosignatureCount"] for r in rows)
+        summary["maxDocumentsPerBlock"] = max(r["documents"] for r in rows)
+        aggregate_counts = Counter()
+        for row in rows:
+            aggregate_counts.update(row["aggregateTypeCounts"])
+        summary["aggregateTypeCounts"] = dict(aggregate_counts)
         def timer(v):
             return bson_number(v, "$numberInt", 2**31 - 1)
         # EJSON encodes JS integer timing/count values as $numberInt.
