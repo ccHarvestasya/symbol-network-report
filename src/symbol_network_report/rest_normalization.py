@@ -43,9 +43,7 @@ def _object(value: object) -> dict:
     return value
 
 
-def _integer(
-    value: object, maximum: int, *, minimum: int = 0, allow_string: bool = False
-) -> int:
+def _integer(value: object, maximum: int, *, minimum: int = 0, allow_string: bool = False) -> int:
     if allow_string and type(value) is str and re.fullmatch(r"[0-9]{1,20}", value):
         value = int(value)
     if type(value) is not int or not minimum <= value <= maximum:

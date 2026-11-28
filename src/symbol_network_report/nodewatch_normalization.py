@@ -128,7 +128,11 @@ def normalize_node_snapshot(
     if type(raw) is not list:
         raise NodeWatchNormalizationError("expected NodeWatch array")
     rows = tuple(_row(item) for item in raw)
-    reasons = ["source_observation_time_unknown", "coverage_unverified", "chain_identity_unverified"]
+    reasons = [
+        "source_observation_time_unknown",
+        "coverage_unverified",
+        "chain_identity_unverified",
+    ]
     if not rows:
         reasons.append("empty_observed_list")
     if any(row.issues for row in rows):
