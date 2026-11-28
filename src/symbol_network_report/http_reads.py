@@ -1,7 +1,7 @@
 """Fixed HTTP reads; production factories remain blocked by candidate profiles."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from time import monotonic
@@ -35,9 +35,11 @@ from symbol_network_report.rest_normalization import (
 
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _RESPONSE_BUDGET_SECONDS = 30
+_READ_SECONDS = 15.0
+_CONNECT_SECONDS = 5.0
 _MAX_HEIGHT = (1 << 63) - 1
 
-type FailureKind = Literal["unavailable", "missing", "invalid"]
+type FailureKind = Literal["unavailable", "missing", "budget", "invalid"]
 
 _TRANSIENT_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 
@@ -92,7 +94,7 @@ def _invalid_constant(_value: str) -> None:
 
 def _client() -> httpx.Client:
     return httpx.Client(
-        timeout=httpx.Timeout(15.0, connect=5.0, pool=5.0),
+        timeout=httpx.Timeout(_READ_SECONDS, connect=_CONNECT_SECONDS, pool=_CONNECT_SECONDS),
         limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
         verify=True,
         trust_env=False,
@@ -105,17 +107,36 @@ class _JsonReader:
     """Private transport boundary; only the typed readers select operations."""
 
     def __init__(
-        self, client: httpx.Client, origin: str, *, max_bytes: int = _MAX_RESPONSE_BYTES
+        self,
+        client: httpx.Client,
+        origin: str,
+        *,
+        max_bytes: int = _MAX_RESPONSE_BYTES,
+        remaining: Callable[[], float] | None = None,
     ) -> None:
         self._client = client
         self._origin = origin
         self._max_bytes = max_bytes
+        self._remaining = remaining
 
     def _get(self, path: str, *, params: dict[str, str] | None = None) -> object:
-        deadline = monotonic() + _RESPONSE_BUDGET_SECONDS
+        budget: float = _RESPONSE_BUDGET_SECONDS
+        if self._remaining is not None:
+            budget = min(budget, self._remaining())
+            if budget <= 0:
+                raise HttpReadError("budget", "run budget exhausted")
+        deadline = monotonic() + budget
         try:
             with self._client.stream(
-                "GET", self._origin + path, params=params, follow_redirects=False
+                "GET",
+                self._origin + path,
+                params=params,
+                follow_redirects=False,
+                timeout=httpx.Timeout(
+                    min(_READ_SECONDS, budget),
+                    connect=min(_CONNECT_SECONDS, budget),
+                    pool=min(_CONNECT_SECONDS, budget),
+                ),
             ) as response:
                 if response.status_code != 200:
                     raise _status_error(response)
@@ -210,13 +231,17 @@ class _NodeWatchReader:
 
 @contextmanager
 def open_rest(
-    config: NetworkConfig, *, profile_id: str, versions: tuple[str, ...]
+    config: NetworkConfig,
+    *,
+    profile_id: str,
+    versions: tuple[str, ...],
+    remaining: Callable[[], float] | None = None,
 ) -> Iterator[_RestReader]:
     network = _network(config)
     origin = _rest_origin(config)
     require_runtime_profile(profile_id, "symbol-rest", versions)
     with _client() as client:
-        yield _RestReader(_JsonReader(client, origin), network)
+        yield _RestReader(_JsonReader(client, origin, remaining=remaining), network)
 
 
 @contextmanager

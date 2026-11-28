@@ -92,7 +92,9 @@ def test_identity_uses_fixed_find(database) -> None:
         limit=2,
         batch_size=2,
         max_time_ms=30000,
+        hint="block.height_-1",
     )
+    assert explain["explain"]["hint"] == "block.height_-1"
 
 
 @pytest.mark.parametrize("height", [True, 0, -1, 1 << 63, {"$ne": 0}])
@@ -147,7 +149,7 @@ def test_transport_failure_redacted(database) -> None:
 
 def test_tx_range_limit_and_no_partial_result(database, monkeypatch: pytest.MonkeyPatch) -> None:
     wrapper, db, collection = database
-    monkeypatch.setattr("symbol_network_report.mongo_reads._MAX_TX_ROWS", 1)
+    monkeypatch.setattr("symbol_network_report.mongo_reads.MAX_TX_ROWS", 1)
     db.command.return_value = plan("meta.height")
     collection.find.return_value = nullcontext(iter([identity(), identity()]))
     with pytest.raises(MongoReadError, match="row limit"):

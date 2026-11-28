@@ -2,7 +2,7 @@
 
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Literal
 
@@ -33,8 +33,8 @@ from symbol_network_report.mongo_normalization import (
 from symbol_network_report.profiles import require_runtime_profile
 
 _MAX_HEIGHT = (1 << 63) - 1
-_MAX_BLOCKS = 2000
-_MAX_TX_ROWS = 20_000
+MAX_CHUNK_BLOCKS = 2000
+MAX_TX_ROWS = 20_000
 _MAX_BSON_BYTES = 32 * 1024 * 1024
 _BATCH_SIZE = 500
 _TIMEOUT_MS = 30_000
@@ -89,7 +89,7 @@ _TX_INDEX = (("meta.height", -1),)
 _ROUND_INDEX = (("block.finalizationEpoch", -1), ("block.finalizationPoint", -1))
 
 
-type FailureKind = Literal["unavailable", "missing", "limit", "invalid"]
+type FailureKind = Literal["unavailable", "missing", "limit", "budget", "incomplete", "invalid"]
 
 
 class MongoReadError(RuntimeError):
@@ -120,7 +120,7 @@ def _height(value: object) -> Int64:
 
 def _range(low: int, high: int) -> dict:
     lower, upper = _height(low), _height(high)
-    if upper < lower or upper - lower + 1 > _MAX_BLOCKS:
+    if upper < lower or upper - lower + 1 > MAX_CHUNK_BLOCKS:
         raise MongoReadError("invalid height range")
     return {"$gte": lower, "$lte": upper}
 
@@ -218,9 +218,23 @@ def _client_options(config: MongoConfig) -> dict:
 
 
 class _MongoReader:
-    def __init__(self, database, network: int) -> None:
+    """Fixed reads; remaining() supplies the caller's run budget in seconds."""
+
+    def __init__(
+        self, database, network: int, *, remaining: Callable[[], float] | None = None
+    ) -> None:
         self._database = database
         self._network = network
+        self._remaining = remaining
+
+    def _timeout_ms(self) -> int:
+        """Never outlive the run budget; MongoDB treats zero as unlimited."""
+        if self._remaining is None:
+            return _TIMEOUT_MS
+        left = int(self._remaining() * 1000)
+        if left < 1:
+            raise MongoReadError("run budget exhausted", "budget")
+        return min(left, _TIMEOUT_MS)
 
     def _read(
         self,
@@ -234,29 +248,34 @@ class _MongoReader:
         direction: str | None = None,
     ) -> list[dict]:
         projection = _projection(fields)
+        limit_ms = self._timeout_ms()
+        # The plan check is advisory; the hint makes a missing index an error, not a scan.
+        hint = "_".join(f"{key}_{order}" for key, order in index)
         command = {
             "find": collection,
             "filter": filters,
             "projection": projection,
             "limit": limit,
             "batchSize": min(limit, _BATCH_SIZE),
-            "maxTimeMS": _TIMEOUT_MS,
+            "maxTimeMS": limit_ms,
+            "hint": hint,
         }
         if sort:
             command["sort"] = dict(sort)
         rows = []
         byte_count = 0
         try:
-            with timeout(_TIMEOUT_MS / 1000):
+            with timeout(limit_ms / 1000):
                 plan = self._database.command(
-                    {"explain": command, "verbosity": "queryPlanner", "maxTimeMS": _TIMEOUT_MS}
+                    {"explain": command, "verbosity": "queryPlanner", "maxTimeMS": limit_ms}
                 )
                 _check_plan(plan, index, direction=direction)
                 kwargs = {
                     "projection": projection,
                     "limit": limit,
                     "batch_size": min(limit, _BATCH_SIZE),
-                    "max_time_ms": _TIMEOUT_MS,
+                    "max_time_ms": limit_ms,
+                    "hint": hint,
                 }
                 if sort:
                     kwargs["sort"] = list(sort)
@@ -274,9 +293,10 @@ class _MongoReader:
 
     def server_version(self) -> str:
         """Fixed metadata read; compared with the approved profile versions."""
+        limit_ms = self._timeout_ms()
         try:
-            with timeout(_TIMEOUT_MS / 1000):
-                result = self._database.command({"buildInfo": 1, "maxTimeMS": _TIMEOUT_MS})
+            with timeout(limit_ms / 1000):
+                result = self._database.command({"buildInfo": 1, "maxTimeMS": limit_ms})
         except PyMongoError as error:
             raise MongoReadError("MongoDB read failed", _failure_kind(error)) from None
         version = result.get("version") if type(result) is dict else None
@@ -316,7 +336,7 @@ class _MongoReader:
         )
         records = tuple(normalize_block(row, expected_network=self._network) for row in rows)
         if tuple(row.height for row in records) != tuple(range(low, high + 1)):
-            raise MongoReadError("block range incomplete or inconsistent")
+            raise MongoReadError("block range incomplete or inconsistent", "incomplete")
         return records
 
     def transactions(
@@ -328,11 +348,11 @@ class _MongoReader:
             {"meta.height": bounds},
             _TX_FIELDS,
             _TX_INDEX,
-            limit=_MAX_TX_ROWS + 1,
+            limit=MAX_TX_ROWS + 1,
             sort=(("meta.height", 1),),
             direction="backward",
         )
-        if len(rows) > _MAX_TX_ROWS:
+        if len(rows) > MAX_TX_ROWS:
             raise MongoReadError("transaction row limit exceeded", "limit")
         top, embedded = normalize_transactions(rows, expected_network=self._network)
         if any(not low <= row.height <= high for row in (*top, *embedded)):
@@ -383,7 +403,11 @@ class _MongoReader:
 
 @contextmanager
 def open_mongo(
-    config: NetworkConfig, *, profile_id: str, versions: tuple[str, ...]
+    config: NetworkConfig,
+    *,
+    profile_id: str,
+    versions: tuple[str, ...],
+    remaining: Callable[[], float] | None = None,
 ) -> Iterator[_MongoReader]:
     if config.enabled is not True:
         raise MongoReadError("network disabled")
@@ -397,6 +421,6 @@ def open_mongo(
     except PyMongoError, ValueError:
         raise MongoReadError("MongoDB client setup failed") from None
     try:
-        yield _MongoReader(client["catapult"], network)
+        yield _MongoReader(client["catapult"], network, remaining=remaining)
     finally:
         client.close()

@@ -22,6 +22,8 @@ def source_check_error(error: Exception) -> ChainCheckError:
         return ChainCheckError("source_unavailable", "deferred")
     if kind == "missing":
         return ChainCheckError("source_evidence_missing", "deferred")
+    if kind == "budget":
+        return ChainCheckError("run_budget_exhausted", "deferred")
     if kind == "limit":
         return ChainCheckError("source_read_limit")
     return ChainCheckError("source_invalid")
