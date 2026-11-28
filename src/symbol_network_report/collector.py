@@ -149,8 +149,8 @@ def _execute(
     except sqlite3.Error:
         code = "storage_failed"
     except KeyboardInterrupt:
+        # Returned, not raised: the caller reports what was actually committed.
         state, code = "interrupted", "interrupted"
-        raise
     finally:
         try:
             jobs.finish(job_id, state, code, now=runtime.clock())

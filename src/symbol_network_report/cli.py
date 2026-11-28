@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -299,7 +300,33 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _report_internal(kind: type[BaseException] | None) -> None:
+    """Only the class name: messages and tracebacks may contain source values."""
+    print(f"internal error: {kind.__name__ if kind else 'unknown'}", file=sys.stderr)
+
+
+@contextmanager
+def _class_names_only() -> Iterator[None]:
+    """Apply the same rule to errors Python would otherwise print by itself."""
+    thread_hook, unraisable_hook = threading.excepthook, sys.unraisablehook
+    threading.excepthook = lambda args: _report_internal(args.exc_type)
+    sys.unraisablehook = lambda args: _report_internal(args.exc_type)
+    try:
+        yield
+    finally:
+        threading.excepthook, sys.unraisablehook = thread_hook, unraisable_hook
+
+
 def main(argv: list[str] | None = None) -> int:
+    try:
+        with _class_names_only():
+            return _dispatch(argv)
+    except KeyboardInterrupt:
+        # Outside a recorded job, or a second interrupt while one was being recorded.
+        return _stopped("interrupted", "interrupted")
+
+
+def _dispatch(argv: list[str] | None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     if args.handler is None:
@@ -318,6 +345,5 @@ def main(argv: list[str] | None = None) -> int:
     except HttpReadError, MongoReadError:
         return _stopped("blocked", "source_setup_failed")
     except Exception as error:
-        # Only the class name: messages and tracebacks may contain source values.
-        print(f"internal error: {type(error).__name__}", file=sys.stderr)
+        _report_internal(type(error))
         return _stopped("failed", "internal_error")
