@@ -1,6 +1,6 @@
 # P0-02 — MongoDB実スキーマ・インデックス調査
 
-- 状態: Testnet接続・DB・コレクション・索引一覧確認済み / queryPlanner確認待ち
+- 状態: Testnet接続・DB・コレクション・索引一覧・queryPlanner確認済み / BSON型確認待ち
 - 前提: [基本設計](../basic-design.md) 3-2、3-6、10-1、[P0-01](p0-01-environment.md)
 - Testnetから開始。Mainnetは独立して検証する。
 
@@ -197,3 +197,95 @@ plan("finalizedBlocks / height range", {
 ```
 
 期待結果はIXSCANと対応索引、不要なSORT/COLLSCANがないこと。FETCHは非被覆クエリで正常に生じ得る。実際のprojection・型・範囲で再確認する必要がある。計画不適合なら文書取得を保留し、索引追加ではなくクエリ形状を先に見直す。統計用取得・照合はP0-03のチェーン一致・確定確認後とする。
+
+## 7. P0-02-4 Testnet実行計画結果（2026-11-28）
+
+運用者提供のProjectionなし・hintなしのqueryPlanner結果。5件すべてIXSCANを選択し、winningPlanにCOLLSCAN/SORTはなかった。各IXSCANは非multikey。計画検証のみで取得速度・走査件数・実データ型は未測定。
+
+| クエリ | winningPlan（外側から） | indexName | direction |
+|---|---|---|---|
+| Blocks Height | FETCH → IXSCAN | block.height_-1 | backward |
+| Transactions Height | FETCH → IXSCAN | meta.height_-1 | backward |
+| Timestamp Start | LIMIT → FETCH → IXSCAN | block.timestamp_-1 | backward |
+| Timestamp End | LIMIT → FETCH → IXSCAN | block.timestamp_-1 | forward |
+| Finalized Blocks | FETCH → IXSCAN | block.height_-1 | backward |
+
+Height範囲は3930471〜3930480（以前のREST確定Height以下、両端含む）、timestampは計画確認用の仮値。既存索引、Height昇順、timestamp境界検索、Txのクライアント側順序整理・親子照合を取得方針とする。現段階でhintによる強制指定や索引追加は行わない。実際のProjection付きクエリでも実行計画を再確認し、不適合時は取得を保留する。Mainnet未確認。
+
+## 8. P0-02-5〜7 BSON型調査（限定サンプル）
+
+型の判定はmongoshのJavaScript変換ではなくMongoDBサーバー側のfind projectionで$typeを使う。int/long/double/binData/objectId/missing等を区別する。型だけを取得し、ハッシュ、公開鍵、個別アドレス、文書本文は出力しない。各クエリは同一形状のqueryPlannerを先に確認し、想定IXSCAN以外、SORT/COLLSCAN、計画不明時は停止する。これはスキーマの小範囲確認のみであり、チェーン一致・統計確定・全範囲の完全性はP0-03以降で検証する。以前の確定Heightを超えない。Txのサンプル数は全Tx件数を意味しない。finalizedBlocksは該当範囲に記録がない可能性があるため、確定Height以下の最新1件を取得する。
+
+```bash
+timeout 60s docker exec "$MONGO_CONTAINER" mongosh --norc --quiet \
+  'mongodb://127.0.0.1:27017/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000' \
+  --eval '
+const d = db.getSiblingDB("catapult");
+const lo = NumberLong("3930471");
+const hi = NumberLong("3930480");
+function inspect(name, field, filter, direction, limit, fields) {
+    const projection = {_id: 0};
+    for (const f of fields)
+        projection[f.replaceAll(".", "__")] = {$type: "$" + f};
+    const q = {
+        find: name, filter,
+        sort: {[field]: direction},
+        projection, limit, batchSize: limit, singleBatch: true,
+        maxTimeMS: 5000
+    };
+    const e = d.runCommand({
+        explain: q, verbosity: "queryPlanner", maxTimeMS: 5000
+    });
+    if (!e.ok || !e.queryPlanner?.winningPlan)
+        throw Error("explain failed: " + name);
+    const p = e.queryPlanner.winningPlan;
+    const stages = [];
+    function walk(x) {
+        if (!x || typeof x !== "object") return;
+        if (x.stage) stages.push(x);
+        for (const v of Object.values(x)) walk(v);
+    }
+    walk(p.queryPlan || p);
+    const expected = field + "_-1";
+    const scans = stages.filter(x => x.stage === "IXSCAN");
+    if (scans.length !== 1 || scans[0].indexName !== expected ||
+        stages.some(x => ["COLLSCAN", "SORT"].includes(x.stage)))
+        throw Error("unsafe query plan: " + name);
+    const r = d.runCommand(q);
+    if (!r.ok || !r.cursor) throw Error("find failed: " + name);
+    const rows = r.cursor.firstBatch;
+    const shapes = new Map();
+    for (const row of rows) {
+        const k = JSON.stringify(row);
+        shapes.set(k, (shapes.get(k) || 0) + 1);
+    }
+    print("=== " + name + " ===");
+    printjson({sampleCount: rows.length, shapes:
+        Array.from(shapes, ([k, count]) => ({count, types: JSON.parse(k)}))
+    });
+}
+inspect("blocks", "block.height",
+    {"block.height": {$gte: lo, $lte: hi}}, 1, 10,
+    ["_id", "block.height", "block.timestamp", "block.difficulty",
+     "block.signerPublicKey", "block.beneficiaryAddress",
+     "block.feeMultiplier", "block.size", "block.type", "block.network",
+     "block.version", "block.previousBlockHash",
+     "block.harvestingEligibleAccountsCount", "block.votingEligibleAccountsCount",
+     "block.totalVotingBalance", "block.previousImportanceBlockHash",
+     "meta.hash", "meta.generationHash", "meta.transactionsCount",
+     "meta.totalTransactionsCount", "meta.totalFee"]);
+inspect("transactions", "meta.height",
+    {"meta.height": {$gte: lo, $lte: hi}}, 1, 30,
+    ["_id", "meta.height", "meta.index", "meta.hash",
+     "meta.aggregateId", "meta.aggregateHash", "transaction.type",
+     "transaction.version", "transaction.network",
+     "transaction.signerPublicKey", "transaction.size",
+     "transaction.maxFee", "transaction.cosignatures"]);
+inspect("finalizedBlocks", "block.height",
+    {"block.height": {$lte: hi}}, -1, 1,
+    ["_id", "block.height", "block.finalizationEpoch",
+     "block.finalizationPoint", "block.hash"]);
+'
+```
+
+サンプル0件は該当構造の未確認を意味する。通常/Importance Blockや単独/Aggregate/Embeddedの代表例が不足した場合は、実版の種別・索引を確認後に別の限定サンプルで追加検証する。binDataの長さ、整数の符号・ビット表現、親子関係、設定/確定情報との照合は後続で検証する。実機結果待ち。
