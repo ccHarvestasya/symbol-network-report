@@ -1,0 +1,39 @@
+[build-system]
+requires = ["uv_build==0.10.0"]
+build-backend = "uv_build"
+
+[project]
+name = "symbol-network-report"
+version = "0.1.0.dev0"
+description = "Finite-batch Symbol network statistics and reporting"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pymongo==4.20.2",
+    "httpx==0.28.1",
+    "jsonschema==4.26.0",
+]
+
+[project.scripts]
+symbol-network-report = "symbol_network_report.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest==9.0.2",
+    "ruff==0.15.0",
+]
+
+[tool.uv]
+required-version = "==0.10.0"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-config --strict-markers -ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]

@@ -1,0 +1,23 @@
+[tools]
+python = "3.12.16"
+uv = "0.10.0"
+
+[env]
+UV_PYTHON_DOWNLOADS = "never"
+
+[tasks.lock]
+description = "Resolve and update uv.lock explicitly"
+run = 'uv lock --python "$(mise which python)"'
+
+[tasks.sync]
+description = "Install the locked development environment"
+run = 'uv sync --locked --python "$(mise which python)"'
+
+[tasks.check]
+description = "Run offline-capable local checks using the locked environment"
+run = [
+  'uv lock --check --python "$(mise which python)"',
+  "uv run --locked --no-sync ruff check src tests",
+  "uv run --locked --no-sync ruff format --check src tests",
+  "uv run --locked --no-sync pytest",
+]

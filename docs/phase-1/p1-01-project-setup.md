@@ -1,0 +1,41 @@
+# P1-01 — プロジェクト構成・実行環境・依存管理
+
+- 日付: 2026-11-28
+- 状態: 基盤実装 / ロック生成・対象環境検証待ち
+- 根拠: [基本設計](../basic-design.md) 9、12、13、[P0-08](../phase-0/p0-08-integration-review.md) 2、5
+- 変更対象: 開発基盤のみ。凍結済み方針を変更しない。
+
+## 1. 決定事項
+
+| 項目 | 採用 | 理由 |
+|---|---|---|
+| OS | Ubuntu 24.04基準、26.04実機確認 | 基本設計を維持。OS付属Pythonと分離 |
+| Python | 3.12.16（>=3.12,<3.13） | 3.12系のセキュリティ修正版。2028年10月までセキュリティ保守予定 |
+| mise / uv | miseでPythonとuv 0.10.0を固定 | OS/Python分離と再現可能な依存解決。mise自体は運用者導入済み版を記録 |
+| ビルド | uv_build 0.10.0、src layout | uvと同版、追加のビルドフレームワークを避ける |
+| 実行依存 | PyMongo 4.20.2、HTTPX 0.28.1、jsonschema 4.26.0 | 同期MongoDB/HTTP取得、外部境界の検証。PyMongoはMongoDB 7.0/Python 3.12対応表を参照 |
+| 開発依存 | pytest 9.0.2、Ruff 0.15.0 | テスト、lint、整形。実行依存から分離 |
+| 標準ライブラリ | argparse、dataclasses、sqlite3、tomllib、zoneinfo、int等 | 過剰な依存を避ける |
+| バージョン | 0.1.0.dev0 | 開発中であることを明示。v0.1完成や正式リリースを意味しない |
+
+直接依存は候補版を固定し、間接依存は実際にuvで解決したuv.lockで固定する。最新版追従を自動化せず、更新は明示操作・レビュー・検証を経て行う。Matplotlib/Jinja2等は必要になる後続工程まで導入しない。Python/ライブラリの公開情報はインストール・実機動作の証明ではない。
+
+参照: [Python 3.12.16](https://www.python.org/downloads/release/python-31216/)、[Python 3.12保守計画](https://peps.python.org/pep-0693/)、[MongoDBドライバー互換性](https://www.mongodb.com/docs/drivers/compatibility/?driver-language=python&python-driver-framework=pymongo)、[PyMongo](https://pypi.org/project/pymongo/4.20.2/)、[HTTPX](https://pypi.org/project/httpx/0.28.1/)、[jsonschema](https://pypi.org/project/jsonschema/4.26.0/)、[uv_build](https://pypi.org/project/uv-build/0.10.0/)、[pytest](https://pypi.org/project/pytest/9.0.2/)、[Ruff](https://pypi.org/project/ruff/0.15.0/)。
+
+## 2. 責務・構成
+
+src/symbol_network_report/を本体とし、CLIのみ初期実装する。config、models、adapters、validation、aggregation、storageはP1-02以降、charts、reports、export、jobsは必要工程で追加する。未実装の空モジュールを量産しない。tests/は本体試験、tools/phase0/は既存の独立診断、docs/phase-1/は決定・検証記録、profiles/templates/examplesは必要になった段階で追加する。
+
+CLIはhelp/versionのみ。無引数でhelpを表示し、未実装コマンドを拒否する。接続、DB初期化、取得、定期起動、環境変数の列挙・秘密出力を行わない。設定契約と実行情報（Python/依存/Git commit/スキーマ/プロファイル）は後続工程で実装する。実運用データはソース外に配置し、gitignoreは補助であって秘密管理の保証ではない。
+
+## 3. 受入・実行手順
+
+1. mise trust / mise install で固定Python・uvを用意する。mise exec -- python --version、mise exec -- uv --version、mise --version、OS版を記録する。
+2. 初回のみ mise run lock で実生成したuv.lockをレビューしコミットする。手書き・疑似ロックは禁止。通常は mise run sync（--locked）を使用する。ロックなしでの通常起動を許可しない。
+3. mise run check でlock整合性、Ruff lint/format、pytestを実行する。CLI help/version・不明コマンド拒否、標準ライブラリ、依存版とローカル契約を検証する。試験は本番DB・REST・NodeWatchへ接続しない。
+4. Ubuntu 24.04と26.04実機で同じロック済み環境を検証する。既存ノードの設定・Python・Docker・サービスを変更しない。認証/配置確認は本体実機読取前の別ゲート。
+5. 全結果を記録し、失敗/未実施は未完了扱いとする。
+
+## 4. 現時点の検証状況
+
+作業環境はPython 3.13.5 / uv 0.10.0、mise未導入。外部レジストリへの接続不可、対象Pythonと依存キャッシュ不足のため、uv.lock生成・固定環境へのインストール・対象版テスト・OS互換性確認は未実施。ロックを捏造せずP1-01の完了を保留する。実機での初回ロック生成と検証結果が必要。ノード接続・本番変更は行っていない。
