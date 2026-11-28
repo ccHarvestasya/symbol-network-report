@@ -66,6 +66,13 @@ ENTRYPOINT_PHRASES = {
     "MongoServerError": "mongosh-server-error",
     "MongoNetworkError": "mongosh-network-error",
 }
+STORAGE_PHRASES = {
+    "No space left": "log-no-space",
+    "Too many open files": "log-too-many-files",
+    "Cannot allocate memory": "log-no-memory",
+    "Input/output error": "log-io-error",
+    "Permission denied": "log-permission-denied",
+}
 KNOWN_STATUSES = {"created", "running", "paused", "restarting", "removing", "exited", "dead"}
 
 
@@ -177,6 +184,10 @@ def summarize_log(text):
             component = "other"
         origin = origin or when
         starts += event == 4615611
+        # The text is only matched against fixed phrases, never printed.
+        for phrase, name in STORAGE_PHRASES.items():
+            if severity in ("W", "E", "F") and phrase in line:
+                notes[name] += 1
         if severity in "IWEF" and (event in KNOWN_EVENTS or severity != "I"):
             key = (starts, event, severity, component)
             counts[key] += 1
@@ -222,15 +233,28 @@ def sample(container_id, port, address):
 
 
 def cgroup(container_id):
-    text = inside(
-        container_id, "cd /sys/fs/cgroup && cat cpu.stat memory.events && df -k /data/db | tail -1"
-    )
+    text = inside(container_id, "cd /sys/fs/cgroup && cat cpu.stat memory.events")
     pairs = (line.split() for line in text.splitlines())
     values = [
         f"{row[0]}={int(row[1])}" for row in pairs if len(row) == 2 and row[0] in KNOWN_CGROUP
     ]
-    used = re.search(r"(\d+)%", text)
-    return " ".join(values) + (f" datadir-used={used[1]}%" if used else "")
+    return " ".join(values)
+
+
+def storage(container_id):
+    """Numbers only: data directory space, and journal size versus allocated space."""
+    text = inside(
+        container_id,
+        "df -k --output=size,used,avail /data/db | tail -1; "
+        "stat -c '%s %b' /data/db/journal/* 2>/dev/null || true",
+    )
+    size, used, avail = (int(value) for value in text.splitlines()[0].split())
+    files = [tuple(map(int, line.split())) for line in text.splitlines()[1:]]
+    return (
+        f"size={size}KiB used={used}KiB avail={avail}KiB journal-files={len(files)} "
+        f"journal-bytes={sum(row[0] for row in files)} "
+        f"journal-allocated={sum(row[1] for row in files) * 512}"
+    )
 
 
 def log_rows(container_id):
@@ -291,6 +315,7 @@ def diagnose(container_id, port, password, failures, samples, elapsed):
     diag(f"container {state}")
     diag(f"port-mapping {attempt(port_mapping, container_id, port)}")
     diag(f"cgroup {attempt(cgroup, container_id)}")
+    diag(f"storage {attempt(storage, container_id)}")
     for group in (
         attempt(lambda: list(pymongo_stages(port, password))),
         attempt(log_rows, container_id),
@@ -304,7 +329,8 @@ def isolated_server():
     token = secrets.token_hex(16)
     name = f"snr-isolated-{token}"
     password = secrets.token_hex(32)
-    container_id = None
+    container_id = port = None
+    diagnosed = False
     try:
         # No image pulls, bind mounts, existing volumes, or host networking.
         step("image inspect")
@@ -381,16 +407,21 @@ def isolated_server():
                         samples.append(f"at={elapsed:.0f}s {sample(container_id, port, address)}")
                     stopped = container_state(container_id)["Status"] != "running"
                     if stopped or time.monotonic() >= deadline:
+                        diagnosed = True
                         diagnose(container_id, port, password, failures, samples, elapsed)
                         raise FixtureCheckError("isolated server readiness failed") from None
                     time.sleep(1)
             diag(f"ready after {time.monotonic() - started:.0f}s")
+            diag(f"storage {attempt(storage, container_id)}")
             step("server version")
             require(admin.server_info()["version"] == "7.0.45", "fixture version mismatch")
             # The random root credential exists only in this newly created container.
             yield admin, port
     except Exception as exc:
         report_failure(exc)
+        # A failure after readiness needs the same evidence, before cleanup removes it.
+        if port and not diagnosed:
+            attempt(diagnose, container_id, port, password, Counter(), [], 0)
         raise
     finally:
         # Never remove a container by a user-provided or reused name.

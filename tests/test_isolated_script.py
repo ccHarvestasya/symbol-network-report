@@ -117,3 +117,23 @@ def test_diagnosis_output_is_fixed_and_survives_failures(monkeypatch, capsys) ->
     assert "SECRET" not in out
     assert "DIAG container unavailable CalledProcessError" in out
     assert script.failure_label(OperationFailure("SECRET", 18)) == "OperationFailure code=18"
+
+
+def test_storage_numbers_and_fixed_phrases(monkeypatch) -> None:
+    script = load()
+    listing = " 262144 250000 12144\n104857600 204800\n104857600 8"
+    monkeypatch.setattr(script, "inside", lambda *_: listing)
+    assert script.storage("id") == (
+        "size=262144KiB used=250000KiB avail=12144KiB journal-files=2 "
+        "journal-bytes=209715200 journal-allocated=104861696"
+    )
+    line = {
+        "t": {"$date": "2026-11-29T06:00:00.000+09:00"},
+        "s": "E",
+        "c": "WT",
+        "id": 22435,
+        "attr": "SECRET: No space left on device",
+    }
+    rows = script.summarize_log(json.dumps(line))
+    assert rows[-1] == "log note=log-no-space x1"
+    assert "SECRET" not in "".join(rows)
