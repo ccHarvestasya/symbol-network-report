@@ -2,11 +2,16 @@
 
 import importlib.util
 import json
+import socket
+import struct
+import threading
 from collections import Counter
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from subprocess import CalledProcessError
+from types import ModuleType
 
-from pymongo.errors import AutoReconnect, OperationFailure, ServerSelectionTimeoutError
+import pytest
+from pymongo.errors import OperationFailure
 
 from sim_chain import SimChain, _Database
 
@@ -26,25 +31,89 @@ def test_vertical_part_with_simulated_database(tmp_path: Path) -> None:
     load().verify_vertical(chain, _Database(chain), tmp_path)
 
 
-def test_readiness_diagnosis_has_no_messages(monkeypatch, capsys) -> None:
-    """A failed readiness check names only classes, codes, and fixed container fields."""
-    script = load()
-    record = [{"State": {"Status": "exited", "ExitCode": 14, "OOMKilled": False, "Error": "pw"}}]
-    monkeypatch.setattr(script, "docker", lambda *_: json.dumps(record))
-    try:
-        raise AutoReconnect("127.0.0.1:1 secret") from ConnectionRefusedError(111, "secret")
-    except AutoReconnect as exc:
-        server = SimpleNamespace(error=exc)
-    client = SimpleNamespace(
-        topology_description=SimpleNamespace(server_descriptions=lambda: {"a": server})
+def test_log_summary_drops_text_and_unknown_events() -> None:
+    """Only ids, severities, components, fixed names, and timing survive."""
+
+    def row(second: int, event: int, severity: str = "I", component: str = "NETWORK") -> str:
+        date = {"$date": f"2026-11-29T06:00:{second:02d}.000+09:00"}
+        return json.dumps(
+            {"t": date, "s": severity, "c": component, "id": event, "msg": "SECRET", "attr": "SEC"}
+        )
+
+    text = "\n".join(
+        [
+            "about to fork child process SECRET",
+            row(0, 4615611, component="CONTROL"),
+            row(1, 99),
+            row(2, 23016),
+            row(3, 77, "E", "SECRET lower"),
+            "mongodb://SECRET",
+            '{"t": "SECRET"}',
+        ]
     )
-    denied = script.failure_label(OperationFailure("secret", 18), client)
-    refused = script.failure_label(ServerSelectionTimeoutError("secret"), client)
-    script.diagnose(Counter([denied, refused, refused]), script.container_state("id"), 3.4)
-    assert capsys.readouterr().out.splitlines() == [
-        "isolated MongoDB: DIAG elapsed=3s",
-        "isolated MongoDB: DIAG ping ServerSelectionTimeoutError/AutoReconnect"
-        "/ConnectionRefusedError errno=111 x2",
-        "isolated MongoDB: DIAG ping OperationFailure code=18 x1",
-        "isolated MongoDB: DIAG container Status=exited ExitCode=14 OOMKilled=False",
+    rows = load().summarize_log(text)
+    assert rows == [
+        "log phase=1 id=4615611 s=I c=CONTROL event=mongod-starting x1 at=0.0s",
+        "log phase=1 id=23016 s=I c=NETWORK event=waiting-for-connections x1 at=2.0s",
+        "log phase=1 id=77 s=E c=other event=- x1 at=3.0s",
+        "log note=forking-init-mongod x1",
+        "log note=unclassified x2",
     ]
+
+
+def test_listener_classes() -> None:
+    script = load()
+    head = "  sl  local_address rem_address   st\n"
+    for address, expected in (
+        ("0100007F", "loopback"),
+        ("00000000", "any"),
+        ("0" * 32, "any"),
+        ("0" * 24 + "01000000", "loopback"),
+        ("020011AC", "other"),
+    ):
+        assert script.listeners(f"{head} 0: {address}:6989 00000000:0000 0A x") == expected
+    # Established connections and other ports are not listeners.
+    assert script.listeners(f"{head} 0: 00000000:6989 00000000:0000 01 x") == "none"
+    assert script.listeners(f"{head} 0: 00000000:1F90 00000000:0000 0A x") == "none"
+
+
+@pytest.mark.parametrize("mode", ["refused", "accepted-then-closed", "accepted-open", "reset"])
+def test_tcp_probe_with_real_sockets(mode: str) -> None:
+    """Unlike the pymongo label, these four states stay distinguishable."""
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        held = []
+
+        def serve() -> None:
+            conn, _ = server.accept()
+            if mode == "accepted-open":
+                held.append(conn)
+                return
+            if mode == "reset":
+                linger = struct.pack("ii", 1, 0)
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+            conn.close()
+
+        if mode != "refused":
+            server.listen()
+            threading.Thread(target=serve, daemon=True).start()
+        assert load().tcp_probe("127.0.0.1", port) == mode
+        for conn in held:
+            conn.close()
+
+
+def test_diagnosis_output_is_fixed_and_survives_failures(monkeypatch, capsys) -> None:
+    script = load()
+
+    def broken(*_args, **_kwargs):
+        raise CalledProcessError(1, ["docker", "SECRET"], "SECRET", "SECRET")
+
+    monkeypatch.setattr(script, "docker", broken)
+    monkeypatch.setattr(script, "log_rows", broken)
+    monkeypatch.setattr(script, "pymongo_stages", broken)
+    script.diagnose("id", 1, "SECRET", Counter(["ServerSelectionTimeoutError"]), [], 3.4)
+    out = capsys.readouterr().out
+    assert "SECRET" not in out
+    assert "DIAG container unavailable CalledProcessError" in out
+    assert script.failure_label(OperationFailure("SECRET", 18)) == "OperationFailure code=18"

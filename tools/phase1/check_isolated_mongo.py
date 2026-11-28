@@ -5,7 +5,9 @@ Requires an already-present official mongo:7.0.45 image and local Docker access.
 """
 
 import json
+import re
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,7 @@ import time
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 from bson import Int64, ObjectId
@@ -30,6 +33,39 @@ IMAGE = "mongo:7.0.45"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 HASH = b"h" * 32
 KEY = b"k" * 32
+KNOWN_SEVERITIES = ("F", "E", "W", "I", "D1", "D2", "D3", "D4", "D5")
+KNOWN_PROCESSES = {"mongod", "mongosh", "node", "docker-entrypoi", "bash", "gosu"}
+KNOWN_CGROUP = {"usage_usec", "nr_periods", "nr_throttled", "throttled_usec", "oom", "oom_kill"}
+KNOWN_EVENTS = {
+    4615611: "mongod-starting",
+    22297: "filesystem-warning",
+    22315: "storage-opening",
+    4795906: "storage-opened",
+    23015: "listening-on",
+    23016: "waiting-for-connections",
+    22943: "connection-accepted",
+    22944: "connection-ended",
+    20249: "authentication-failed",
+    5286306: "authentication-succeeded",
+    20320: "create-collection",
+    23377: "signal-received",
+    4784900: "shutdown-stepdown",
+    20565: "shutdown-complete",
+    23138: "shutting-down",
+}
+ENTRYPOINT_PHRASES = {
+    "about to fork child process": "forking-init-mongod",
+    "forked process": "init-mongod-forked",
+    "child process started successfully": "init-mongod-started",
+    "child process failed": "init-mongod-failed",
+    "MongoDB init process complete": "init-complete",
+    "killing process": "init-mongod-stopping",
+    "Illegal instruction": "illegal-instruction",
+    "Permission denied": "permission-denied",
+    "No space left": "no-space",
+    "MongoServerError": "mongosh-server-error",
+    "MongoNetworkError": "mongosh-network-error",
+}
 KNOWN_STATUSES = {"created", "running", "paused", "restarting", "removing", "exited", "dead"}
 
 
@@ -68,20 +104,11 @@ def docker(*args, timeout=20):
     ).stdout.strip()
 
 
-def failure_label(exc, client):
-    """Exception class names and numeric codes only, never messages or addresses."""
-    label = type(exc).__name__
+def failure_label(exc):
+    """Exception class name and numeric code only, never messages or addresses."""
     if isinstance(exc, OperationFailure) and type(exc.code) is int:
-        return f"{label} code={exc.code}"
-    # Server selection wraps the actual connection error; name its classes too.
-    for server in client.topology_description.server_descriptions().values():
-        error = server.error
-        while error is not None:
-            label += f"/{type(error).__name__}"
-            if isinstance(error, OSError) and type(error.errno) is int:
-                label += f" errno={error.errno}"
-            error = error.__cause__
-    return label
+        return f"{type(exc).__name__} code={exc.code}"
+    return type(exc).__name__
 
 
 def container_state(container_id):
@@ -93,15 +120,183 @@ def container_state(container_id):
     }
 
 
-def diagnose(failures, state, elapsed):
-    print(f"isolated MongoDB: DIAG elapsed={elapsed:.0f}s", flush=True)
-    for label, count in failures.most_common():
-        print(f"isolated MongoDB: DIAG ping {label} x{count}", flush=True)
-    print(
-        "isolated MongoDB: DIAG container "
-        + " ".join(f"{key}={value}" for key, value in state.items()),
-        flush=True,
+def tcp_probe(host, port):
+    """Distinguish what pymongo reports uniformly as AutoReconnect. Sends nothing."""
+    try:
+        with socket.create_connection((host, port), timeout=1) as sock:
+            sock.settimeout(1)
+            return "accepted-then-closed" if sock.recv(1) == b"" else "accepted-data"
+    except ConnectionRefusedError:
+        return "refused"
+    except ConnectionResetError:
+        return "reset"
+    except TimeoutError as exc:
+        # connect() and recv() share this class; only recv leaves an open peer.
+        return "accepted-open" if exc.errno is None else f"timeout errno={exc.errno}"
+    except OSError as exc:
+        return f"error errno={exc.errno}"
+
+
+def listeners(table):
+    """Local-address classes listening on 27017, from /proc/net/tcp and tcp6."""
+    found = set()
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) > 3 and fields[1].endswith(":6989") and fields[3] == "0A":
+            address = fields[1].partition(":")[0]
+            if not address.strip("0"):
+                found.add("any")
+            elif address == "0100007F" or address == "0" * 24 + "01000000":
+                found.add("loopback")
+            else:
+                found.add("other")
+    return "+".join(sorted(found)) or "none"
+
+
+def summarize_log(text):
+    """Only fixed event names, numeric ids, severities, component codes, and timing."""
+    counts, first, notes, starts, origin = Counter(), {}, Counter(), 0, None
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+            event, severity, component = row["id"], row["s"], row["c"]
+            when = datetime.fromisoformat(row["t"]["$date"])
+        except ValueError, KeyError, TypeError:
+            # Entrypoint and mongosh output: fixed phrases only, the rest is only counted.
+            for phrase, name in ENTRYPOINT_PHRASES.items():
+                if phrase in line:
+                    notes[name] += 1
+                    break
+            else:
+                notes["unclassified"] += 1
+            continue
+        if type(event) is not int or severity not in KNOWN_SEVERITIES:
+            notes["unclassified"] += 1
+            continue
+        if type(component) is not str or not re.fullmatch(r"[A-Z0-9_-]{1,12}", component):
+            component = "other"
+        origin = origin or when
+        starts += event == 4615611
+        if severity in "IWEF" and (event in KNOWN_EVENTS or severity != "I"):
+            key = (starts, event, severity, component)
+            counts[key] += 1
+            first.setdefault(key, (when - origin).total_seconds())
+    rows = [
+        f"log phase={key[0]} id={key[1]} s={key[2]} c={key[3]} "
+        f"event={KNOWN_EVENTS.get(key[1], '-')} x{count} at={first[key]:.1f}s"
+        for key, count in list(counts.items())[:60]
+    ]
+    return rows + [f"log note={name} x{count}" for name, count in sorted(notes.items())]
+
+
+def attempt(operation, *args):
+    """Diagnostics never replace the original failure."""
+    try:
+        return operation(*args)
+    except Exception as exc:
+        return f"unavailable {type(exc).__name__}"
+
+
+def inside(container_id, script):
+    """Read-only probe inside the container this process created and verified."""
+    return docker("exec", container_id, "bash", "-c", script)
+
+
+def sample(container_id, port, address):
+    comms = attempt(inside, container_id, "cat /proc/[0-9]*/comm 2>/dev/null || true")
+    running = Counter(name for name in comms.split() if name in KNOWN_PROCESSES)
+    tcp = attempt(
+        inside,
+        container_id,
+        "if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/27017' 2>/dev/null; "
+        "then echo open; else echo closed; fi",
     )
+    table = attempt(inside, container_id, "cat /proc/net/tcp /proc/net/tcp6")
+    return (
+        f"inside-loopback={tcp} "
+        f"listen={table if table.startswith('unavailable') else listeners(table)} "
+        f"host-loopback={tcp_probe('127.0.0.1', port)} "
+        f"bridge={tcp_probe(address, 27017) if address else 'no-address'} "
+        f"processes={','.join(f'{k}x{v}' for k, v in sorted(running.items())) or '-'}"
+    )
+
+
+def cgroup(container_id):
+    text = inside(
+        container_id, "cd /sys/fs/cgroup && cat cpu.stat memory.events && df -k /data/db | tail -1"
+    )
+    pairs = (line.split() for line in text.splitlines())
+    values = [
+        f"{row[0]}={int(row[1])}" for row in pairs if len(row) == 2 and row[0] in KNOWN_CGROUP
+    ]
+    used = re.search(r"(\d+)%", text)
+    return " ".join(values) + (f" datadir-used={used[1]}%" if used else "")
+
+
+def log_rows(container_id):
+    # Only this generated container. The text never leaves this function unsummarized.
+    result = subprocess.run(
+        [*DOCKER, "logs", "--tail", "4000", container_id],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        check=True,
+        timeout=20,
+    )
+    return summarize_log(result.stdout)
+
+
+def port_mapping(container_id, port):
+    ports = json.loads(docker("inspect", container_id))[0]["NetworkSettings"]["Ports"]
+    rows = ports.get("27017/tcp") or []
+    same = [(row["HostIp"], row["HostPort"]) for row in rows] == [("127.0.0.1", str(port))]
+    return "unchanged" if same else "changed-or-missing"
+
+
+def pymongo_stages(port, password):
+    """Connection plus hello without credentials, then with authentication."""
+    options = {
+        "host": "127.0.0.1",
+        "port": port,
+        "directConnection": True,
+        "serverSelectionTimeoutMS": 2000,
+        "connectTimeoutMS": 2000,
+        "socketTimeoutMS": 5000,
+    }
+    login = {"username": "snr_fixture_admin", "password": password, "authSource": "admin"}
+    for name, extra, command in (("hello", {}, "hello"), ("auth", login, "ping")):
+        with MongoClient(**options, **extra) as client:
+            try:
+                client.admin.command(command)
+                result = "ok"
+            except PyMongoError as exc:
+                result = failure_label(exc)
+        yield f"pymongo {name}={result}"
+
+
+def diag(text):
+    print(f"isolated MongoDB: DIAG {text}", flush=True)
+
+
+def diagnose(container_id, port, password, failures, samples, elapsed):
+    diag(f"elapsed={elapsed:.0f}s")
+    for label, count in failures.most_common():
+        diag(f"ping {label} x{count}")
+    for line in samples:
+        diag(f"sample {line}")
+    state = attempt(container_state, container_id)
+    if isinstance(state, dict):
+        state = " ".join(f"{key}={value}" for key, value in state.items())
+    diag(f"container {state}")
+    diag(f"port-mapping {attempt(port_mapping, container_id, port)}")
+    diag(f"cgroup {attempt(cgroup, container_id)}")
+    for group in (
+        attempt(lambda: list(pymongo_stages(port, password))),
+        attempt(log_rows, container_id),
+    ):
+        for line in group if isinstance(group, list) else [group]:
+            diag(line)
 
 
 @contextmanager
@@ -156,6 +351,9 @@ def isolated_server():
         require(len(ports) == 1 and ports[0]["HostIp"] == "127.0.0.1", "unsafe binding")
         port = int(ports[0]["HostPort"])
         require(1024 <= port <= 65535, "invalid allocated port")
+        # Used only to tell port forwarding apart from mongod itself; never printed.
+        networks = record["NetworkSettings"].get("Networks") or {}
+        address = next((row.get("IPAddress") for row in networks.values()), None)
         step("authenticated server readiness")
         with MongoClient(
             host="127.0.0.1",
@@ -170,18 +368,23 @@ def isolated_server():
         ) as admin:
             started = time.monotonic()
             deadline = started + 90
-            failures = Counter()
+            failures, samples, pending = Counter(), [], [3, 10, 20, 40, 60, 80]
             while True:
                 try:
                     admin.admin.command("ping")
                     break
                 except PyMongoError as exc:
-                    failures[failure_label(exc, admin)] += 1
-                    state = container_state(container_id)
-                    if state["Status"] != "running" or time.monotonic() >= deadline:
-                        diagnose(failures, state, time.monotonic() - started)
+                    failures[failure_label(exc)] += 1
+                    elapsed = time.monotonic() - started
+                    if pending and elapsed >= pending[0]:
+                        pending.pop(0)
+                        samples.append(f"at={elapsed:.0f}s {sample(container_id, port, address)}")
+                    stopped = container_state(container_id)["Status"] != "running"
+                    if stopped or time.monotonic() >= deadline:
+                        diagnose(container_id, port, password, failures, samples, elapsed)
                         raise FixtureCheckError("isolated server readiness failed") from None
                     time.sleep(1)
+            diag(f"ready after {time.monotonic() - started:.0f}s")
             step("server version")
             require(admin.server_info()["version"] == "7.0.45", "fixture version mismatch")
             # The random root credential exists only in this newly created container.
