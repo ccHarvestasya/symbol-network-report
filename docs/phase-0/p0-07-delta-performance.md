@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割加算一致 / 取得後負荷確認待ち
+- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割加算一致・取得後状態確認済み / 500 Height限定測定待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -539,3 +539,35 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 一括・後半の確定上限5991964から進行したが、対象の終点5972234は両方の確定上限以内。別実行間のHash・投影文書そのものの同一性は今回直接比較していない。加算項目と最大値の一致に限定した合格であり、全中間統計マージ、非空両分割、永続原子性は未検証。低Tx密度単発測定であり長期性能を保証しない。
 
 次は21節/24節と同じ両ネットワークの資源・REST状態確認。100 Height後の基準は24節。取得中ピークと現在の取得後状態は未測定。両系統の同期・健康正常と4節の暫定ガード内を確認してから500 Heightへの拡大を判断する。現段階で500/2000 Heightの実行は行わない。基本設計・調査コード変更なし。
+
+## 30. Mainnet 小範囲分割試験後の状態確認（2026-11-28）
+
+運用者提供結果。ホストRAM23 GiB、used13 GiB、free9.3 GiB、buff/cache1.6 GiB、available10 GiB、swapなし。vmstat初行を除く5サンプルはidle95〜96%、wa0%、steal0%。
+
+| コンポーネント | CPU | メモリ使用/上限表示 | 累積BlockIO read/write |
+|---|---:|---|---|
+| Mainnet DB | 1.09% | 4.479/7 GiB | 191/26.9 GB |
+| Mainnet Client | 6.11% | 1.309/23.46 GiB | 146/155 GB |
+| Mainnet Broker | 0.42% | 177.4 MiB/23.46 GiB | 23.8/190 MB |
+| Mainnet REST | 0.30% | 103.5 MiB/23.46 GiB | 71.3/34.7 MB |
+| Testnet DB | 1.03% | 4.777/7 GiB | 165/20.8 GB |
+| Testnet Client | 5.70% | 568.9 MiB/23.46 GiB | 43.3/53.5 GB |
+| Testnet Broker | 0.34% | 25.16 MiB/23.46 GiB | 230/291 MB |
+| Testnet REST | 0.19% | 109.6 MiB/23.46 GiB | 182/75.5 MB |
+
+DB上限表示比はMainnet約64.0%、Testnet約68.2%。22/24節と比較してavailable10 GiBを維持、DB表示メモリの継続的増加は観測されない。両REST apiNode/db up。Mainnet height5992008/finalized5991984（差24）、Testnet3931290/3931264（差26）。両チェーンが進行。データFSは22節の52%使用を直近基準として参照し再測定なし。累積BlockIOの変化は調査固有負荷と断定しない。取得中ピーク・既存監視での同期状態・ネットワーク先端との差は独立確認していない。観測値は暫定ガード内。運用者が同期・資源状態を正常と確認する条件で500 Heightへ進む。
+
+## 31. Mainnet P0-07 500 Height限定取得条件
+
+コミット `7d584f8631aa1d453b30cd7efbc49f90101001a0` で既存 --range-500 にMainnet専用固定範囲5991441〜5991940（500 Height、直前参照5991440）を追加。既測100 Height（5991741〜5991840）を包含し、Standalone、Complete/Embedded、Importance、非ゼロpaddingの実例を含む。終了Heightは直近の確認済み確定上限5991984以下。Bondedの包含・範囲全体のTx密度は未確認。Testnet固定範囲は変更しない。Mainnetの固定100/2000およびsplit-checkは引き続き拒否。明示範囲モードの100 Height上限・ライブ差分上限も維持する。
+
+既存の明示ネットワーク・確認済みloopbackポート制限、チェーン照合、実確定上限再確認、既存索引のqueryPlannerガード、固定投影、5秒maxTimeMS、順次取得、ブロック501文書・Tx1000文書上限（1001で検出停止）、単一バッチ、有限タイムアウトを維持。追加モードのMainnet実機検証は未実施。EJSON16 MiBチェックは取得後ガードであり、厳密なメモリ上限ではない。
+
+```bash
+git pull --ff-only
+timeout 200s python3 tools/phase0/inspect_block_tx.py \
+    --network mainnet --rest-port 53000 --mongo-port 27017 \
+    --range-500
+```
+
+取得後、両ネットワークの資源・REST状態を再確認し、結果と負荷を見て2000 Heightへの拡大を判断する。異常・失敗・上限超過で停止し自動拡大なし。500 Height単一バッチは本体の逐次カーソルやbatchSize500の性能保証ではない。取得中ピーク、高Tx密度、DB内部走査量、永続状態等は未検証として残す。基本設計変更なし。
