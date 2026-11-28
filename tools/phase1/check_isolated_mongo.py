@@ -35,7 +35,21 @@ HASH = b"h" * 32
 KEY = b"k" * 32
 KNOWN_SEVERITIES = ("F", "E", "W", "I", "D1", "D2", "D3", "D4", "D5")
 KNOWN_PROCESSES = {"mongod", "mongosh", "node", "docker-entrypoi", "bash", "gosu"}
-KNOWN_CGROUP = {"usage_usec", "nr_periods", "nr_throttled", "throttled_usec", "oom", "oom_kill"}
+KNOWN_CGROUP = {
+    "usage_usec",
+    "nr_periods",
+    "nr_throttled",
+    "throttled_usec",
+    "max",
+    "oom",
+    "oom_kill",
+    "anon",
+    "file",
+    "shmem",
+    "memory.current",
+    "memory.peak",
+    "memory.max",
+}
 KNOWN_EVENTS = {
     4615611: "mongod-starting",
     22297: "filesystem-warning",
@@ -188,6 +202,9 @@ def summarize_log(text):
         for phrase, name in STORAGE_PHRASES.items():
             if severity in ("W", "E", "F") and phrase in line:
                 notes[name] += 1
+        error = row["attr"].get("error") if isinstance(row.get("attr"), dict) else None
+        if type(error) is int and severity in ("W", "E", "F"):
+            notes[f"error-number-{error}"] += 1
         if severity in "IWEF" and (event in KNOWN_EVENTS or severity != "I"):
             key = (starts, event, severity, component)
             counts[key] += 1
@@ -233,10 +250,17 @@ def sample(container_id, port, address):
 
 
 def cgroup(container_id):
-    text = inside(container_id, "cd /sys/fs/cgroup && cat cpu.stat memory.events")
+    text = inside(
+        container_id,
+        "cd /sys/fs/cgroup && cat cpu.stat memory.events memory.stat; "
+        "for f in memory.current memory.peak memory.max; "
+        'do echo "$f $(cat $f 2>/dev/null)"; done',
+    )
     pairs = (line.split() for line in text.splitlines())
     values = [
-        f"{row[0]}={int(row[1])}" for row in pairs if len(row) == 2 and row[0] in KNOWN_CGROUP
+        f"{row[0]}={int(row[1])}"
+        for row in pairs
+        if len(row) == 2 and row[0] in KNOWN_CGROUP and row[1].isdigit()
     ]
     return " ".join(values)
 
@@ -269,6 +293,12 @@ def log_rows(container_id):
         timeout=20,
     )
     return summarize_log(result.stdout)
+
+
+def resources(label, container_id):
+    """Numbers at one named stage; never changes the outcome."""
+    diag(f"stage {label}: storage {attempt(storage, container_id)}")
+    diag(f"stage {label}: memory {attempt(cgroup, container_id)}")
 
 
 def port_mapping(container_id, port):
@@ -412,11 +442,11 @@ def isolated_server():
                         raise FixtureCheckError("isolated server readiness failed") from None
                     time.sleep(1)
             diag(f"ready after {time.monotonic() - started:.0f}s")
-            diag(f"storage {attempt(storage, container_id)}")
+            resources("initialized", container_id)
             step("server version")
             require(admin.server_info()["version"] == "7.0.45", "fixture version mismatch")
             # The random root credential exists only in this newly created container.
-            yield admin, port
+            yield admin, port, container_id
     except Exception as exc:
         report_failure(exc)
         # A failure after readiness needs the same evidence, before cleanup removes it.
@@ -463,7 +493,7 @@ def block(height):
     }
 
 
-def seed(admin):
+def seed(admin, container_id):
     db = admin["catapult"]
     step("seed indexes")
     db.blocks.create_index([("block.height", -1)], unique=True)
@@ -542,8 +572,11 @@ def seed(admin):
             for epoch in range(1, 601)
         ]
     )
-    step("seed collection-scoped role and user")
+    resources("data inserted", container_id)
+    step("create canary collection")
     db.create_collection("isolation_canary")
+    resources("before createRole", container_id)
+    step("createRole")
     # A collection-scoped role, not a database-wide read grant. The role lives in admin
     # because it spans the fixture database and the synthetic vertical database.
     admin["admin"].command(
@@ -562,6 +595,8 @@ def seed(admin):
         ],
         roles=[],
     )
+    resources("after createRole", container_id)
+    step("createUser")
     password = secrets.token_hex(32)
     db.command(
         "createUser",
@@ -569,6 +604,7 @@ def seed(admin):
         pwd=password,
         roles=[{"role": "snr_fixture_reader", "db": "admin"}],
     )
+    resources("after createUser", container_id)
     return password
 
 
@@ -622,8 +658,8 @@ def denied(operation):
         raise FixtureCheckError("unexpected permission grant")
 
 
-def verify(admin, port):
-    password = seed(admin)
+def verify(admin, port, container_id):
+    password = seed(admin, container_id)
     chain = seed_vertical(admin)
     step("reader connection")
     with MongoClient(
@@ -697,8 +733,8 @@ def verify(admin, port):
 
 def main():
     try:
-        with isolated_server() as (admin, port):
-            verify(admin, port)
+        with isolated_server() as (admin, port, container_id):
+            verify(admin, port, container_id)
     except Exception as exc:
         # The first failure is reported before cleanup; also identify cleanup errors.
         report_failure(exc)

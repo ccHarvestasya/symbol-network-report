@@ -132,8 +132,15 @@ def test_storage_numbers_and_fixed_phrases(monkeypatch) -> None:
         "s": "E",
         "c": "WT",
         "id": 22435,
-        "attr": "SECRET: No space left on device",
+        "attr": {"error": 28, "message": "SECRET: No space left on device"},
     }
     rows = script.summarize_log(json.dumps(line))
-    assert rows[-1] == "log note=log-no-space x1"
+    assert rows[-2:] == ["log note=error-number-28 x1", "log note=log-no-space x1"]
     assert "SECRET" not in "".join(rows)
+
+
+def test_memory_numbers_only(monkeypatch) -> None:
+    script = load()
+    text = "oom_kill 0\nshmem 4096\nunknown 9\nmemory.current 8192\nmemory.max max\nmemory.peak"
+    monkeypatch.setattr(script, "inside", lambda *_: text)
+    assert script.cgroup("id") == "oom_kill=0 shmem=4096 memory.current=8192"
