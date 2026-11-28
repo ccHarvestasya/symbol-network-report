@@ -1,6 +1,6 @@
 # P0-03 — REST・チェーン識別の検証
 
-- 状態: Testnetの調査開始・実機結果待ち
+- 状態: Testnetのネットワーク設定・REST間Seed照合確認済み / MongoDB・REST照合待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-3、3-8、3-9、10-1
 - 前段: [P0-02](p0-02-mongodb-schema.md)
 - Mainnetは独立して検証する。
@@ -88,3 +88,43 @@ RESTのchain/infoで取得した確定Heightを固定し、/blocks/1と/blocks/{
 Generation Hash SeedはREST node/infoとnetwork/propertiesを比較し、必要に応じ既存のローカルノード設定との一致を確認する。MongoDB meta.generationHashはブロック固有値でありSeedと比較しない。Network Identifier・Seed・Nemesis hashからなるChain IDの符号化は照合成功後に具体化する。自動登録・世代切替は行わない。実機調査での照合は独立した暗号学的証明ではない。
 
 両段階の必須照合が成功するまで統計取得・確定は開始しない。Mainnetの実測とReport実行ユーザーからの直接接続は別途行う。
+
+## 3. P0-03-1 Testnet実機結果（2026-11-28）
+
+運用者提供のローカルREST取得結果。chain/info、node/info、network/propertiesは成功。nodeNetworkIdentifier=152、network.identifier=testnet、nodeVersion=16777995。Generation Hash Seedはnode/infoとnetwork/properties間で32バイト値が一致した。MongoDBとの一致は未確認。Height 3930556、確定Height 3930532、差24、epoch 5461、point 3（取得時点）。ネットワーク先端との比較ではない。
+
+| 設定 | 実際の文字列 | 正規化候補 |
+|---|---|---|
+| network.epochAdjustment | 1667250467s | 1667250467秒 |
+| chain.blockGenerationTargetTime | 30s | 30000 ms |
+| chain.blockTimeSmoothingFactor | 3000 | 3000 |
+| chain.maxDifficultyBlocks | 60 | 60 |
+| chain.maxTransactionsPerBlock | 6'000 | 6000 |
+| chain.currencyMosaicId | 0x72C0'212E'67A0'8BCE | 0x72C0212E67A08BCE（整数） |
+| chain.importanceGrouping | 180 | 180 |
+| chain.votingSetGrouping | 720 | 720 |
+| chain.minHarvesterBalance | 10'000'000'000 | 10000000000（最小単位） |
+| chain.minVoterBalance | 3'000'000'000'000 | 3000000000000（最小単位） |
+| chain.defaultDynamicFeeMultiplier | 100 | 100 |
+
+forkHeightsの確認値（全9項目）:
+
+| 項目 | 実値 |
+|---|---|
+| totalVotingBalanceCalculationFix | 0 |
+| treasuryReissuance | 0 |
+| strictAggregateTransactionHash | 0 |
+| skipSecretLockUniquenessChecks | 空文字列 |
+| skipSecretLockExpirations | 空文字列 |
+| forceSecretLockExpirations | 空文字列 |
+| uniqueAggregateTransactionHash | 2'742'000 |
+| strictVrfPublicKeyCheck | 3'888'648 |
+| vrfGammaSubgroupCheck | 3'904'683 |
+
+設定値は原本と正規化値を区別する。十進数、桁区切りアポストロフィ、16進数、時間単位付き文字列を項目別に検証し、許容形式以外は拒否する。epochAdjustmentは秒、Symbol timestamp/経過時間はmsを内部候補とする。空文字列を0とみなさず、項目固有の未指定/リスト等の意味を対象版で確認する。forkHeightsは設定値の存在を確認したのみで、過去Heightへの適用根拠・0の意味・リストの解釈はP0-05で検証する。現時点設定の過去への無条件適用を禁止する。
+
+## 4. P0-03-2 固定照合ツール
+
+[tools/phase0/inspect_chain_identity.py](../../tools/phase0/inspect_chain_identity.py) を使用する。運用者が既存Docker権限で実行する有限の調査専用コード。ローカルRESTのポートとMongoDBコンテナ名を指定し、Testnetのみを許可する。RESTのchain/infoを再取得して確定Height/epoch/pointを固定し、node/infoとnetwork/propertiesのSeed/ネットワークを再確認する。GET /blocks/1 と /blocks/{確定Height}、MongoDB blocksのHeight完全一致検索、finalizedBlocksのepoch/point完全一致検索で、Height、network、ハッシュと確定情報を照合する。MongoDBは対象索引をqueryPlannerで確認してから上限2文書の固定読取を行い、1文書でない場合は失敗とする。ハッシュのBSON型・長さ、RESTの16進文字列を確認する。実値はプロセス内でのみ比較し出力しない。
+
+一致しない場合は統計取得を開始しない。旧確定記録が残っていない場合も原因確認まで停止する（世代不一致と即断しない）。取得結果の不足や想定外のプランでは停止し、他ノード・他Heightに自動切替しない。照合成功時はChain ID候補の入力を得たとみなすが、世代登録は行わない。調査ツールはReport本体ではなくDocker内部の接続成功を確認するもの。Report実行ユーザーのホスト側接続、ローカル設定ファイルからの独立したSeed照合、Mainnet、設定履歴、補助手数料GETは未検証。
