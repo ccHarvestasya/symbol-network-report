@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割加算一致・取得後状態確認済み / 500 Height限定測定・取得後状態確認済み / 2000 Height限定測定・取得後状態確認済み / 非空分割試験合格 / 実確定境界取得合格 / 空・非空差分検証待ち（負荷再確認条件あり）
+- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割加算一致・取得後状態確認済み / 500 Height限定測定・取得後状態確認済み / 2000 Height限定測定・取得後状態確認済み / 非空分割試験合格 / 実確定境界取得合格 / 実確定空差分合格 / 非空差分検証待ち（負荷再確認条件あり）
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -707,3 +707,11 @@ result=pass、networkIdentifier=104、各チェーン照合trueを確認し、�
 運用者提供結果。明示Mainnet・候補OSユーザーによる直接loopback接続。networkIdentifier=104、実確定Height5992004、epoch4163/point8、Hash長32 bytes、result=pass。generationHashSeedMatch、nemesisBlockMatch、restFinalizedHashMatch、mongoFinalizedBlockMatch、mongoFinalizedRecordMatchの全5条件true。Chain IDはP0-03のMainnet実測値と一致（会話内の提供値で照合）。境界フィンガープリント生成成功。識別値そのものは既存記録方針に従いリポジトリへ保存しない。
 
 実測Height5992004と対応するanchorFingerprintを既存 --live-delta の旧境界に指定する。新確定上限が同じならempty_delta、blocks=0、rangeQueries=0、旧識別値維持を期待する。進行していれば5992005から新確定上限までの1〜100 Heightのみ取得し、直前・末尾の識別値一致と既存のプロトコル検証を要求する。100 Height超はdeferred、自動拡大なし。空差分・非空差分のいずれもまだ未検証。正常な成功結果のみ次の診断チェックポイント候補とし、永続保存はしない。先行CPU上昇の継続有無、分割試験後の負荷確認結果は未提供。39節の同期・健康・資源確認条件を維持。基本設計・調査コード変更なし。
+
+## 41. Mainnet 実確定空差分の実機結果（2026-11-28）
+
+運用者提供結果。明示Mainnet・候補OSユーザーによる直接loopback接続。40節の実測旧境界5992004と対応フィンガープリントを指定。previousHeight=finalizedHeight=5992004、blocks=0、rangeQueries=0、checkpointFingerprintは40節のanchorFingerprintと一致、simulated=false、result=pass、status=empty_delta。旧境界と現確定上限の同一性照合後、blocks/transactions範囲検索を省略できた。REST・点検索を省略する意味ではない。識別値の実値はリポジトリに保存しない。
+
+Testnetの18節と合わせ、両ネットワークの実確定空差分処理は限定検証合格。永続チェックポイントの保存・原子的更新・二重加算防止は未実装・未検証。
+
+次は同一の実測旧境界5992004と同じフィンガープリントを指定し、実確定上限が進行した後の非空差分を確認する。旧境界を先に更新しない。1〜100 Heightの差分のみ取得し、旧境界・末尾のフィンガープリント照合、既存の連続性・Tx件数/構造/手数料/サイズ照合を要求する。100 Height超はdeferredで範囲検索なし。空差分の再観測は失敗ではない。自動ポーリング・再試行・拡大・永続状態への書込は行わない。先行CPU上昇に対する再観測結果は未提供であり、39節の同期・健康・資源確認条件を維持する。非空差分取得後に両ネットワークの最終負荷を確認する。基本設計・調査コード変更なし。
