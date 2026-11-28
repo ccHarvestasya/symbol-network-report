@@ -1,9 +1,9 @@
 # Symbol Network Report — 基本設計・決定記録
 
-- 状態: 策定中（STEP 3-6 まで承認済み、全体凍結前）
+- 状態: 策定中（STEP 3-7 まで承認済み、全体凍結前）
 - 更新日: 2026-11-28
 - 対象: v1.0
-- 次の検討: STEP 3-7 共通データモデル・正規化
+- 次の検討: STEP 3-8 ネットワーク・チェーン世代識別
 
 本書は承認済み設計方針の正本とする。未決事項、実装検証待ち事項、将来拡張案は確定仕様と区別する。以降のSTEPでは本書を参照し、承認された内容を逐次追記・修正する。例示データは仕様ではないため保存対象外とする。
 
@@ -245,6 +245,18 @@ v1.0は独立運用可能な基盤: MongoDB/REST、両ネットワーク・世�
 - CLI実行モード: 通常集計、バックフィル、再集計、再開、確定済み統計からのレポート再生成。すべて有限のバッチ実行とし、独自常駐プロセス・動的負荷監視を導入しない。
 - 実機性能検証は未実施。週間集計時間、MongoDB CPU/メモリ/ディスクI/O、集計側最大メモリ、既存インデックスと実行計画、チャンクサイズ別性能、大量Txブロック、中断再開の整合性を確認し、結果を記録する。ノード運用を集計速度より優先する。
 
+### 3-7 共通データモデル・正規化 — C案（型付き共通モデル・正規化・バージョン管理）
+- Symbol固有の型付き共通モデルを取得元固有形式から分離する。他チェーン対応のための過度な抽象化はしない。取得アダプターでBSON/JSONを解析し、正規化・型検証後に共通モデルへ変換し、整合性検証を経て集計エンジンへ渡す。
+- モデル候補: ChainIdentity、NetworkProperties、ResolvedPeriod、BlockRecord、TransactionRecord、EmbeddedTransactionRecord、FinalizationSnapshot、NodeRecord、NodeSnapshot、AcquisitionMetadata、ValidationResult、BlockChunk。個々のレコードまたは所属チャンク/スナップショットのコンテキストによりネットワーク・チェーン世代を一意に特定できること。
+- 内部表現: Height/Difficulty生値/金額最小単位/Fee Multiplier/Symbol Timestamp・経過時間（ms）は整数、UTC日時はタイムゾーン付き、公開鍵とハッシュは32バイト、解決済みSymbolアドレスは24バイト、Tx種別はプロトコル数値コード、ノードロールはビットフラグ。未知のコード/フラグを消さない。表示用の丸め・XYM換算・Difficulty正規化・JST変換は出力側で行う。
+- BlockRecordの候補フィールドはheight、timestamp_ms、block_hash、previous_block_hash、network_identifier、block_type、version、difficulty、signer_public_key、beneficiary_address、transaction_count、total_transaction_count、fee_multiplier、total_fee、size、importance。ImportanceBlockDataは適格ハーベスト/投票アカウント数、投票対象残高、直前Importance Blockハッシュを分離して保持し、通常ブロックでは適用対象外とする。
+- トップレベルTxとEmbedded Txは別モデル。共通項目はHeight、index、種別、version、署名公開鍵、ネットワーク識別。トップレベルはTxハッシュ、size、max_fee、cosignersを保持し、Embeddedは親Aggregateハッシュと内部indexで識別する。MongoDB固有ObjectIdは親子照合を含む取得・正規化層に閉じ込める。
+- BSON符号付き整数からの符号なし64bit復元は、対応するプロトコル型とビット保存方式を実機・対象版で確認したフィールドに限定する。入力型/範囲を検証し、負数を無条件に補正しない。内部計算で整数オーバーフローを避け、NumPy等の固定幅型利用時は特に注意する。
+- 外部JSONでは64bit整数型の値（Height、Difficulty、金額/残高等）を10進文字列、通常件数は安全整数範囲内の数値、公開鍵・ハッシュは16進文字列、解決済みアドレスはBase32、UTC日時はISO 8601、算出不能はnullとする。通常件数の安全範囲超過や平均・比率の精度表現は外部契約で定義し、値の精度を黙って失わない。正式JSON SchemaはSTEP 8で確定する。
+- 正常な0とNone/nullを区別し、未取得・算出不能・適用対象外等の理由を品質/検証情報に保持する。必須データ欠損を正常として確定しない。必須・任意のフィールド分類は実機検証後に確定する。
+- source_schema_version（取得元対応プロファイル）、model_version（内部モデル）、metric_definition_version（統計定義）、classification_version（Tx分類）、output_schema_version（外部出力）を独立管理する。
+- Python採用時の内部モデルは軽量なdataclasses（frozen=True、slots=True）を候補とし、型/値の実行時検証を正規化・検証層で明示実施する。Pydantic等の採否はSTEP 9および性能検証で判断する。具体クラス定義・フィールドマッピングは暫定であり、MongoDB/REST/NodeWatch実機検証後に確定する。
+
 ### STEP 3の検討順序
 3-2 MongoDBスキーマ・取得項目、3-3 Symbol REST API、3-4 NodeWatch API、3-5 日時・Height範囲の解決、3-6 取得効率・負荷制御、3-7 共通データモデル・正規化、3-8 ネットワーク・チェーン世代識別、3-9 整合性・完全性検証、3-10 取得障害・欠損処理、3-11 プロトコル・スキーマ変更対応。
 
@@ -271,8 +283,9 @@ v1.0は独立運用可能な基盤: MongoDB/REST、両ネットワーク・世�
 | 3-4 | NodeWatch API | C案確定（実機検証待ち） |
 | 3-5 | 日時・Height範囲の解決 | C案確定（実機検証待ち） |
 | 3-6 | データ取得効率・負荷制御 | C案確定（実機性能検証待ち） |
-| 3-7 | 共通データモデル・正規化 | 次回 |
-| 3-8〜3-11 | データ取得・正規化の詳細 | 未決定 |
+| 3-7 | 共通データモデル・正規化 | C案確定（実機マッピング検証待ち） |
+| 3-8 | ネットワーク・チェーン世代識別 | 次回 |
+| 3-9〜3-11 | データ取得・正規化の詳細 | 未決定 |
 | 4 | 集計エンジン | 未決定 |
 | 5 | 永続化・履歴 | 未決定 |
 | 6 | 可視化 | 未決定 |
