@@ -1,6 +1,6 @@
 # P0-02 — MongoDB実スキーマ・インデックス調査
 
-- 状態: Testnet接続・DB・コレクション・索引一覧・queryPlanner確認済み / BSON型確認待ち
+- 状態: Testnet blocks/finalizedBlocksの限定BSON型確認済み / transactions追加調査待ち
 - 前提: [基本設計](../basic-design.md) 3-2、3-6、10-1、[P0-01](p0-01-environment.md)
 - Testnetから開始。Mainnetは独立して検証する。
 
@@ -289,3 +289,91 @@ inspect("finalizedBlocks", "block.height",
 ```
 
 サンプル0件は該当構造の未確認を意味する。通常/Importance Blockや単独/Aggregate/Embeddedの代表例が不足した場合は、実版の種別・索引を確認後に別の限定サンプルで追加検証する。binDataの長さ、整数の符号・ビット表現、親子関係、設定/確定情報との照合は後続で検証する。実機結果待ち。
+
+## 9. P0-02-5〜7 Testnet限定BSON型確認結果（2026-11-28）
+
+運用者提供のサーバー側$typeによる結果。計画ガードを通過した3クエリは成功した。対象Height 3930471〜3930480のblocksは10件（通常構造9件、Importance固有4項目あり1件）、transactionsは0件、確定Height以下のfinalizedBlocksは1件。通常/Importanceの判定はフィールド構造による暫定分類で、実typeコードとの照合は未実施。
+
+| blocksのフィールド | BSON型 |
+|---|---|
+| _id | objectId |
+| block.height, block.timestamp, block.difficulty | long |
+| block.signerPublicKey, block.beneficiaryAddress, block.previousBlockHash | binData |
+| block.feeMultiplier, block.size, block.type, block.network, block.version | int |
+| meta.hash, meta.generationHash | binData |
+| meta.transactionsCount, meta.totalTransactionsCount | int |
+| meta.totalFee | long |
+| block.harvestingEligibleAccountsCount, block.totalVotingBalance | long（Importance構造のみ、通常構造はmissing） |
+| block.votingEligibleAccountsCount | int（Importance構造のみ、通常構造はmissing） |
+| block.previousImportanceBlockHash | binData（Importance構造のみ、通常構造はmissing） |
+
+| finalizedBlocksのフィールド | BSON型 |
+|---|---|
+| _id | objectId |
+| block.height | long |
+| block.finalizationEpoch, block.finalizationPoint | int |
+| block.hash | binData |
+
+Python内部モデルは既定方針どおり整数をint、バイナリをbytesとし、ObjectIdは取得層に閉じ込める。BlockRecordとImportanceBlockDataの分離を維持する。block.sizeの存在とBSON型は確認したが、シリアライズサイズとしての意味・値域は対象版のプロトコル照合待ち。finalizedBlocksで調査したフィールドに観測時刻は含まれないため、観測UTC時刻を別途保存する方針を維持する。全フィールド列挙・全履歴の型保証、バイナリの長さ/サブタイプ、整数の符号・ビット表現、必須/任意の最終判定、設定やチェーン識別の照合は未完了。
+
+Tx 0件は当該検索で文書が得られなかったことを示す。ブロックのTx件数メタデータとの照合は未実施なので、正常な空ブロック10件と確定しない。Txの型・親子構造は未確認。
+
+## 10. P0-02-6 追加Txサンプル調査
+
+確定Height以下の最新側から最大30文書を取得する。Height降順の既存索引による上限付き検索を使用し、元の狭い範囲にTxがなかったことを理由に全件走査しない。型とTxタイプコードのみ出力し、同じ構造をまとめる。limit付きの構造サンプルであり、件数・親子完全性の検証には使用しない。統計用取得・照合はP0-03以降。
+
+```bash
+timeout 30s docker exec "$MONGO_CONTAINER" mongosh --norc --quiet \
+  'mongodb://127.0.0.1:27017/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000' \
+  --eval '
+const d = db.getSiblingDB("catapult");
+const fields = [
+    "_id", "meta.height", "meta.index", "meta.hash",
+    "meta.aggregateId", "meta.aggregateHash",
+    "transaction.type", "transaction.version", "transaction.network",
+    "transaction.signerPublicKey", "transaction.size",
+    "transaction.maxFee", "transaction.cosignatures",
+    "transaction.cosignatures.signerPublicKey"
+];
+const projection = {_id: 0, typeCode: "$transaction.type"};
+for (const f of fields)
+    projection[f.replaceAll(".", "__")] = {$type: "$" + f};
+const q = {
+    find: "transactions",
+    filter: {"meta.height": {$lte: NumberLong("3930480")}},
+    sort: {"meta.height": -1},
+    projection, limit: 30, batchSize: 30,
+    singleBatch: true, maxTimeMS: 5000
+};
+const e = d.runCommand({
+    explain: q, verbosity: "queryPlanner", maxTimeMS: 5000
+});
+if (!e.ok || !e.queryPlanner?.winningPlan)
+    throw Error("explain failed");
+const p = e.queryPlanner.winningPlan;
+const stages = [];
+function walk(x) {
+    if (!x || typeof x !== "object") return;
+    if (x.stage) stages.push(x);
+    for (const v of Object.values(x)) walk(v);
+}
+walk(p.queryPlan || p);
+const scans = stages.filter(x => x.stage === "IXSCAN");
+if (scans.length !== 1 || scans[0].indexName !== "meta.height_-1" ||
+    stages.some(x => ["COLLSCAN", "SORT"].includes(x.stage)))
+    throw Error("unsafe query plan");
+const r = d.runCommand(q);
+if (!r.ok || !r.cursor) throw Error("find failed");
+const rows = r.cursor.firstBatch;
+const shapes = new Map();
+for (const row of rows) {
+    const k = JSON.stringify(row);
+    shapes.set(k, (shapes.get(k) || 0) + 1);
+}
+printjson({sampleCount: rows.length, shapes:
+    Array.from(shapes, ([k, count]) => ({count, types: JSON.parse(k)}))
+});
+'
+```
+
+必要なTx構造が不足した場合は、対象版のタイプコードとtransaction.type等の索引を踏まえた限定検索を追加する。cosignatures.signerPublicKeyの$typeは配列経由のパスの型であり、個々の要素の型は別途確認する。Mainnetは未調査。
