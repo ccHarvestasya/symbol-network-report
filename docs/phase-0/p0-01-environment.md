@@ -1,6 +1,6 @@
 # P0-01 — 実行環境・接続権限の確認
 
-- 状態: Testnet主要環境確認済み（本体配置・長期性能等は保留） / Mainnet共通ホスト・loopback経路・MongoDB版・個別負荷確認済み / 認証・REST・直接接続確認待ち
+- 状態: Testnet主要環境確認済み（本体配置・長期性能等は保留） / Mainnet主要環境・REST・直接ping確認済み / 認証方式の明示確認待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-1、3-6、9、10、12-2、13-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md)
 - 順序: Testnet、Mainnet。別々に結果を記録する。
@@ -93,14 +93,14 @@ MongoDBについては、次の情報を運用者が確認する。
 |---|---|---|
 | 実機調査日 | 2026-11-28（運用者提供結果） | 2026-11-28（初回ホスト確認） |
 | OS/CPU/RAM/空き容量 | Ubuntu 26.04 / x86_64 / 8 vCPU / 23 GiB / 551 GiB | 同一ホスト / 550 GiB空き（今回観測） |
-| ノード構築方式・Report実行場所 | shoestring alpha / Report配置未確認 | 未確認 |
+| ノード構築方式・Report実行場所 | shoestring alpha / Report配置未確認 | shoestring 0.1.0 / 同居配置候補、最終配置未確定 |
 | Python/mise/uv/systemd | 3.14.4 / 2026.10.24 / 未導入 / 259.9 | 同一ホスト・同版 |
-| Catapult/REST/MongoDBの実版 | REST報告値16777995（0x0100030B、1.0.3.11相当・符号化は後続照合） / 2.5.2 / 7.0.45 | Catapult/REST実版未確認（タグ一致） / MongoDB 7.0.45確認済み |
-| REST健康状態・高さ・同期状況 | apiNode/db up、Height 3930513、確定3930480、差33。先端との同期比較未確認 | 未確認 |
-| MongoDBの非公開接続経路 | ホスト側公開はloopback限定。候補ユーザーによる直接ping成功（8節） | ホスト側公開はloopback限定、直接ping未実施 |
+| Catapult/REST/MongoDBの実版 | REST報告値16777995（0x0100030B、1.0.3.11相当・符号化は後続照合） / 2.5.2 / 7.0.45 | REST報告値16777995（1.0.3.11相当） / 2.5.2 / 7.0.45 |
+| REST健康状態・高さ・同期状況 | apiNode/db up、Height 3930513、確定3930480、差33。先端との同期比較未確認 | apiNode/db up、Height 5991959、確定5991920、差39。先端との同期比較未確認 |
+| MongoDBの非公開接続経路 | ホスト側公開はloopback限定。候補ユーザーによる直接ping成功（8節） | ホスト側公開はloopback限定、候補ユーザー直接ping成功 |
 | 認証・有効な読み取り専用権限 | 認証なし（運用者申告）。DB側の読取専用権限は未成立、B案承認済み | 未確認 |
 | 平常時の基準負荷 | 短時間サンプル・コンテナ別基準負荷取得済み（P0-07）。長期代表性は未確認 | 共通ホスト・Mainnetコンテナ別の短時間測定済み（11節） |
-| P0-02開始判定 | 限定調査実施済み | 保留 |
+| P0-02開始判定 | 限定調査実施済み | 認証方式の明示確認を条件に限定メタデータ調査へ移行可能 |
 
 初回はTestnetのホスト情報とRESTの限定情報、MongoDBの非公開経路/認証/読取ユーザーの有無を取得する。結果から接続手順を具体化し、基本設計10-1の読取制約と運用条件が確認できたネットワークからP0-02へ進む。Mainnetに関しては同じ手順を独立に行う。実機の情報が得られるまでは本記録を検証済みとしない。
 
@@ -185,3 +185,11 @@ Mainnet DBデータ領域のdfは1.2 TiB級、579G使用、550G空き、52%。Te
 MongoDBの上限表示に対する使用率約65.5%。Mainnet/Testnet各DBは7 GiB上限表示、同一ホストのメモリ・ストレージを共有する。単発観測で資源逼迫は見られないが、同期状態・測定中ピーク・通常時代表性は未確認。累積I/Oは速度や調査起因の負荷を意味しない。
 
 次は確認済みMainnet RESTのloopback接続先に対し2節の4 GETを行い、Network Identifier、版、Height/確定Height、健康を確認する。MongoDB認証の有無は運用者の確認を求め、無認証と確認された場合に限りReport候補OSユーザーから固定loopbackへのpingを行う。pingは読取権限の証明ではない。既存監視による同期状況、Report実行場所、構築方式も確認する。P0-02開始は接続条件確認後。基本設計・調査コード変更なし。
+
+## 12. Mainnet REST・直接接続実測（2026-11-28）
+
+運用者提供結果。自前のloopback RESTの4 GET成功。Network Identifier=104、Roles=3、Catapult報告値16777995（0x0100030B、1.0.3.11相当）、REST 2.5.2、deploymentTool=shoestring、deploymentToolVersion=0.1.0、lastUpdatedDate=n/a。Height5991959、確定5991920、差39、epoch4163/point4。apiNode/db up。Testnetと実測版が一致する方向だが、ソースcommit/digest・Mainnetスキーマ互換性・チェーン同一性の照合は未確認。Height差はネットワーク先端との同期差ではない。
+
+候補OSユーザーからホスト上のmongoshで無資格情報の固定loopback pingを実行しok:1。Docker権限追加不要。Mainnetにも認証なしの場合に限る手順を提示していたが、今回の出力はping結果のみであり、認証無効の明示回答・権限証明ではない。以前のSymbol MongoDBは認証なしとの運用者説明を踏まえ、Mainnetも認証なしと運用者が確認する条件でB案の限定メタデータ調査へ進む。認証有効なら既存専用読取ユーザーによる確認に切り替える。認証有無をpingで判定しない。
+
+MainnetのP0-01主要環境確認は実施済み。認証方式の明示確認、既存監視の同期状態、最終Report配置を残す。DB側の書込拒否を保証しない。P0-02では固定catapultのコレクション名と主要3コレクションの索引メタデータのみ先行確認する。統計取得はP0-03以降。基本設計・コード変更なし。
