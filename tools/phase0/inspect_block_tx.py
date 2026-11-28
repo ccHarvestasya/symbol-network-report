@@ -59,12 +59,12 @@ const txProjection = {"meta.height": 1, "meta.index": 1, "meta.hash": 1,
     "transaction.network": 1, "transaction.size": 1, "transaction.maxFee": 1,
     "transaction.signerPublicKey": 1, "transaction.cosignatures.signerPublicKey": 1};
 const fixedLo = NumberLong(sampleParams.lo), fixedHi = NumberLong(sampleParams.hi);
-const latest = rangeMode ? [] : read("LATEST_TX", "transactions",
+const latest = (rangeMode || bondedMode) ? [] : read("LATEST_TX", "transactions",
     {"meta.height": {$lte: fixedHi}}, {"meta.height": -1},
     {_id: 0, "meta.height": 1, "meta.aggregateId": 1, "meta.index": 1,
      "transaction.type": 1, "transaction.size": 1},
     paddingMode ? 100 : aggregateMode ? 30 : 1, "meta.height_-1");
-if (!rangeMode && !latest.length) throw Error("SNR_NO_TX_SAMPLE");
+if (!rangeMode && !bondedMode && !latest.length) throw Error("SNR_NO_TX_SAMPLE");
 function sample(lo, hi, prev) {
     const blocks = read("BLOCK_RANGE", "blocks",
         {"block.height": {$gte: prev, $lte: hi}},
@@ -105,6 +105,22 @@ if (splitMode) {
         result["paddingHeight" + h.toString()] = atHeight(h);
         break;
     }
+} else if (bondedMode) {
+    result = {};
+    // Type index only: no Height sort or unbounded search. Filter the small sample locally.
+    const candidates = read("BONDED_SAMPLE", "transactions",
+        {"transaction.type": NumberInt(16961)}, {},
+        {_id: 0, "meta.height": 1, "meta.aggregateId": 1,
+         "transaction.type": 1,
+         cosignatureCount: {$cond: [{$isArray: "$transaction.cosignatures"},
+             {$size: "$transaction.cosignatures"}, 0]}},
+        30, "transaction.type_1");
+    const eligible = candidates.filter(x => x.transaction?.type === 16961 &&
+        !Object.prototype.hasOwnProperty.call(x.meta, "aggregateId") &&
+        BigInt(x.meta.height.toString()) >= 2n &&
+        BigInt(x.meta.height.toString()) <= BigInt(fixedHi.toString()));
+    const selected = eligible.find(x => x.cosignatureCount > 0) || eligible[0];
+    if (selected) result["bondedHeight" + selected.meta.height.toString()] = atHeight(selected.meta.height);
 } else if (aggregateMode) {
     result = {};
     const seen = new Set();
@@ -301,6 +317,8 @@ def main():
     connection.add_argument("--mongo-port", type=int, choices=[27017, 27018])
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--aggregate-samples", action="store_true")
+    mode.add_argument("--bonded-sample", action="store_true",
+                      help="Mainnet only: inspect one Bonded candidate from at most 30 type-index rows")
     mode.add_argument("--padding-sample", action="store_true")
     mode.add_argument("--range-100", action="store_true")
     mode.add_argument("--range-500", action="store_true",
@@ -318,6 +336,7 @@ def main():
     mainnet = args.network == "mainnet"
     expected_network = 104 if mainnet else 152
     sample_hi = 5991920 if mainnet else 3930480
+    require(not args.bonded_sample or mainnet, "bonded sample mode is Mainnet only")
     if mainnet:
         require(args.rest_port == 53000 and args.mongo_port == 27017,
                 "Mainnet requires confirmed direct loopback ports")
@@ -380,6 +399,7 @@ def main():
         prefix + ["mongosh", "--norc", "--quiet",
          f"mongodb://127.0.0.1:{mongo_port}/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000",
          "--eval", "const aggregateMode = " + json.dumps(args.aggregate_samples)
+         + "; const bondedMode = " + json.dumps(args.bonded_sample)
          + "; const paddingMode = " + json.dumps(args.padding_sample)
          + "; const rangeMode = " + json.dumps(range_mode)
          + "; const splitMode = " + json.dumps(args.split_check)
@@ -399,6 +419,10 @@ def main():
     simulated_caps = {"whole": 3926550, "first": 3926500, "second": 3926550} if args.split_check else {}
     samples = {k: check_sample(v, simulated_caps.get(k, h), max_blocks if range_mode else 10, expected_network)
                for k, v in (data["samples"] if range_mode else data).items()}
+    if not samples and args.bonded_sample:
+        print(json.dumps({"finalizedHeight": str(h), "samples": {},
+            "result": "coverage_incomplete", "reason": "no eligible Bonded candidate in 30 type-index rows"}, indent=2))
+        return 1
     if not samples and args.padding_sample:
         print(json.dumps({"finalizedHeight": str(h), "samples": {},
             "result": "coverage_incomplete", "reason": "no padding candidate in 100 Tx documents"}, indent=2))
@@ -418,7 +442,9 @@ def main():
         and row["topLevelIndexZeroBasedContiguous"]
         for sample in samples.values() for row in sample["rows"])
     importance_covered = any(row["blockType"] == 33347 for x in samples.values() for row in x["rows"])
-    incomplete = (mainnet and not range_mode and not args.aggregate_samples and not args.padding_sample and not importance_covered) or (args.aggregate_samples and not coverage_complete) or (
+    bonded_covered = any(row["aggregateTypeCounts"].get(16961, 0) > 0 and row["embedded"] > 0
+        and row["aggregateParentsWithoutEmbedded"] == 0 for x in samples.values() for row in x["rows"])
+    incomplete = (args.bonded_sample and not bonded_covered) or (mainnet and not range_mode and not args.aggregate_samples and not args.bonded_sample and not args.padding_sample and not importance_covered) or (args.aggregate_samples and not coverage_complete) or (
         args.padding_sample and not padding_covered)
     status = "candidate_mismatch" if not passed else (
         "coverage_incomplete" if incomplete else "pass")
