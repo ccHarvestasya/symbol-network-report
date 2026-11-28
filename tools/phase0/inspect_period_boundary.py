@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 0 Testnet: indexed weekly period boundary inspection."""
+"""Phase 0 Testnet: indexed period boundary inspection."""
 
 import argparse
 from datetime import date, datetime, time, timedelta, timezone
@@ -87,14 +87,31 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rest-port", type=int, required=True)
     p.add_argument("--mongo-container", required=True)
-    p.add_argument("--week-start", type=date.fromisoformat, required=True)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--week-start", type=date.fromisoformat)
+    mode.add_argument("--start", type=datetime.fromisoformat)
+    p.add_argument("--end", type=datetime.fromisoformat)
+    p.add_argument("--simulate-finalized-cap", type=int,
+                   help="Only lower the actual finalized height for a diagnostic test")
     args = p.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
-    require(args.week_start.weekday() == 6, "week start must be Sunday")
-    start = datetime.combine(args.week_start, time.min, JST)
-    end = start + timedelta(days=7)
-    require(end <= datetime.now(JST), "week has not ended")
+    if args.week_start is not None:
+        require(args.end is None, "week start cannot use end")
+        require(args.week_start.weekday() == 6, "week start must be Sunday")
+        start = datetime.combine(args.week_start, time.min, JST)
+        end = start + timedelta(days=7)
+    else:
+        require(args.end is not None, "end required")
+        require(args.start.utcoffset() is not None and args.end.utcoffset() is not None,
+                "timezone offset required")
+        require(args.start.microsecond % 1000 == 0 and args.end.microsecond % 1000 == 0,
+                "millisecond precision required")
+        start, end = args.start.astimezone(JST), args.end.astimezone(JST)
+    require(start < end, "invalid period")
+    if end > datetime.now(JST):
+        print(json.dumps({"result": "deferred", "reason": "period has not ended"}))
+        return 1
     identity = subprocess.run(
         [sys.executable, str(Path(__file__).with_name("inspect_chain_identity.py")),
          "--rest-port", str(args.rest_port), "--mongo-container", args.mongo_container],
@@ -103,7 +120,11 @@ def main():
     anchor = json.loads(identity.stdout)
     require(anchor["result"] == "pass" and anchor["networkIdentifier"] == 152,
             "chain identity recheck failed")
-    finalized = uint(anchor["finalizedHeight"], 2**63 - 1, "invalid finalized height")
+    actual_finalized = uint(anchor["finalizedHeight"], 2**63 - 1, "invalid finalized height")
+    finalized = actual_finalized
+    if args.simulate_finalized_cap is not None:
+        require(1 <= args.simulate_finalized_cap <= actual_finalized, "invalid simulated cap")
+        finalized = args.simulate_finalized_cap
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     base = f"http://127.0.0.1:{args.rest_port}"
@@ -165,7 +186,8 @@ def main():
 
     if any(r["height"] > finalized for r in records.values()):
         print(json.dumps({"result": "deferred", "reason": "boundary not finalized",
-            "finalizedHeight": str(finalized)}, indent=2))
+            "finalizedHeight": str(finalized), "actualFinalizedHeight": str(actual_finalized),
+            "simulated": args.simulate_finalized_cap is not None}, indent=2))
         return 1
 
     for r in records.values():
@@ -198,6 +220,8 @@ def main():
         "resolvedHeightRange": None if empty else [str(first["height"]), str(last["height"])],
         "expectedBlockCount": 0 if empty else last["height"] - first["height"] + 1,
         "finalizedHeight": str(finalized),
+        "actualFinalizedHeight": str(actual_finalized),
+        "simulated": args.simulate_finalized_cap is not None,
         "boundaryRestMatch": True, "boundaryAdjacencyMatch": True,
         "oldestObservedFinalization": history(data["oldestFinalization"]),
         "latestObservedFinalization": history(data["latestFinalization"]),
