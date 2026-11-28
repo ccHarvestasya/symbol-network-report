@@ -51,8 +51,9 @@ const txProjection = {"meta.height": 1, "meta.index": 1, "meta.hash": 1,
 const fixedLo = NumberLong("3930471"), fixedHi = NumberLong("3930480");
 const latest = read("LATEST_TX", "transactions",
     {"meta.height": {$lte: fixedHi}}, {"meta.height": -1},
-    {_id: 0, "meta.height": 1}, 1, "meta.height_-1");
-if (latest.length !== 1) throw Error("SNR_NO_TX_SAMPLE");
+    {_id: 0, "meta.height": 1, "meta.aggregateId": 1, "transaction.type": 1},
+    aggregateMode ? 30 : 1, "meta.height_-1");
+if (!latest.length) throw Error("SNR_NO_TX_SAMPLE");
 function sample(lo, hi, prev) {
     const blocks = read("BLOCK_RANGE", "blocks",
         {"block.height": {$gte: prev, $lte: hi}},
@@ -62,14 +63,32 @@ function sample(lo, hi, prev) {
         {"meta.height": 1}, txProjection, 1001, "meta.height_-1");
     return {lo, hi, blocks, txs};
 }
-const h = latest[0].meta.height;
-if (h.toString() === "1" || BigInt(h.toString()) < 2n)
-    throw Error("SNR_INVALID_SAMPLE_HEIGHT");
-const prev = NumberLong((BigInt(h.toString()) - 1n).toString());
-const result = {
-    emptyCandidate: sample(fixedLo, fixedHi, NumberLong("3930470")),
-    txCandidate: sample(h, h, prev)
-};
+function atHeight(h) {
+    if (BigInt(h.toString()) < 2n) throw Error("SNR_INVALID_SAMPLE_HEIGHT");
+    const prev = NumberLong((BigInt(h.toString()) - 1n).toString());
+    return sample(h, h, prev);
+}
+let result;
+if (aggregateMode) {
+    result = {};
+    const seen = new Set();
+    for (const code of [16705, 16961]) {
+        const doc = latest.find(x => x.transaction?.type === code &&
+            !Object.prototype.hasOwnProperty.call(x.meta, "aggregateId"));
+        if (!doc) continue;
+        const h = doc.meta.height;
+        const key = h.toString();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        result["aggregateHeight" + key] = atHeight(h);
+    }
+    if (!seen.size) throw Error("SNR_NO_AGGREGATE_SAMPLE");
+} else {
+    result = {
+        emptyCandidate: sample(fixedLo, fixedHi, NumberLong("3930470")),
+        txCandidate: atHeight(latest[0].meta.height)
+    };
+}
 print(JSON.stringify(EJSON.serialize(result, {relaxed: false})));
 """
 
@@ -137,6 +156,9 @@ def check_sample(sample, anchor):
         children = []
         ids, hashes, top_indexes, child_indexes = set(), set(), set(), set()
         counts = Counter()
+        aggregate_codes = Counter()
+        child_indices_by_parent = defaultdict(set)
+        cosignature_count = 0
         fee = 0
         for tx in by_height[h]:
             meta, t = tx["meta"], tx["transaction"]
@@ -153,6 +175,7 @@ def check_sample(sample, anchor):
                         "unexpected embedded structure")
                 require((parent, idx) not in child_indexes, "duplicate embedded index")
                 child_indexes.add((parent, idx))
+                child_indices_by_parent[parent].add(idx)
                 children.append((parent, bson_hash(meta["aggregateHash"])))
                 counts["embedded"] += 1
             else:
@@ -163,11 +186,16 @@ def check_sample(sample, anchor):
                 top_indexes.add(idx)
                 top[identity] = (code, th)
                 counts["aggregate" if code in AGGREGATE_TYPES else "standalone"] += 1
+                if code in AGGREGATE_TYPES:
+                    aggregate_codes[code] += 1
                 size = n32(t["size"])
                 n64(t["maxFee"])
                 fee += size * multiplier
-                for cosig in t.get("cosignatures", []):
+                cosignatures = t.get("cosignatures", [])
+                require(isinstance(cosignatures, list), "invalid cosignature array")
+                for cosig in cosignatures:
                     binary(cosig["signerPublicKey"], 32)
+                    cosignature_count += 1
 
         for parent, aggregate_hash in children:
             require(parent in top, "embedded parent missing")
@@ -182,6 +210,14 @@ def check_sample(sample, anchor):
         all_pass = all_pass and all(checks.values())
         rows.append({"height": str(h), "blockType": block_type,
             "standalone": s, "aggregate": a, "embedded": e,
+            "aggregateTypeCounts": dict(aggregate_codes),
+            "cosignatureCount": cosignature_count,
+            "topLevelIndexZeroBasedContiguous": top_indexes == set(range(s + a)),
+            "embeddedIndexZeroBasedContiguous": all(
+                indices == set(range(len(indices))) for indices in child_indices_by_parent.values()),
+            "aggregateParentsWithoutEmbedded": sum(
+                code in AGGREGATE_TYPES and parent not in child_indices_by_parent
+                for parent, (code, _) in top.items()),
             "topLevel": s + a, "operations": s + e, "documents": s + a + e,
             "metaTransactionsCount": n32(m["transactionsCount"]),
             "metaTotalTransactionsCount": n32(m["totalTransactionsCount"]),
@@ -194,6 +230,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rest-port", type=int, required=True)
     p.add_argument("--mongo-container", required=True)
+    p.add_argument("--aggregate-samples", action="store_true")
     args = p.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
@@ -210,15 +247,27 @@ def main():
     result = subprocess.run(
         ["docker", "exec", args.mongo_container, "mongosh", "--norc", "--quiet",
          "mongodb://127.0.0.1:27017/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000",
-         "--eval", JS], capture_output=True, text=True, timeout=60)
+         "--eval", "const aggregateMode = " + json.dumps(args.aggregate_samples) + ";\n" + JS],
+        capture_output=True, text=True, timeout=60)
     if result.returncode:
         raise ValueError(mongo_failure_reason(result))
     data = json.loads(result.stdout.strip().splitlines()[-1])
-    samples = {k: check_sample(data[k], h) for k in ("emptyCandidate", "txCandidate")}
+    samples = {k: check_sample(v, h) for k, v in data.items()}
+    require(bool(samples), "no samples")
     passed = all(x["candidateChecksPass"] for x in samples.values())
+    coverage = set()
+    embedded = 0
+    for sample in samples.values():
+        for row in sample["rows"]:
+            coverage.update(row["aggregateTypeCounts"])
+            embedded += row["embedded"]
+    coverage_complete = AGGREGATE_TYPES <= coverage and embedded > 0
+    status = "candidate_mismatch" if not passed else (
+        "coverage_incomplete" if args.aggregate_samples and not coverage_complete else "pass")
     print(json.dumps({"finalizedHeight": str(h), "samples": samples,
-        "result": "pass" if passed else "candidate_mismatch"}, indent=2))
-    return 0 if passed else 1
+        "aggregateTypeCoverage": sorted(coverage), "embeddedSampleCount": embedded,
+        "result": status}, indent=2))
+    return 0 if status == "pass" else 1
 
 
 if __name__ == "__main__":
