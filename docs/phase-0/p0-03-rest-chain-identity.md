@@ -1,6 +1,6 @@
 # P0-03 — REST・チェーン識別の検証
 
-- 状態: 両ネットワークの主要チェーン照合成功 / Mainnet設定値・両ネットワーク補助調査残あり
+- 状態: 両ネットワーク主要調査完了（設定適用履歴・独立Seed照合等は残る）
 - 基本設計: [basic-design.md](../basic-design.md) 3-3、3-8、3-9、10-1
 - 前段: [P0-02](p0-02-mongodb-schema.md)
 - Mainnetは独立して検証する。
@@ -168,3 +168,51 @@ P0-01/02でMainnetのloopback経路、REST報告Network Identifier 104、主要�
 Mainnetの明示指定・直接接続で既存照合方式が成立した。6節の65バイト連結SHA-256方式を維持。ネットワーク別世代の自動登録・切替は行わない。信頼した取得元間の整合性確認であり、暗号学的独立検証ではない。ローカルノード設定からの独立Seed照合と過去の設定適用履歴は未確認。
 
 次は1節のREST設定取得をMainnetの確認済みポートに変更して行う。現在のnetwork/chain/forkHeightsの限定候補値・表現を確認し、Testnetとの違いを記録する。両ネットワークの補助GET /network/fees/transaction も固定のloopback接続で確認する。現時点の手数料情報・設定値を過去ブロックへ適用しない。応答の型・取得不能を区別する。設定詳細確認後にP0-04へ移行する。基本設計・調査コード変更なし。
+
+## 9. 両ネットワーク設定・補助手数料API実測（2026-11-28）
+
+運用者提供結果。自前loopback RESTのnode/infoとnetwork/propertiesで識別子104/mainnet、152/testnetの一致を確認。設定値は取得時点の文字列であり過去への適用根拠ではない。
+
+| 設定 | Mainnet | Testnet |
+|---|---|---|
+| epochAdjustment | 1615853185s | 1667250467s |
+| blockGenerationTargetTime | 30s | 30s |
+| blockTimeSmoothingFactor | 3000 | 3000 |
+| maxDifficultyBlocks | 60 | 60 |
+| maxTransactionsPerBlock | 6'000 | 6'000 |
+| currencyMosaicId | 0x6BED'913F'A202'23F8 | 0x72C0'212E'67A0'8BCE |
+| importanceGrouping | 720 | 180 |
+| votingSetGrouping | 1440 | 720 |
+| minHarvesterBalance | 10'000'000'000 | 10'000'000'000 |
+| minVoterBalance | 3'000'000'000'000 | 3'000'000'000'000 |
+| defaultDynamicFeeMultiplier | 100 | 100 |
+
+残高は最小単位のまま記録。ネットワーク別のepoch、通貨ID、周期を固定共通値としない。
+
+| forkHeights | Mainnet | Testnet |
+|---|---|---|
+| totalVotingBalanceCalculationFix | 528'000 | 0 |
+| treasuryReissuance | 689'761 | 0 |
+| strictAggregateTransactionHash | 1'690'500 | 0 |
+| skipSecretLockUniquenessChecks | 3'191'538 | 空文字列 |
+| skipSecretLockExpirations | 3'197'860, 3'197'866 | 空文字列 |
+| forceSecretLockExpirations | 3'197'458, 3'197'781 | 空文字列 |
+| uniqueAggregateTransactionHash | 4'759'100 | 2'742'000 |
+| strictVrfPublicKeyCheck | 5'952'255 | 3'888'648 |
+| vrfGammaSubgroupCheck | 5'967'570 | 3'904'683 |
+
+単一Height・集合・空文字列・明示0を区別し、桁区切りとリスト区切りを項目別に解析する。0の意味や実際の適用履歴は独立検証が必要。
+
+GET /network/fees/transaction は両ネットワークで成功。5項目ともJSON整数。
+
+| フィールド | Mainnet | Testnet |
+|---|---:|---:|
+| averageFeeMultiplier | 99 | 100 |
+| medianFeeMultiplier | 100 | 100 |
+| highestFeeMultiplier | 103 | 283 |
+| lowestFeeMultiplier | 0 | 0 |
+| minFeeMultiplier | 100 | 100 |
+
+lowestとminは別項目であり0を欠損とみなさない。取得時の補助観測として保持し、過去の実支払手数料や現在の全ノード共通の最低手数料の証明とはしない。APIの集計窓・minの算出根拠は未検証。過去の手数料は実ブロックとトップレベルTxから照合する。
+
+両ネットワークのP0-03主要調査完了。独立ローカルSeed照合、設定適用履歴、異常応答分岐、正式な世代登録は残る。Mainnet P0-04へ移行する。基本設計変更なし。
