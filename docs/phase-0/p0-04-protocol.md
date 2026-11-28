@@ -1,6 +1,6 @@
 # P0-04 — ブロック・Tx・プロトコル照合
 
-- 状態: Testnet空ブロック・単独Txの初回限定照合成功 / Aggregate追加調査待ち
+- 状態: Testnet空/単独/Aggregate/Embeddedの限定照合成功・対応版候補ソース確認済み / 値域・サイズ等追加検証待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-2、3-6〜3-9、10-1
 - 前段: [P0-03](p0-03-rest-chain-identity.md) Testnetの初回チェーン照合成功
 
@@ -54,3 +54,36 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 ```
 
 調査ツール改訂コミット: 08abfa9aa95fab2282f1fd7ee78452154a5f41de。追加モードの実機実行は未検証。基本設計変更は行わない。
+
+## 5. P0-04-2 Testnet実機結果（2026-11-28）
+
+確定上限3930872で再検証し、両AggregateタイプのサンプルとEmbedded 4件を取得。result=pass。
+
+| Height | typeCode | S | A | E | T | O | V | 計算手数料 / meta.totalFee | cosignature数 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| 3926457 | 16705 | 0 | 1 | 3 | 1 | 3 | 4 | 999648 / 999648 | 0 |
+| 3926542 | 16961 | 0 | 1 | 1 | 1 | 1 | 2 | 51392 / 51392 | 1 |
+
+両HeightでT=meta.transactionsCount、V=meta.totalTransactionsCount、手数料候補式の一致を確認。Embedded親ObjectId、親種別、親Hash、同一Height、重複indexの検査を通過。トップレベルおよび親別Embedded indexの0始まり連続性は両方true。Embeddedなしの親は0。Cosignatureの公開鍵長も実例で確認。Completeの0件はCosignature配列の要素数であり、署名なしを意味しない。これらは限定サンプル結果であり全履歴保証ではない。
+
+## 6. 対応版候補のCatapultソース照合
+
+symbol/symbol の ref `client/catapult/v1.0.3.11` から以下のファイルを実際に取得・確認。REST nodeVersion=16777995 (0x0100030B) と整合する版候補であるが、稼働イメージのビルド由来・コミットの一致はまだ確認していない。以下は当該refの実装の確認結果。
+
+- [BlockMapper.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/BlockMapper.cpp): transactionsCountはCalculateBlockTransactionsInfoのCount、totalFeeはTotalFee、totalTransactionsCountは保存処理から渡される値。
+- [MongoBlockStorage.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/MongoBlockStorage.cpp): Txごとに生成されたDB文書数を積算しtotalTransactionsCountへ渡す。
+- [TransactionMapper.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/TransactionMapper.cpp)、[AggregateMapper.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/plugins/aggregate/src/AggregateMapper.cpp): 親文書に加え依存文書を生成。Embeddedは親ObjectId、親Hash、Height、0始まりindexを持つ。Aggregateは空でもcosignatures配列を出力する実装。署名者別集計でcosignatureをTx件数に加算しない。
+- [BlockUtils.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/BlockUtils.cpp)、[FeeUtils.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/FeeUtils.cpp): CountはトップレベルTxごとに1、TotalFeeは各トップレベルTxのSize×FeeMultiplierの総和。DeepCountは登録済みプラグインに対し1+embeddedCountを加算。未知プラグインは警告・DeepCountから除外されるため、未知種別の容量計数を推測しない。
+- [AggregateTransactionPlugin.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/aggregate/src/plugins/AggregateTransactionPlugin.cpp): embeddedCountはAggregateの内部Tx数。
+- [NotificationPublisher.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/NotificationPublisher.cpp): BlockNotification.NumTransactionsへDeepCountを設定。
+- [MaxTransactionsValidator.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/coresystem/src/validators/MaxTransactionsValidator.cpp)、[CoreSystem.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/coresystem/src/plugins/CoreSystem.cpp): MaxTransactionsPerBlockを上限とする検証を登録し、Nemesisを例外とする。
+- [MapperUtils.h](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/MapperUtils.h)、[MapperUtils.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/MapperUtils.cpp)、[types.h](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/types.h): uint32/uint64のBaseValueを符号付きBSONへキャスト、読取時に符号なしへ戻す実装。バイナリはgeneric binary subtype。Height、Timestamp、Difficulty、Amountはuint64、FeeMultiplier、FinalizationEpoch/Pointはuint32。個々の型とマッピングを確認してから復元を適用する。
+- [SizePrefixedEntity.h](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/SizePrefixedEntity.h)、[Block.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/Block.cpp): sizeはentity.Size（uint32）のBSON int表現。ブロック全体はヘッダ/フッタとトップレベルTx列、Tx間8バイト境界padding（末尾paddingなし）で構成される。NemesisとImportanceはImportance footerを持つ。
+
+### 技術判断（対応版候補の実装と実測に基づく）
+
+TとVのメタデータ照合、トップレベルSize×FeeMultiplierの手数料照合を採用する。容量計数は通常/Importanceの既知・対応済みTxではDeepCount=T+E=Vを使用する。これはOではない。Nemesisの容量使用率は適用対象外。対象Heightに適用されたmaxTransactionsPerBlockの根拠が未確認の場合や未対応プラグインの計数を保証できない場合は容量使用率をunavailableとし、現在値を過去に遡及しない。未知種別でも文書件数・共通構造を確認できる場合は基本件数に残す。
+
+BSONの符号なし復元はソースで確認できたフィールドと幅に限定し、負値に2**32または2**64を加える候補とする。元BSON型、符号付き範囲、プロトコル値域をそれぞれ検証。Height/Timestampの符号境界越えを既存索引の自然順序で扱うことは保証しないため初期対応範囲外として停止する。Difficultyの範囲、サイズ、件数等の意味上の制約を別に適用する。全負値を一律に変換しない。実機で負値の例を強制取得するための全件走査・書込は禁止。符号境界ケースは合成データでテストする。
+
+残検証: 稼働ビルド由来、実機の数値/バイナリサブタイプ・サイズ照合、Importance固有フィールドの実値制約、index生成箇所の追加確認、設定適用履歴（P0-05）、Mainnet、負荷。P0-04の完了扱いにはしない。
