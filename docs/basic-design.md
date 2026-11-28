@@ -547,7 +547,7 @@ v1.0は独立運用可能な継続型統計基盤: MongoDB/REST、両ネット�
 ## 9. 技術スタック・環境（推奨案）
 
 ### 9-1 実行環境・依存管理
-- 初期運用環境はUbuntu 24.04系Linux、Python 3.12系を基準候補とし、miseでPython/開発ツール版を固定、uvとpyproject.toml/uv.lockで依存管理・再現可能な仮想環境を構成する。具体パッチ版・依存版は実装開始時に互換性/保守状況を確認して固定する。専用GPU・コンテナ・常駐DBは必須としない。
+- 初期運用環境はUbuntu 24.04系Linux、Python 3.15系（最新安定系列への変更を2026-11-28にユーザー承認、具体固定版はP1-01）を基準とし、miseでPython/開発ツール版を固定、uvとpyproject.toml/uv.lockで依存管理・再現可能な仮想環境を構成する。具体パッチ版・依存版は実装開始時に互換性/保守状況を確認して固定する。専用GPU・コンテナ・常駐DBは必須としない。
 - MongoDBはPyMongoの同期API、REST/NodeWatchは同期HTTPクライアント（httpx等候補）、SQLiteは標準sqlite3、CLIはargparseを基本候補、モデルは型付きdataclass、外部境界は明示検証・JSON Schemaを用いる。描画はMatplotlibの非対話バックエンド、日本語フォントを指定する。テンプレートはJinja2等候補。テストはpytest、静的検査/整形はRuff等候補。必要性を確認して採用し、過剰なフレームワーク依存を避ける。
 - 数値はPython任意精度intと必要に応じDecimal/有理数を基本とする。NumPy/pandas等は可視化や補助処理で必要に応じ利用し、uint64・平方和・金額・分位点等の暗黙のfloat/固定幅整数変換を避ける。ライブラリの既定値に統計定義を委ねない。
 

@@ -10,17 +10,17 @@
 | 項目 | 採用 | 理由 |
 |---|---|---|
 | OS | Ubuntu 24.04基準、26.04実機確認 | 基本設計を維持。OS付属Pythonと分離 |
-| Python | 3.12.16（>=3.12,<3.13） | 3.12系のセキュリティ修正版。2028年10月までセキュリティ保守予定 |
-| mise / uv | miseでPythonとuv 0.10.0を固定 | OS/Python分離と再現可能な依存解決。mise自体は運用者導入済み版を記録 |
-| ビルド | uv_build 0.10.0、src layout | uvと同版、追加のビルドフレームワークを避ける |
-| 実行依存 | PyMongo 4.20.2、HTTPX 0.28.1、jsonschema 4.26.0 | 同期MongoDB/HTTP取得、外部境界の検証。PyMongoはMongoDB 7.0/Python 3.12対応表を参照 |
-| 開発依存 | pytest 9.0.2、Ruff 0.15.0 | テスト、lint、整形。実行依存から分離 |
+| Python | 3.15.2（>=3.15,<3.16） | ユーザー指示により最新安定系列を選択。2031年10月まで保守予定 |
+| mise / uv | miseでPythonとuv 0.13.10を固定 | OS/Python分離と再現可能な依存解決。mise自体は運用者導入済み版を記録 |
+| ビルド | uv_build 0.13.10、src layout | uvと同版、追加のビルドフレームワークを避ける |
+| 実行依存 | PyMongo 4.20.2、HTTPX 0.28.1、jsonschema 4.26.0 | 同期MongoDB/HTTP取得、外部境界の検証。PyMongoはMongoDB 7.0/Python 3.15対応表を参照 |
+| 開発依存 | pytest 9.2.0、Ruff 0.17.6 | テスト、lint、整形。実行依存から分離 |
 | 標準ライブラリ | argparse、dataclasses、sqlite3、tomllib、zoneinfo、int等 | 過剰な依存を避ける |
 | バージョン | 0.1.0.dev0 | 開発中であることを明示。v0.1完成や正式リリースを意味しない |
 
 直接依存は候補版を固定し、間接依存は実際にuvで解決したuv.lockで固定する。最新版追従を自動化せず、更新は明示操作・レビュー・検証を経て行う。Matplotlib/Jinja2等は必要になる後続工程まで導入しない。Python/ライブラリの公開情報はインストール・実機動作の証明ではない。
 
-参照: [Python 3.12.16](https://www.python.org/downloads/release/python-31216/)、[Python 3.12保守計画](https://peps.python.org/pep-0693/)、[MongoDBドライバー互換性](https://www.mongodb.com/docs/drivers/compatibility/?driver-language=python&python-driver-framework=pymongo)、[PyMongo](https://pypi.org/project/pymongo/4.20.2/)、[HTTPX](https://pypi.org/project/httpx/0.28.1/)、[jsonschema](https://pypi.org/project/jsonschema/4.26.0/)、[uv_build](https://pypi.org/project/uv-build/0.10.0/)、[pytest](https://pypi.org/project/pytest/9.0.2/)、[Ruff](https://pypi.org/project/ruff/0.15.0/)。
+参照: [Python 3.15.2](https://www.python.org/downloads/release/python-3152/)、[Python保守計画](https://devguide.python.org/versions/)、[MongoDBドライバー互換性](https://www.mongodb.com/docs/drivers/compatibility/?driver-language=python&python-driver-framework=pymongo)、[PyMongo](https://pypi.org/project/pymongo/4.20.2/)、[HTTPX](https://pypi.org/project/httpx/0.28.1/)、[jsonschema](https://pypi.org/project/jsonschema/4.26.0/)、[uv_build](https://pypi.org/project/uv-build/0.13.10/)、[pytest](https://pypi.org/project/pytest/9.2.0/)、[Ruff](https://pypi.org/project/ruff/0.17.6/)。
 
 ## 2. 責務・構成
 
@@ -36,7 +36,15 @@ CLIはhelp/versionのみ。無引数でhelpを表示し、未実装コマンド�
 4. Ubuntu 24.04と26.04実機で同じロック済み環境を検証する。既存ノードの設定・Python・Docker・サービスを変更しない。認証/配置確認は本体実機読取前の別ゲート。
 5. 全結果を記録し、失敗/未実施は未完了扱いとする。
 
-## 4. 現時点の検証状況
+## 4. 現時点の検証状況（Python 3.15への変更後）
+
+2026-11-28のユーザー指示により、Phase 0時点のPython 3.12基準候補から最新安定版3.15.2（通常のCPython）へ変更。基本設計9-1を更新する。uv/uv_build 0.13.10、pytest 9.2.0、Ruff 0.17.6は3.15対応のツールに更新する。実行依存の固定版は維持する。PyMongoは4.19以降で3.15正式対応。HTTPX/jsonschemaと間接依存の3.15環境での動作は未確認であり、ロック解決・インストール・ローカル試験を受入条件とする。互換性問題が発生した場合は依存更新等を検討し、Pythonを無断で旧系列に戻さない。
+
+参照: [PyMongo 4.19変更履歴](https://pymongo.readthedocs.io/en/4.19.0/changelog.html)、[uvのPython対応](https://docs.astral.sh/uv/reference/policies/python/)、[Ruff target-version](https://docs.astral.sh/ruff/settings/#target-version)。
+
+新しい固定環境でのロック生成・インストール・Ruff・pytest・Ubuntu 24.04/26.04確認は未実施。前回の暫定試験は新環境の合格根拠としない。ロックは生成できたもののみコミットする。OS付属Python・既存ノードは変更しない。今後のPython更新は自動追従ではなく、明示的な版変更と依存再検証で行う。
+
+## 5. 旧基準の検証履歴（参考・現行受入には使用しない）
 
 作業環境はPython 3.13.5 / uv 0.10.0、mise未導入。外部レジストリへの接続不可、対象Pythonと依存キャッシュ不足のため、uv.lock生成・固定環境へのインストール・対象版テスト・OS互換性確認は未実施。ロックを捏造せずP1-01の完了を保留する。実機での初回ロック生成と検証結果が必要。ノード接続・本番変更は行っていない。
 

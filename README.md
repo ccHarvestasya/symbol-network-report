@@ -9,7 +9,7 @@ Symbol Mainnet / Testnetの確定済みオンチェーンデータを継続的�
 
 ## 開発環境
 
-Ubuntu 24.04を基準とし、miseでPython 3.12.16とuv 0.10.0を固定する。Ubuntu 26.04実機上でも同じPythonを利用し、OS付属Pythonは変更しない。miseは導入済みであることを前提とする。
+Ubuntu 24.04を基準とし、miseでPython 3.15.2とuv 0.13.10を固定する。Ubuntu 26.04実機上でも同じPythonを利用し、OS付属Pythonは変更しない。miseは導入済みであることを前提とする。
 
 初回ロック生成（メンテナンス操作。P1-01の未完了作業）:
 

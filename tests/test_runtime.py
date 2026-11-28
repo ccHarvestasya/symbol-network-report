@@ -13,7 +13,7 @@ from jsonschema import Draft202012Validator
 
 
 def test_runtime_baseline() -> None:
-    assert sys.version_info[:2] == (3, 12)
+    assert sys.version_info[:2] == (3, 15)
     assert ZoneInfo("Asia/Tokyo").key == "Asia/Tokyo"
     assert tomllib.loads("version = 1") == {"version": 1}
     with sqlite3.connect(":memory:") as db:
