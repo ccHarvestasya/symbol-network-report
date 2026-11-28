@@ -1,6 +1,6 @@
 # P0-04 — ブロック・Tx・プロトコル照合
 
-- 状態: Testnet主要限定調査完了 / Mainnet限定プロトコル調査開始
+- 状態: Testnet主要限定調査完了 / Mainnet通常・Standalone・Importance照合合格、Aggregate・Padding確認待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-2、3-6〜3-9、10-1
 - 前段: [P0-03](p0-03-rest-chain-identity.md) Testnetの初回チェーン照合成功
 
@@ -173,3 +173,17 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 ```
 
 初回結果を確認してから既存のAggregate/非ゼロPadding候補探索をMainnetで追加実行する。最新30/100 Tx文書に限定し、未出現なら未確認として扱う。Mainnetは既存の同期/負荷を事前確認し、異常時は停止。固定100/500/2000 HeightモードはTestnet用のまま。新しいMainnet性能試験範囲はP0-07で別に決める。基本設計変更なし。
+
+## 12. Mainnet P0-04-1/3 初回実機結果（2026-11-28）
+
+運用者提供結果。明示Mainnet・候補OSユーザーの直接loopback接続。確定上限5991944、result=pass、importanceSampleCovered=true。12の異なる対象Heightで照合成功（直前参照は件数に含めない）。
+
+| サンプル | 対象Height | 件数 | S/A/E | ヘッダ bytes | Txサイズ合計 bytes | Padding bytes | 計算/実測サイズ bytes | 計算/実測手数料 |
+|---|---|---:|---|---:|---:|---:|---|---|
+| 通常空 | 5991911〜5991920 | 10 | 各0/0/0 | 376 | 0 | 0 | 各376/376 | 各0/0 |
+| Standalone | 5991799 | 1 | 1/0/0 | 376 | 197 | 0 | 573/573 | 19700/19700 |
+| Importance空 | 5991840 | 1 | 0/0/0 | 424 | 0 | 0 | 424/424 | 0/0 |
+
+全サンプルのcandidateChecksPass、blockSizeMatch、topLevelCountMatch、totalCountMatch、feeMatch、importanceFieldsMatch、genericBinarySubtypeMatch、topLevelIndexZeroBasedContiguous、embeddedIndexZeroBasedContiguousはtrue。既存クエリ計画ガードを通過。Importanceの4フィールドと通常ブロックでの欠如を検証。単独Txのサイズ197 bytesは8の倍数ではなく、末尾にpaddingを加えない式の実例。今回の実手数料19700は最小単位。空ブロックはメタ件数と照合済み。Embedded・Aggregate・Cosignatureは今回0件であり、空集合のindex検査等を実例の検証と混同しない。
+
+次は既存の --aggregate-samples と --padding-sample を明示Mainnet・同じ固定確定上限5991920以下の候補探索で順次実行する。最新側30/100 Tx文書、最大2/1所属Height、各範囲Tx1000文書上限。未出現はcoverage_incompleteとして記録し、自動拡大しない。両Aggregate種別の実例が不足した場合は、既存索引で負荷を限定可能な追加探索のみ検討する。Mainnetの初回実行は合格したが追加モードは未実機検証。容量上限の過去設定・全値域・全履歴・性能保証は未確認。基本設計・調査コード変更なし。
