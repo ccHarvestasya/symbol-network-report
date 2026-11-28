@@ -1,7 +1,7 @@
 # P1-01 — プロジェクト構成・実行環境・依存管理
 
 - 日付: 2026-11-28
-- 状態: 基盤実装 / ロック生成・対象環境検証待ち
+- 状態: 実機基盤合格・P1-02移行可 / Ubuntu 24.04互換性確認残
 - 根拠: [基本設計](../basic-design.md) 9、12、13、[P0-08](../phase-0/p0-08-integration-review.md) 2、5
 - 変更対象: 開発基盤のみ。凍結済み方針を変更しない。
 
@@ -42,7 +42,7 @@ CLIはhelp/versionのみ。無引数でhelpを表示し、未実装コマンド�
 
 参照: [PyMongo 4.19変更履歴](https://pymongo.readthedocs.io/en/4.19.0/changelog.html)、[uvのPython対応](https://docs.astral.sh/uv/reference/policies/python/)、[Ruff target-version](https://docs.astral.sh/ruff/settings/#target-version)。
 
-新しい固定環境でのロック生成・インストール・Ruff・pytest・Ubuntu 24.04/26.04確認は未実施。前回の暫定試験は新環境の合格根拠としない。ロックは生成できたもののみコミットする。OS付属Python・既存ノードは変更しない。今後のPython更新は自動追従ではなく、明示的な版変更と依存再検証で行う。
+固定環境での検証結果は6節に追記する。前回の暫定試験は新環境の合格根拠としない。ロックは生成できたもののみコミットする。OS付属Python・既存ノードは変更しない。今後のPython更新は自動追従ではなく、明示的な版変更と依存再検証で行う。
 
 ## 5. 旧基準の検証履歴（参考・現行受入には使用しない）
 
@@ -53,3 +53,7 @@ CLIはhelp/versionのみ。無引数でhelpを表示し、未実装コマンド�
 コミット済みCLIとtest_cli.pyの内容を一時ディレクトリへ転記し、配布メタデータだけをテスト用に配置して、Python 3.13.5 / pytest 9.0.2で `PYTHONPATH=src PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q tests/test_cli.py` を実行。4 passed (0.02s)。help、version、無引数、未知コマンド拒否のロジックのみ確認した。正式なパッケージインストールやエントリーポイントの検証ではない。
 
 `UV_PYTHON_DOWNLOADS=never uv python find 3.12.16` は対象インタープリター未導入のため失敗。正式なlock生成・Ruff・test_runtime.py・miseタスク・Ubuntu 24.04/26.04の確認は引き続き未完了。暫定スモーク試験をもってP1-01合格としない。
+
+## 6. 実機基盤検証結果（2026-11-28）
+
+運用者提供のsakia上の実行結果: Python 3.15.2、uv 0.13.10 (x86_64-unknown-linux-gnu)、lock check 21 packages / 1ms、Ruff lint合格、format 5 files already formatted、pytest 7/7合格（0.17秒、CLI 4件・runtime 3件）。git statusは未追跡uv.lockのみ。Phase 0で確認したホストはUbuntu 26.04だが今回OS版・mise版の再出力は未提供。実生成uv.lockのpushをGitHubで確認した（commit `c79ea46792b290da0f8bea38cd8bb7fbef3ab721`、blob `5fe54453a0a343277433355992d862e54de695fb`、21 packages、Python ==3.15.*）。依存版はpyprojectと一致。実機のローカル基盤試験として合格としP1-02へ進む。Ubuntu 24.04での同一lock環境確認、OS/mise版の再記録は未完了でPhase 1受入までに確認する。実ノード接続、正式な取得プロファイル登録、本番定期実行を許可するものではない。

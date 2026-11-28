@@ -11,15 +11,9 @@ Symbol Mainnet / Testnetの確定済みオンチェーンデータを継続的�
 
 Ubuntu 24.04を基準とし、miseでPython 3.15.2とuv 0.13.10を固定する。Ubuntu 26.04実機上でも同じPythonを利用し、OS付属Pythonは変更しない。miseは導入済みであることを前提とする。
 
-初回ロック生成（メンテナンス操作。P1-01の未完了作業）:
+実機で生成・検証済みのuv.lockを登録済み。依存更新時のみ mise run lock を実行し、差分をレビューしてコミットする。
 
-```sh
-mise trust
-mise install
-mise run lock
-```
-
-生成したuv.lockをレビューしてコミットする。通常のセットアップはロック済み環境のみを使用する:
+通常のセットアップはロック済み環境のみを使用する:
 
 ```sh
 mise trust
@@ -30,4 +24,4 @@ mise exec -- uv run --locked --no-sync symbol-network-report --help
 mise exec -- uv run --locked --no-sync symbol-network-report --version
 ```
 
-uv.lockが未登録の間は通常セットアップを完了できない。ロック生成、インストール、テストはノード接続を行わない。依存取得のネットワーク通信は発生する。実データ・資格情報・実接続設定をリポジトリに配置しない。Phase 0の調査コードは本体から独立して保持する。
+Ubuntu 24.04互換性確認は残っている。ロック生成、インストール、テストはノード接続を行わない。依存取得のネットワーク通信は発生する。実データ・資格情報・実接続設定をリポジトリに配置しない。Phase 0の調査コードは本体から独立して保持する。
