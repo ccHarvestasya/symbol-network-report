@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割加算一致・取得後状態確認済み / 500 Height限定測定合格 / 取得後負荷確認待ち
+- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割加算一致・取得後状態確認済み / 500 Height限定測定・取得後状態確認済み / 2000 Height限定測定待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -586,3 +586,35 @@ blocksは直前参照1行を含む。identitySeconds=0.854102、queryProcessSeco
 23節のMainnet 100 Height（全体1.542133秒、Python26940 KiB、子219592 KiB）と比較し、範囲5倍で全体時間は約8.7%増加、Python RSSは3352 KiB増加。12節のTestnet 500 Height（Tx文書36、全体1.398323秒、EJSON406943 bytes、Python29952 KiB、子224376 KiB）と同程度の時間・メモリ規模。単発の低Tx密度・キャッシュ/負荷状態非統一の比較であり、性能の線形外挿、ノード負荷への無影響、高Tx密度や長期性能を保証しない。子RSSはプロセスツリー全体の合計ピークではない。
 
 500 Height限定取得は合格。取得後の両ネットワークの資源・REST状態は未提供。21/24/30節と同様に再確認し、4節の暫定ガード内かつ既存同期監視正常の場合に限り2000 Heightへの拡大を判断する。データFSは22節の直近測定値を参照し、状態変化時は再測定する。取得中ピーク、DB内部走査量、逐次カーソル、永続状態は未検証。基本設計・調査コード変更なし。
+
+## 33. Mainnet 500 Height取得後の状態確認（2026-11-28）
+
+運用者提供結果。ホストRAM23 GiB、used13 GiB、free9.2 GiB、buff/cache1.6 GiB、available10 GiB、swapなし。vmstat初行を除く5サンプルはidle96/96/93/96/96%、wa0%、steal0%。
+
+| コンポーネント | CPU | メモリ使用/上限表示 | 累積BlockIO read/write |
+|---|---:|---|---|
+| Mainnet DB | 0.86% | 4.478/7 GiB | 191/26.9 GB |
+| Mainnet Client | 5.51% | 1.309/23.46 GiB | 146/155 GB |
+| Mainnet Broker | 0.28% | 177.4 MiB/23.46 GiB | 23.8/190 MB |
+| Mainnet REST | 0.28% | 103.5 MiB/23.46 GiB | 71.3/34.7 MB |
+| Testnet DB | 0.79% | 4.776/7 GiB | 165/20.8 GB |
+| Testnet Client | 5.54% | 569 MiB/23.46 GiB | 43.3/53.5 GB |
+| Testnet Broker | 0.45% | 25.17 MiB/23.46 GiB | 230/291 MB |
+| Testnet REST | 0.16% | 109.6 MiB/23.46 GiB | 182/75.6 MB |
+
+DB上限表示比はMainnet約64.0%、Testnet約68.2%。available10 GiBを維持し、22/24/30節の観測との比較でDB表示メモリの継続的増加は観測されない。両REST apiNode/db up。Mainnet height5992017/finalized5991984（差33）、Testnet3931298/3931276（差22）。両チェーンの進行を確認。データFSは22節の52%使用を直近基準として参照し、再測定していない。累積BlockIOから調査固有のI/Oを分離できない。実行中ピーク・ネットワーク先端との差・既存監視の同期状態は独立確認していない。観測した資源・healthは暫定ガード内。運用者が両系統の同期・資源正常を確認する条件で2000 Heightへ進む。
+
+## 34. Mainnet 2000 Height限定取得条件
+
+コミット `01cc46cafff54c9d3bd5a91351f25ae778cb6fd5` で既存 --range-2000 にMainnet専用固定範囲5989941〜5991940（2000 Height、直前参照5989940）を追加。既測500 Heightの終点を維持し先頭側を1500 Height拡大、既測100/500 Heightを包含する。終点は確認済み確定上限5991984以下。拡大範囲のTx密度・種別は未確認。Testnet固定範囲は変更しない。Mainnetの固定100およびsplit-checkは引き続き拒否し、明示範囲とライブ差分の100 Height上限を維持する。
+
+既存の明示ネットワーク・確認済みloopbackポート制限、チェーン照合、実確定上限、固定投影、既存索引queryPlannerガード、5秒maxTimeMS、順次取得、ブロック2001文書（直前参照含む）・Tx1000文書上限（1001で検出停止）、単一バッチ、有限タイムアウトを維持。EJSON16 MiBチェックは取得後ガードで厳密なメモリ上限ではない。追加モードは実機未検証。
+
+```bash
+git pull --ff-only
+timeout 200s python3 tools/phase0/inspect_block_tx.py \
+    --network mainnet --rest-port 53000 --mongo-port 27017 \
+    --range-2000
+```
+
+取得後に両ネットワークの資源・REST状態を再確認する。異常・失敗・上限超過時は停止、自動拡大なし。2000超・週全体・全履歴の追加性能試験は行わない。結果を確認して非空両分割の投影・境界・統計一致検証と実確定差分検証へ進む。今回の単一バッチは本体の逐次カーソル性能保証ではない。高Tx密度、内部走査量、取得中ピーク、永続原子性等は後続検証に残す。基本設計変更なし。
