@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割加算一致・取得後状態確認済み / 500 Height限定測定待ち
+- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割加算一致・取得後状態確認済み / 500 Height限定測定合格 / 取得後負荷確認待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -571,3 +571,18 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 ```
 
 取得後、両ネットワークの資源・REST状態を再確認し、結果と負荷を見て2000 Heightへの拡大を判断する。異常・失敗・上限超過で停止し自動拡大なし。500 Height単一バッチは本体の逐次カーソルやbatchSize500の性能保証ではない。取得中ピーク、高Tx密度、DB内部走査量、永続状態等は未検証として残す。基本設計変更なし。
+
+## 32. Mainnet 500 Height限定取得実測（2026-11-28）
+
+運用者提供結果。明示Mainnet・直接loopback接続、実確定上限5991984、対象5991441〜5991940、500 Height、result=pass。S/A/E=12/2/8、T/O/V=14/20/22。空489、Tx含有11、Importance1、Aggregate Complete2、Cosignature0、最大Tx文書数/ブロック5。総ブロックサイズ192115 bytes、Tx間padding21 bytes、手数料553150最小単位。既存の構造・件数・サイズ・手数料・連続性・クエリ計画ガードを通過。
+
+| 対象 | index | explain ms | find ms | 行数 |
+|---|---|---:|---:|---:|
+| blocks | block.height_-1 | 26 | 25 | 501 |
+| transactions | meta.height_-1 | 7 | 6 | 22 |
+
+blocksは直前参照1行を含む。identitySeconds=0.854102、queryProcessSeconds=0.800412、validationSeconds=0.022103、totalSeconds=1.676623、EJSON400340 bytes、Python最大RSS30292 KiB、子プロセス最大RSS225336 KiB。
+
+23節のMainnet 100 Height（全体1.542133秒、Python26940 KiB、子219592 KiB）と比較し、範囲5倍で全体時間は約8.7%増加、Python RSSは3352 KiB増加。12節のTestnet 500 Height（Tx文書36、全体1.398323秒、EJSON406943 bytes、Python29952 KiB、子224376 KiB）と同程度の時間・メモリ規模。単発の低Tx密度・キャッシュ/負荷状態非統一の比較であり、性能の線形外挿、ノード負荷への無影響、高Tx密度や長期性能を保証しない。子RSSはプロセスツリー全体の合計ピークではない。
+
+500 Height限定取得は合格。取得後の両ネットワークの資源・REST状態は未提供。21/24/30節と同様に再確認し、4節の暫定ガード内かつ既存同期監視正常の場合に限り2000 Heightへの拡大を判断する。データFSは22節の直近測定値を参照し、状態変化時は再測定する。取得中ピーク、DB内部走査量、逐次カーソル、永続状態は未検証。基本設計・調査コード変更なし。
