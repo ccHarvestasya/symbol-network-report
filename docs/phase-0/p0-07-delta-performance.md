@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnetの100 Height・10分/30分取得・簡易分割一致・測定後負荷確認済み / 500 Height試験待ち
+- 状態: Testnetの500 Height限定取得合格 / 500 Height取得後の負荷確認・2000 Height試験待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -214,3 +214,28 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 ```
 
 実行後、9節の負荷測定とREST chain/infoを取得する。異常や失敗で停止。2000 Heightへの拡大は結果確認後とする。今回の追加モードは実機未検証。高Tx密度上限、実カーソル、DB内部走査量、計測中ピーク、永続状態の容量/原子性は引き続き未確認。基本設計変更なし。
+
+## 12. P0-07-5 500 Height実機結果（2026-11-28）
+
+運用者提供結果。候補OSユーザーの直接接続で、確定上限3931128、対象3926301〜3926800、500 Height、result=pass。空485、非空15、Importance3。単独10、Aggregate Complete6/Bonded1、Embedded19、T17/O29/V36、連署数1、最大Tx文書数4/ブロック。ブロックサイズ合計193637 bytes、Tx間padding10 bytes、手数料8574377最小単位。既知のAggregate2種・Embedded・非ゼロpaddingを含む範囲で件数/手数料/サイズの照合が成立。高Tx密度試験ではない。
+
+| 対象 | explain ms | find ms | 行数 |
+|---|---:|---:|---:|
+| blocks / block.height_-1 | 20 | 21 | 501 |
+| transactions / meta.height_-1 | 5 | 6 | 36 |
+
+identitySeconds=0.707441、queryProcessSeconds=0.664666、validationSeconds=0.026209、totalSeconds=1.398323、EJSON406943 bytes、Python最大RSS29952 KiB、子プロセス最大RSS224376 KiB。単発の低Tx密度範囲の測定であり、キャッシュ状態や実行時負荷は統一されていない。500 Height試験後のホスト・コンテナ負荷、REST health/chain/infoは未提供。次の拡大前に確認する。測定中ピーク、keysExamined/docsExamined、PyMongoカーソル・永続保存の性能は未測定。
+
+## 13. P0-07-6 2000 Height限定取得
+
+コミット `588132b6d15c963a0d9f75891c741b664de18399` で固定範囲3926001〜3928000（2000 Height）を追加。既測500 Height範囲全体を含む。取得は同じ固定投影、索引先行確認、5秒maxTimeMS、順次実行、ブロック上限2001（直前1含む）、Tx上限1000（1001で検出停止）、EJSON16 MiB診断ガードを維持。今回も単一バッチ診断であり、batchSize500の実カーソル試験ではない。明示範囲モードは最大100件のまま。2000 Heightモードは実機未検証。上限超過や不一致は停止し、自動的な上限緩和や範囲拡大は行わない。
+
+500 Height試験後の資源状況・REST health/chain/info・既存同期監視を確認し、4節の暫定見送り条件に該当せず正常同期である場合だけ実行する。取得後も同じ確認を行う。試験中ピークは既存監視で捕捉できる場合に限り記録する。候補OSユーザーで実行:
+
+```bash
+git pull --ff-only
+timeout 200s python3 tools/phase0/inspect_block_tx.py \
+    --rest-port 63000 --mongo-port 27018 --range-2000
+```
+
+既測範囲と取得時間・データ量・RSS・Tx密度を比較し、暫定初期チャンク/周期/実行予算の判断材料とする。週全体の取得・大量Tx・永続差分/非空分割の厳密な一致・実カーソル・Mainnetは引き続き未確認。基本設計変更なし。
