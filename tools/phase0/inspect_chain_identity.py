@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 0 Testnet: fixed read-only REST/MongoDB chain identity inspection."""
+"""Phase 0: fixed read-only REST/MongoDB chain identity inspection."""
 
 import argparse
 import base64
@@ -124,14 +124,21 @@ def mongo_failure_reason(result):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--network", choices=["testnet", "mainnet"], default="testnet")
     parser.add_argument("--rest-port", type=int, required=True)
     connection = parser.add_mutually_exclusive_group(required=True)
     connection.add_argument("--mongo-container")
-    connection.add_argument("--mongo-port", type=int, choices=[27018])
+    connection.add_argument("--mongo-port", type=int, choices=[27017, 27018])
     parser.add_argument("--fingerprints", action="store_true")
     parser.add_argument("--checkpoint-height", type=int)
     args = parser.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
+    expected_network = 104 if args.network == "mainnet" else 152
+    if args.network == "mainnet":
+        require(args.rest_port == 53000 and args.mongo_port == 27017,
+                "Mainnet requires confirmed direct loopback ports")
+    elif args.mongo_port is not None:
+        require(args.mongo_port == 27018, "Testnet requires confirmed MongoDB port")
     if args.mongo_container is not None:
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container),
                 "invalid container name")
@@ -148,7 +155,8 @@ def main():
     node = get("/node/info")
     network = get("/network/properties")["network"]
     net = uint(node["networkIdentifier"], 255, "invalid network")
-    require(net == 152 and network["identifier"] == "testnet", "not Testnet")
+    require(net == expected_network and network["identifier"] == args.network,
+            "unexpected network")
     seed = hash32(node["networkGenerationHashSeed"])
     require(seed == hash32(network["generationHashSeed"]), "REST seed mismatch")
 
