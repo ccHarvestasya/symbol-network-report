@@ -1,6 +1,6 @@
 # P1-06 — 縦断試験・小範囲実機試験
 
-- 状態: 模擬縦断試験合格 / 隔離MongoDB再試験・実機小範囲試験は管理者待ち（**Phase 1は条件付き保留**）
+- 状態: 模擬縦断試験合格 / 隔離MongoDB再試験は準備完了待ちで2回失敗し停止（原因未特定）・実機小範囲試験は管理者待ち（**Phase 1は条件付き保留**）
 - 正本: [基本設計](../basic-design.md) 3-6、3-8〜3-10、4-11、10、11-1、12、13-2
 - 前段: [P1-03](p1-03-chain-and-period.md)、[P1-04](p1-04-acquisition-and-metrics.md)、[P1-05](p1-05-storage.md)
 
@@ -30,7 +30,7 @@ CLI: `profiles list`、`metrics list|validate`、`chain list|inspect|register|ac
 
 合成計測（通信・実DBを含まない）: 2000 Heightで低密度0.28秒、Tx 9件/ブロック（約18000文書）0.81秒、プロセス最大RSS 64,716 / 108,172 KiB、DB合計約0.11 MB。実機性能の根拠にはしない。
 
-## 3. 隔離MongoDB再試験（未実施・運用者待ち）
+## 3. 隔離MongoDB再試験（2回失敗・停止、不合格）
 
 tsuduriはDocker権限を持たないため実行していない。`tools/phase1/check_isolated_mongo.py` にbuildInfo、hint付き固定読取、索引なしhintの拒否、バッチを超える実カーソルによる1249 Heightの縦断（幅2000/137の一致、find限定ロール）を追加した。追加部分の縦断関数は模擬DBでのみ通常pytestから確認済み。既存のDocker権限を持つ運用者が、[C-3手順](p1-02-c3-isolated-tests.md)の条件で次を1回実行する。
 
@@ -39,6 +39,33 @@ mise exec -- uv run --locked --no-sync python tools/phase1/check_isolated_mongo.
 ```
 
 成功条件は終了コード0と `isolated MongoDB: PASS`。失敗時はSTEP/ERROR行だけを共有する。
+
+### 3-1. 実施記録（2026-11-29、sakia・harvestasya）
+
+[引継ぎ](docker-operator-handoff.md)の手順で実施。Ubuntu 26.04（kernel 7.0.0-43-generic）、Python 3.15.2、pymongo 4.20.2、既存の `mongo:7.0.45`（pullなし）。実行前に、両ノードが同期中・高負荷でないことを管理者が確認した。`mise run sync` 成功、`mise run check` はfbcebffで483件、800ba7dで484件合格（診断の試験1件を追加）。
+
+| 回 | コミット | 時刻(JST) | 所要 | 終了コード | 失敗したSTEP | 内容 |
+|---|---|---|---|---|---|---|
+| 1 | fbcebff | 06:29:58 | 91.3秒 | 1 | authenticated server readiness | `FixtureCheckError: isolated server readiness failed` |
+| 2 | 800ba7d | 06:33:11 | 92.3秒 | 1 | 同上 | 同上。`DIAG elapsed=91s`、`ping ServerSelectionTimeoutError/AutoReconnect x37`、`container Status=running ExitCode=0 OOMKilled=False` |
+
+どちらもimage確認、コンテナ生成、識別/マウント/ポート確認までは通過した。実DBへの認証以降（buildInfo、hint、実カーソル、縦断、権限拒否、索引なし拒否とコード2）は**一度も実行されていない**。後処理後の残存 `snr-isolated-` コンテナは両回ともなし。
+
+| 時点 | available | / 空き | wa |
+|---|---|---|---|
+| 1回目前 / 後 | 9.9 / 10 GiB | 48% / 48% | 0% / 0% |
+| 2回目前 / 後 | 10 / 10 GiB | 48% / 48% | 0% / 0% |
+
+(wa はvmstatの1秒間隔の観測。先頭行の起動後平均は除く。DBコンテナの上限比と健康は許可範囲外のため未観測で、管理者の確認に依存する。)
+
+### 3-2. 原因調査（未特定）
+
+- 準備完了待ちの処理は、合格した b561031 から fbcebff まで変更がない。今回追加した縦断等は失敗箇所より後段で、到達していない。
+- 2回目の観測で分かること: 失敗確定時にコンテナは動作中で、OOMKilledの記録はない。全37回がサーバー選択の失敗で、認証応答（OperationFailure）には達していない。1回目は診断がなく、同じ原因かは未確認。
+- 2回目の診断の限界: pymongoは監視例外の `__cause__` を消すため、接続拒否、受付後の切断、リセットがいずれも `AutoReconnect` になる。ローカルsocketの4条件で確認し、無応答だけは `NetworkTimeout` として区別できた。800ba7dの原因クラス表示は実際には働かず、その単体試験は原因を人工的に付けた例だけを確認している。
+- 未検証の仮説: mongodが外側のインターフェースで待受を始めていない（初期化が長引く・停止している等）、loopback公開からコンテナへの転送の失敗。いずれもDockerログ等を許可範囲外としたため判定していない。カーネル記録は権限がなく確認できていない（OOM等の有無の証拠にならない）。
+- 同じ段階で2回続けて失敗したため停止した。待機上限の延長、検証の削除、期待値変更は行っていない。
+- 800ba7dではスクリプトから `--rm` を外した（自己終了時の終了コードを残すため）。削除はfinallyで生成IDとlabelを照合して行う。処理前に強制終了された場合の残存確認は従来どおり必要。
 
 ## 4. 実機読取前に必要な管理者確認（ネットワーク別）
 
@@ -72,6 +99,6 @@ mise exec -- uv run --locked --no-sync python tools/phase1/check_isolated_mongo.
 ## 6. 判定・未検証事項
 
 - **模擬縦断・安全機構は合格。P1-06は隔離MongoDB再試験と両ネット実機小範囲試験が残るため未完了。Phase 1完了・v0.1完了・本番稼働許可を宣言しない。**
-- 未検証: 実MongoDBでのhint/buildInfo/実カーソル、実ソケット・TLS、実版/独立Seed/digest、実負荷・取得中ピーク、実高密度ブロック、実確定差分、実FSの電源断、長期容量、実行ログ基盤全体の秘匿。
+- 未検証: 隔離環境での準備完了待ち失敗の原因、実MongoDBでのhint/buildInfo/実カーソル、実ソケット・TLS、実版/独立Seed/digest、実負荷・取得中ピーク、実高密度ブロック、実確定差分、実FSの電源断、長期容量、実行ログ基盤全体の秘匿。
 - 範囲外のまま: 値別度数・集合・集中度・連続区間、設定スナップショット履歴、世代をまたぐ期間、過去設定の適用根拠、統計リビジョン/採用版、出力、バックアップ/移行、定期起動。確定roundのuint32上位は非対応で停止する。
 - 中間統計の定義はPhase 2で拡張され、定義版の変更により新しいストリームの再取得が必要になる。実機小範囲試験のデータは受入用とし、無期限保存の正式データの起点にするかは別途管理者が判断する。
