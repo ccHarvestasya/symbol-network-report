@@ -82,9 +82,14 @@ function atHeight(h) {
 let result;
 if (splitMode) {
     result = {};
-    result.whole = sample(NumberLong("3926451"), NumberLong("3926550"), NumberLong("3926450"));
-    result.first = sample(NumberLong("3926451"), NumberLong("3926500"), NumberLong("3926450"));
-    result.second = sample(NumberLong("3926501"), NumberLong("3926550"), NumberLong("3926500"));
+    const lo = NumberLong(rangeParams.lo), hi = NumberLong(rangeParams.hi);
+    const midValue = (BigInt(rangeParams.lo) + BigInt(rangeParams.hi)) / 2n;
+    const mid = NumberLong(midValue.toString());
+    const next = NumberLong((midValue + 1n).toString());
+    const prev = NumberLong(rangeParams.prev);
+    result.whole = sample(lo, hi, prev);
+    result.first = sample(lo, mid, prev);
+    result.second = sample(next, hi, mid);
 } else if (rangeMode) {
     result = {range100: sample(NumberLong(rangeParams.lo), NumberLong(rangeParams.hi), NumberLong(rangeParams.prev))};
 } else if (paddingMode) {
@@ -328,7 +333,7 @@ def main():
     mode.add_argument("--live-delta", nargs=2, metavar=("PREVIOUS_HEIGHT", "FINGERPRINT"),
                       help="Verify actual finalized delta of at most 100 heights")
     mode.add_argument("--split-check", action="store_true",
-                      help="Fixed nonempty 100-height split comparison with simulated caps")
+                      help="Fixed network-specific nonempty 100-height split comparison with simulated caps")
     mode.add_argument("--height-range", nargs=2, type=int, metavar=("LO", "HI"),
                       help="Bounded confirmed range, at most 100 heights")
     args = p.parse_args()
@@ -340,8 +345,7 @@ def main():
     if mainnet:
         require(args.rest_port == 53000 and args.mongo_port == 27017,
                 "Mainnet requires confirmed direct loopback ports")
-        require(not (args.range_100 or args.split_check),
-                "these fixed range modes are Testnet only")
+        require(not args.range_100, "fixed range-100 mode is Testnet only")
     elif args.mongo_port is not None:
         require(args.mongo_port == 27018, "Testnet requires confirmed MongoDB port")
     if args.mongo_container is not None:
@@ -355,6 +359,8 @@ def main():
         fixed_range = (5991441, 5991940)
     elif mainnet and args.range_2000:
         fixed_range = (5989941, 5991940)
+    elif mainnet and args.split_check:
+        fixed_range = (5991741, 5991840)
     lo, hi = args.height_range or fixed_range
     require(2 <= lo <= hi <= 2**63 - 1 and hi - lo < max_blocks, "invalid bounded range")
     start = time.monotonic()
@@ -420,7 +426,8 @@ def main():
     require(len(raw.encode("utf-8")) <= 16 * 1024 * 1024, "diagnostic output too large")
     data = json.loads(raw)
     timings = data["timings"] if range_mode else None
-    simulated_caps = {"whole": 3926550, "first": 3926500, "second": 3926550} if args.split_check else {}
+    mid = (lo + hi) // 2
+    simulated_caps = {"whole": hi, "first": mid, "second": hi} if args.split_check else {}
     samples = {k: check_sample(v, simulated_caps.get(k, h), max_blocks if range_mode else 10, expected_network)
                for k, v in (data["samples"] if range_mode else data).items()}
     if not samples and args.bonded_sample:
@@ -453,9 +460,9 @@ def main():
     status = "candidate_mismatch" if not passed else (
         "coverage_incomplete" if incomplete else "pass")
     if args.split_check:
-        expected_ranges = {"whole": ["3926451", "3926550"],
-                           "first": ["3926451", "3926500"],
-                           "second": ["3926501", "3926550"]}
+        expected_ranges = {"whole": [str(lo), str(hi)],
+                           "first": [str(lo), str(mid)],
+                           "second": [str(mid + 1), str(hi)]}
         require(set(samples) == set(expected_ranges), "split sample labels mismatch")
         require(all(samples[k]["range"] == bounds for k, bounds in expected_ranges.items()),
                 "split sample ranges mismatch")
