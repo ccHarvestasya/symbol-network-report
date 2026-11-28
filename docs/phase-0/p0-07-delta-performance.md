@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割加算一致・取得後状態確認済み / 500 Height限定測定・取得後状態確認済み / 2000 Height限定測定・取得後状態確認済み / 非空分割試験待ち（CPU上昇の継続有無を確認）
+- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割加算一致・取得後状態確認済み / 500 Height限定測定・取得後状態確認済み / 2000 Height限定測定・取得後状態確認済み / 非空分割試験合格 / 実確定差分検証待ち（負荷再確認条件あり）
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -682,3 +682,22 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 ```
 
 結果不一致、異常、上限超過時は停止。模擬上限は実ノードの確定状態を変更しない。実確定差分・永続原子性・全中間統計のマージとは区別する。試験後に実確定差分へ進む前の健康・負荷を確認する。基本設計変更なし。
+
+## 38. Mainnet 非空両分割・模擬確定上限の照合実測（2026-11-28）
+
+運用者提供結果。実確定上限5992004、simulated=true。一括5991741〜5991840、前半5991741〜5991790、後半5991791〜5991840。模擬確定上限は一括/後半5991840、前半5991790。対象ブロック数100=50+50、Tx文書数18=12+6。allProtocolChecks、blockProjectionMatch、boundaryReferenceMatch、transactionProjectionMatch、perHeightStatisticsMatch、indexContinuityMatch、nonemptyBothPartsの全7条件true、result=pass、totalSeconds=1.494576。
+
+Testnetの16節（Tx文書27=24+3、全体1.436134秒、全7条件true）と合わせ、両ネットワークで一括・非空両分割の投影文書、境界参照、Tx集合の非重複一致、Height別検証行の一致が成立した。実確定状態を変更した試験ではなく、模擬確定上限での限定照合である。実確定上限進行による差分、全中間統計マージ、永続チェックポイント更新・障害再開・二重加算防止の原子性は未検証。単発測定の時間差から性能優劣を判断しない。36節のCPU上昇に対する再観測結果および今回取得後の資源/REST状態は未提供であり、正常化を認定しない。
+
+## 39. Mainnet 実確定上限による差分・空差分の検証条件
+
+17節の既存モードを使用し、明示Mainnet・確認済みloopback REST53000/Mongo27017で実行する。調査コード変更なし。両ネットワークの資源・REST状態を確認し、36節のCPU上昇が継続していないこと、4節の暫定ガード内かつ既存同期監視正常であることを条件とする。継続上昇・異常時は原因確認まで保留。
+
+候補OSユーザーで実確定境界の識別値を取得する。
+
+```bash
+timeout 120s python3 tools/phase0/inspect_chain_identity.py \
+    --network mainnet --rest-port 53000 --mongo-port 27017 --fingerprints
+```
+
+result=pass、networkIdentifier=104、各チェーン照合trueを確認し、実測finalizedHeightとanchorFingerprintを旧境界として使用する。Chain IDはP0-03のMainnet識別値と照合する。識別値は診断比較用であり署名/認証ではない。次の差分モードは旧境界のREST/MongoDB照合とフィンガープリント一致を要求する。実確定上限が同じ場合はempty_delta、blocks=0、rangeQueries=0（点検索は実行）。進行している場合は旧Height+1〜新確定上限の差分のみ取得し、既存プロトコル検証と直前・末尾フィンガープリント一致を確認する。100 Height超はdeferredで範囲検索なし、不一致・逆行は失敗。成功時の新境界のみ次回候補とする。有限の手動試験とし、自動待機/再試行/拡大や永続状態への書込は行わない。最初の実測境界取得後に具体引数を確定する。空・非空差分を観測できた範囲で記録し、未観測条件を成功扱いしない。基本設計変更なし。
