@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 0 Testnet: indexed period boundary inspection."""
+"""Phase 0: indexed period boundary inspection."""
 
 import argparse
 from datetime import date, datetime, time, timedelta, timezone
@@ -85,10 +85,11 @@ def unix_ms(dt):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--network", choices=["mainnet", "testnet"], default="testnet")
     p.add_argument("--rest-port", type=int, required=True)
     connection = p.add_mutually_exclusive_group(required=True)
     connection.add_argument("--mongo-container")
-    connection.add_argument("--mongo-port", type=int, choices=[27018])
+    connection.add_argument("--mongo-port", type=int, choices=[27017, 27018])
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--week-start", type=date.fromisoformat)
     mode.add_argument("--start", type=datetime.fromisoformat)
@@ -97,6 +98,12 @@ def main():
                    help="Only lower the actual finalized height for a diagnostic test")
     args = p.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
+    expected_network = 104 if args.network == "mainnet" else 152
+    if args.network == "mainnet":
+        require(args.rest_port == 53000 and args.mongo_port == 27017,
+                "Mainnet requires confirmed direct loopback ports")
+    elif args.mongo_port is not None:
+        require(args.mongo_port == 27018, "Testnet requires confirmed MongoDB port")
     if args.mongo_container is not None:
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
     connection_args = (["--mongo-container", args.mongo_container] if args.mongo_container
@@ -119,11 +126,11 @@ def main():
         return 1
     identity = subprocess.run(
         [sys.executable, str(Path(__file__).with_name("inspect_chain_identity.py")),
-         "--rest-port", str(args.rest_port)] + connection_args,
+         "--network", args.network, "--rest-port", str(args.rest_port)] + connection_args,
         capture_output=True, text=True, timeout=120)
     require(identity.returncode == 0, "chain identity recheck failed")
     anchor = json.loads(identity.stdout)
-    require(anchor["result"] == "pass" and anchor["networkIdentifier"] == 152,
+    require(anchor["result"] == "pass" and anchor["networkIdentifier"] == expected_network,
             "chain identity recheck failed")
     actual_finalized = uint(anchor["finalizedHeight"], 2**63 - 1, "invalid finalized height")
     finalized = actual_finalized
@@ -141,7 +148,7 @@ def main():
         return json.loads(data)
 
     network = get("/network/properties")["network"]
-    require(network["identifier"] == "testnet", "not Testnet")
+    require(network["identifier"] == args.network, "unexpected network")
     raw = network["epochAdjustment"]
     require(isinstance(raw, str) and re.fullmatch(r"[0-9]{1,12}s", raw),
             "unsupported epochAdjustment")
@@ -171,7 +178,7 @@ def main():
 
     def parse(doc):
         b = doc["block"]
-        require(n32(b["network"]) == 152, "MongoDB network mismatch")
+        require(n32(b["network"]) == expected_network, "MongoDB network mismatch")
         return {"height": n64(b["height"]), "timestamp": n64(b["timestamp"]),
                 "hash": bson_hash(doc["meta"]["hash"]),
                 "previous": bson_hash(b["previousBlockHash"])}
@@ -202,7 +209,7 @@ def main():
         b = rest["block"]
         require(uint(b["height"], 2**63 - 1, "REST height") == r["height"]
                 and uint(b["timestamp"], 2**63 - 1, "REST timestamp") == r["timestamp"]
-                and uint(b["network"], 255, "REST network") == 152
+                and uint(b["network"], 255, "REST network") == expected_network
                 and hash32(rest["meta"]["hash"]) == r["hash"]
                 and hash32(b["previousBlockHash"]) == r["previous"],
                 "REST MongoDB boundary mismatch")
