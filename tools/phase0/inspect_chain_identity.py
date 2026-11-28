@@ -117,11 +117,14 @@ def mongo_failure_reason(result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rest-port", type=int, required=True)
-    parser.add_argument("--mongo-container", required=True)
+    connection = parser.add_mutually_exclusive_group(required=True)
+    connection.add_argument("--mongo-container")
+    connection.add_argument("--mongo-port", type=int, choices=[27018])
     args = parser.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
-    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container),
-            "invalid container name")
+    if args.mongo_container is not None:
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container),
+                "invalid container name")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     base = f"http://127.0.0.1:{args.rest_port}"
 
@@ -158,9 +161,11 @@ def main():
     nemesis_hash = rest_block(1)
     require(rest_block(height) == final_hash, "REST finalized hash mismatch")
     anchor = json.dumps({"height": str(height), "epoch": epoch, "point": point})
+    prefix = ["docker", "exec", args.mongo_container] if args.mongo_container else []
+    mongo_port = 27017 if args.mongo_container else args.mongo_port
     result = subprocess.run(
-        ["docker", "exec", args.mongo_container, "mongosh", "--norc", "--quiet",
-         "mongodb://127.0.0.1:27017/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000",
+        prefix + ["mongosh", "--norc", "--quiet",
+         f"mongodb://127.0.0.1:{mongo_port}/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000",
          "--eval", "const anchor = " + anchor + ";\n" + JS],
         capture_output=True, text=True, timeout=30,
     )
