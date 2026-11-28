@@ -1,6 +1,6 @@
 # P0-02 — MongoDB実スキーマ・インデックス調査
 
-- 状態: Testnet blocks/finalizedBlocksの限定BSON型確認済み / transactions追加調査待ち
+- 状態: Testnet主要3コレクションの初回限定構造確認済み / P0-03へ移行可能（残検証あり）
 - 前提: [基本設計](../basic-design.md) 3-2、3-6、10-1、[P0-01](p0-01-environment.md)
 - Testnetから開始。Mainnetは独立して検証する。
 
@@ -377,3 +377,37 @@ printjson({sampleCount: rows.length, shapes:
 ```
 
 必要なTx構造が不足した場合は、対象版のタイプコードとtransaction.type等の索引を踏まえた限定検索を追加する。cosignatures.signerPublicKeyの$typeは配列経由のパスの型であり、個々の要素の型は別途確認する。Mainnetは未調査。
+
+## 11. P0-02-6 追加Tx実機結果（2026-11-28）
+
+運用者提供の型投影結果。確定Height以下の最新側30文書を取得し、計画ガードを通過した。単独構造17、Aggregate構造4、Embedded構造9。限定サンプルのためネットワーク全体の利用比率・親子完全性・全Tx件数を意味しない。
+
+| typeCode | 文書数 | 構造 |
+|---|---:|---|
+| 16724 | 16 | 単独 |
+| 16712 | 1 | 単独 |
+| 16961 | 1 | Aggregate |
+| 16705 | 3 | Aggregate |
+| 16725 | 1 | Embedded |
+| 16963 | 3 | Embedded |
+| 16716 | 3 | Embedded |
+| 16972 | 2 | Embedded |
+
+| フィールド | 単独 | Aggregate | Embedded |
+|---|---|---|---|
+| _id | objectId | objectId | objectId |
+| meta.height | long | long | long |
+| meta.index | int | int | int |
+| meta.hash | binData | binData | missing |
+| meta.aggregateId | missing | missing | objectId |
+| meta.aggregateHash | missing | missing | binData |
+| transaction.type/version/network | int | int | int |
+| transaction.signerPublicKey | binData | binData | binData |
+| transaction.size | int | int | missing |
+| transaction.maxFee | long | long | missing |
+| transaction.cosignatures | missing | array | missing |
+| transaction.cosignatures.signerPublicKey（パス型） | missing | array | missing |
+
+基本設計3-2/3-7のモデル分離と親子識別方針を維持。Embeddedのsize/maxFee欠損は構造上正常な候補でありトップレベルにのみ要求する。meta.aggregateIdは存在と型の両方を検証し、親の_id/Hash/Height/typeと内部indexの整合を確認する。Cosignature配列の要素型・空配列や省略条件、typeCodeの正式な対応名/対象版意味、親子の値の一致、サイズと手数料の意味、値域・バイナリ長、完全性・負荷は後続検証とする。
+
+Testnetの初回8調査項目（接続、DB名、コレクション、索引、計画、blocks/transactions/finalizedBlocksの代表BSON型）は確認済み。これは対象版の全面的な対応プロファイル確定やP0-02全ネットワーク完了を意味しない。P0-03のREST/DB同一チェーン・確定確認へ進み、その後P0-04/05で追加サンプルと整合性・値域を確認する。Mainnetの同等調査とReport実行ユーザーの直接接続は未実施。
