@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
+import resource
 
 from inspect_chain_identity import (
     require, uint, bson_number, mongo_failure_reason,
@@ -17,10 +19,13 @@ MAX_TX = 1000
 AGGREGATE_TYPES = {16705, 16961}  # provisional protocol codes
 JS = r"""
 const d = db.getSiblingDB("catapult");
+const timings = [];
 function read(label, name, filter, sort, projection, limit, index) {
     const q = {find: name, filter, sort, projection, limit,
         batchSize: limit, singleBatch: true, maxTimeMS: 5000};
+    const explainStart = Date.now();
     const e = d.runCommand({explain: q, verbosity: "queryPlanner", maxTimeMS: 5000});
+    const explainMs = Date.now() - explainStart;
     if (!e.ok || !e.queryPlanner?.winningPlan) throw Error("SNR_EXPLAIN_FAILED_" + label);
     const stages = [];
     function walk(x) {
@@ -34,8 +39,11 @@ function read(label, name, filter, sort, projection, limit, index) {
     if (scans.length !== 1 || scans[0].indexName !== index ||
         stages.some(x => ["COLLSCAN", "SORT"].includes(x.stage)))
         throw Error("SNR_UNEXPECTED_PLAN_" + label);
+    const queryStart = Date.now();
     const r = d.runCommand(q);
+    const queryMs = Date.now() - queryStart;
     if (!r.ok || !r.cursor) throw Error("SNR_FIND_FAILED_" + label);
+    timings.push({label, index, explainMs, queryMs, rows: r.cursor.firstBatch.length});
     return r.cursor.firstBatch;
 }
 const blockProjection = {_id: 0, "block.height": 1, "block.timestamp": 1,
@@ -51,16 +59,16 @@ const txProjection = {"meta.height": 1, "meta.index": 1, "meta.hash": 1,
     "transaction.network": 1, "transaction.size": 1, "transaction.maxFee": 1,
     "transaction.signerPublicKey": 1, "transaction.cosignatures.signerPublicKey": 1};
 const fixedLo = NumberLong("3930471"), fixedHi = NumberLong("3930480");
-const latest = read("LATEST_TX", "transactions",
+const latest = rangeMode ? [] : read("LATEST_TX", "transactions",
     {"meta.height": {$lte: fixedHi}}, {"meta.height": -1},
     {_id: 0, "meta.height": 1, "meta.aggregateId": 1, "meta.index": 1,
      "transaction.type": 1, "transaction.size": 1},
     paddingMode ? 100 : aggregateMode ? 30 : 1, "meta.height_-1");
-if (!latest.length) throw Error("SNR_NO_TX_SAMPLE");
+if (!rangeMode && !latest.length) throw Error("SNR_NO_TX_SAMPLE");
 function sample(lo, hi, prev) {
     const blocks = read("BLOCK_RANGE", "blocks",
         {"block.height": {$gte: prev, $lte: hi}},
-        {"block.height": 1}, blockProjection, 12, "block.height_-1");
+        {"block.height": 1}, blockProjection, rangeMode ? 101 : 12, "block.height_-1");
     const txs = read("TX_RANGE", "transactions",
         {"meta.height": {$gte: lo, $lte: hi}},
         {"meta.height": 1}, txProjection, 1001, "meta.height_-1");
@@ -72,7 +80,9 @@ function atHeight(h) {
     return sample(h, h, prev);
 }
 let result;
-if (paddingMode) {
+if (rangeMode) {
+    result = {range100: sample(NumberLong("3930175"), NumberLong("3930274"), NumberLong("3930174"))};
+} else if (paddingMode) {
     result = {};
     const groups = new Map();
     for (const doc of latest) {
@@ -110,7 +120,7 @@ if (paddingMode) {
         txCandidate: atHeight(latest[0].meta.height)
     };
 }
-print(JSON.stringify(EJSON.serialize(result, {relaxed: false})));
+print(JSON.stringify(EJSON.serialize(rangeMode ? {samples: result, timings} : result, {relaxed: false})));
 """
 
 
@@ -138,9 +148,9 @@ def oid(v):
     return v["$oid"].lower()
 
 
-def check_sample(sample, anchor):
+def check_sample(sample, anchor, max_blocks=10):
     lo, hi = n64(sample["lo"]), n64(sample["hi"])
-    require(2 <= lo <= hi <= anchor and hi - lo <= 9, "invalid sample range")
+    require(2 <= lo <= hi <= anchor and hi - lo < max_blocks, "invalid sample range")
     blocks, txs = sample["blocks"], sample["txs"]
     require(len(blocks) == hi - lo + 2, "incomplete block range")
     require(len(txs) <= MAX_TX, "Tx sample exceeds safety cap")
@@ -273,33 +283,51 @@ def check_sample(sample, anchor):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rest-port", type=int, required=True)
-    p.add_argument("--mongo-container", required=True)
+    connection = p.add_mutually_exclusive_group(required=True)
+    connection.add_argument("--mongo-container")
+    connection.add_argument("--mongo-port", type=int, choices=[27018])
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--aggregate-samples", action="store_true")
     mode.add_argument("--padding-sample", action="store_true")
+    mode.add_argument("--range-100", action="store_true")
     args = p.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
-    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
+    if args.mongo_container is not None:
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
+    start = time.monotonic()
+    connection_args = (["--mongo-container", args.mongo_container] if args.mongo_container
+                       else ["--mongo-port", str(args.mongo_port)])
     identity = subprocess.run(
         [sys.executable, str(Path(__file__).with_name("inspect_chain_identity.py")),
-         "--rest-port", str(args.rest_port), "--mongo-container", args.mongo_container],
+         "--rest-port", str(args.rest_port)] + connection_args,
         capture_output=True, text=True, timeout=120)
     require(identity.returncode == 0, "chain identity recheck failed")
     anchor = json.loads(identity.stdout)
     require(anchor["result"] == "pass" and anchor["networkIdentifier"] == 152,
             "chain identity recheck failed")
     h = uint(anchor["finalizedHeight"], 2**63 - 1, "invalid finalized height")
-    require(h >= 3930480, "sample is above current finalized boundary")
+    require(h >= (3930274 if args.range_100 else 3930480), "sample is above current finalized boundary")
+    identity_seconds = time.monotonic() - start
+    prefix = ["docker", "exec", args.mongo_container] if args.mongo_container else []
+    mongo_port = 27017 if args.mongo_container else args.mongo_port
+    query_start = time.monotonic()
     result = subprocess.run(
-        ["docker", "exec", args.mongo_container, "mongosh", "--norc", "--quiet",
-         "mongodb://127.0.0.1:27017/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000",
+        prefix + ["mongosh", "--norc", "--quiet",
+         f"mongodb://127.0.0.1:{mongo_port}/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000",
          "--eval", "const aggregateMode = " + json.dumps(args.aggregate_samples)
-         + "; const paddingMode = " + json.dumps(args.padding_sample) + ";\n" + JS],
+         + "; const paddingMode = " + json.dumps(args.padding_sample)
+         + "; const rangeMode = " + json.dumps(args.range_100) + ";\n" + JS],
         capture_output=True, text=True, timeout=60)
     if result.returncode:
         raise ValueError(mongo_failure_reason(result))
-    data = json.loads(result.stdout.strip().splitlines()[-1])
-    samples = {k: check_sample(v, h) for k, v in data.items()}
+    query_seconds = time.monotonic() - query_start
+    validation_start = time.monotonic()
+    raw = result.stdout.strip().splitlines()[-1]
+    require(len(raw.encode("utf-8")) <= 16 * 1024 * 1024, "diagnostic output too large")
+    data = json.loads(raw)
+    timings = data["timings"] if args.range_100 else None
+    samples = {k: check_sample(v, h, 100 if args.range_100 else 10)
+               for k, v in (data["samples"] if args.range_100 else data).items()}
     if not samples and args.padding_sample:
         print(json.dumps({"finalizedHeight": str(h), "samples": {},
             "result": "coverage_incomplete", "reason": "no padding candidate in 100 Tx documents"}, indent=2))
@@ -320,6 +348,28 @@ def main():
         args.padding_sample and not padding_covered)
     status = "candidate_mismatch" if not passed else (
         "coverage_incomplete" if incomplete else "pass")
+    if args.range_100:
+        sample = samples["range100"]
+        rows = sample["rows"]
+        require(len(rows) == 100, "incomplete range100")
+        require(all(r["topLevelIndexZeroBasedContiguous"] and r["embeddedIndexZeroBasedContiguous"] for r in rows), "index continuity mismatch")
+        summary = {k: sum(r[k] for r in rows) for k in ("standalone", "aggregate", "embedded", "topLevel", "operations", "documents", "blockSize", "interTxPaddingBytes")}
+        summary["totalFee"] = str(sum(int(r["calculatedFee"]) for r in rows))
+        summary["emptyBlocks"] = sum(r["topLevel"] == 0 for r in rows)
+        summary["importanceBlocks"] = sum(r["blockType"] == 33347 for r in rows)
+        def timer(v):
+            return bson_number(v, "$numberInt", 2**31 - 1)
+        # EJSON encodes JS integer timing/count values as $numberInt.
+        measurements = [{**{k: t[k] for k in ("label", "index")}, **{k: timer(t[k]) for k in ("explainMs", "queryMs", "rows")}} for t in timings]
+        print(json.dumps({"finalizedHeight": str(h), "range": sample["range"],
+            "blocks": len(rows), "summary": summary, "queryMeasurements": measurements,
+            "identitySeconds": round(identity_seconds, 6), "queryProcessSeconds": round(query_seconds, 6),
+            "validationSeconds": round(time.monotonic() - validation_start, 6),
+            "totalSeconds": round(time.monotonic() - start, 6), "ejsonBytes": len(raw.encode("utf-8")),
+            "pythonPeakRssKiB": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            "childPeakRssKiB": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
+            "result": status}, indent=2))
+        return 0 if status == "pass" else 1
     print(json.dumps({"finalizedHeight": str(h), "samples": samples,
         "aggregateTypeCoverage": sorted(coverage), "embeddedSampleCount": embedded,
         "nonzeroInterTxPaddingCovered": padding_covered,
