@@ -86,7 +86,9 @@ def unix_ms(dt):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rest-port", type=int, required=True)
-    p.add_argument("--mongo-container", required=True)
+    connection = p.add_mutually_exclusive_group(required=True)
+    connection.add_argument("--mongo-container")
+    connection.add_argument("--mongo-port", type=int, choices=[27018])
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--week-start", type=date.fromisoformat)
     mode.add_argument("--start", type=datetime.fromisoformat)
@@ -95,7 +97,10 @@ def main():
                    help="Only lower the actual finalized height for a diagnostic test")
     args = p.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
-    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
+    if args.mongo_container is not None:
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
+    connection_args = (["--mongo-container", args.mongo_container] if args.mongo_container
+                       else ["--mongo-port", str(args.mongo_port)])
     if args.week_start is not None:
         require(args.end is None, "week start cannot use end")
         require(args.week_start.weekday() == 6, "week start must be Sunday")
@@ -114,7 +119,7 @@ def main():
         return 1
     identity = subprocess.run(
         [sys.executable, str(Path(__file__).with_name("inspect_chain_identity.py")),
-         "--rest-port", str(args.rest_port), "--mongo-container", args.mongo_container],
+         "--rest-port", str(args.rest_port)] + connection_args,
         capture_output=True, text=True, timeout=120)
     require(identity.returncode == 0, "chain identity recheck failed")
     anchor = json.loads(identity.stdout)
@@ -145,9 +150,11 @@ def main():
     end_ms = unix_ms(end) - epoch_ms
     require(0 <= start_ms < end_ms <= 2**63 - 1, "invalid timestamp range")
     params = json.dumps({"start": str(start_ms), "end": str(end_ms)})
+    prefix = ["docker", "exec", args.mongo_container] if args.mongo_container else []
+    mongo_port = 27017 if args.mongo_container else args.mongo_port
     result = subprocess.run(
-        ["docker", "exec", args.mongo_container, "mongosh", "--norc", "--quiet",
-         "mongodb://127.0.0.1:27017/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000",
+        prefix + ["mongosh", "--norc", "--quiet",
+         f"mongodb://127.0.0.1:{mongo_port}/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000",
          "--eval", "const params = " + params + ";\n" + JS],
         capture_output=True, text=True, timeout=60)
     if result.returncode:
