@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet未実施
+- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet基準負荷確認待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -349,3 +349,29 @@ MongoDBの上限表示7 GiBに対し最終約68.3%、Swapなし。最終累積Bl
 TestnetのP0-07主要調査を完了とする。初期設定候補は30分周期（10分等に変更可能）、Heightチャンク2000、batchSize500、pool2、1ジョブ・順次処理、チャンク間100ms、20分実行予算を維持。実機診断の低Tx密度サンプルで得た根拠であり、本番値の確定や性能保証ではない。2000超・全週・全履歴等への追加拡大は行わない。
 
 未確認事項は高Tx密度・逐次カーソル・接続再利用・DB内部走査量・計測中ピーク・各拡大試験直後の資源・時間遅延/長期代表性・中間統計マージ・複数実確定差分と一括の直接比較・障害分岐・永続原子性・保存/出力負荷。Phase 1以降の検証計画とP0-08の判定に引き継ぐ。Mainnetは独立してP0-01から確認する。Phase 0全体完了ではない。基本設計・調査コード変更なし。
+
+## 21. Mainnet P0-07開始・事前負荷確認（2026-11-28）
+
+P0-01〜06のMainnet主要調査完了。P0-01で候補OSユーザーの直接loopback接続、共通ホストとMainnetデータFS（52%使用）、MongoDB上限表示7 GiB・使用4.585 GiBを確認済み。負荷試験前に現在の資源状況を再確認する。同居Testnetへの影響も評価対象とするため、既存運用者権限で両系統のDB/client/broker/RESTの短時間サンプルを取得する。Report用ユーザーへDocker権限は追加しない。
+
+```bash
+free -h
+cat /proc/loadavg
+vmstat 1 6
+timeout 15s docker stats --no-stream \
+    --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}} {{.BlockIO}}' \
+    symbol-db-1 symbol-client-1 symbol-broker-1 symbol-rest-api-1 \
+    testnet-db-1 testnet-client-1 testnet-broker-1 testnet-rest-api-1
+docker exec symbol-db-1 df -h /data/db
+for port in 53000 63000; do
+    echo "=== REST port ${port} ==="
+    curl --noproxy '*' -fsS --connect-timeout 5 --max-time 15 \
+        "http://127.0.0.1:${port}/node/health"
+    echo
+    curl --noproxy '*' -fsS --connect-timeout 5 --max-time 15 \
+        "http://127.0.0.1:${port}/chain/info" |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"height":d["height"],"finalizedHeight":d["latestFinalizedBlock"]["height"]}))'
+done
+```
+
+既存監視で両ネットワークの同期状態を運用者が確認する。4節の暫定ガードを共通ホストと両DBに適用し、異常時は拡大を見送る。基準結果確認後、既存 --height-range 5991741 5991840（100 Height、既確認のStandalone、Complete、Padding、Importanceを含む）を最初の測定候補とする。実確定上限の再確認と既存のTx1000文書上限を維持し、負荷に応じて順次10/30分相当・500/2000 Height候補・分割・実確定差分へ進む。500/2000等の固定モードは現時点でTestnet専用のため、後段でMainnetの範囲を明示して対応させる。未確認の性能を保証せず、全週・全履歴取得なし。基本設計・調査コード変更なし。
