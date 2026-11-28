@@ -1,6 +1,6 @@
 # P1-02 — 型・正規化・取得元プロファイル・読取制約
 
-- 状態: B-2固定環境合格 / B-3 プロファイル契約実装、試験待ち
+- 状態: B-3固定環境合格 / C-1 HTTP読取アダプター実装、試験待ち
 - 正本: [基本設計](../basic-design.md) 3-7、3-11、9-2、10-1、12
 - 根拠: [P0-08](../phase-0/p0-08-integration-review.md)、[P0-02](../phase-0/p0-02-mongodb-schema.md)、[P0-04](../phase-0/p0-04-protocol.md)
 
@@ -58,3 +58,16 @@ operation単位でrequired_fields、optional_fields、conditional_fields（条�
 JSON Schemaはプロファイル定義の契約を検証する。取得元の生BSON/JSONの意味検証は既存の明示コードが担当し、フィールド表から任意クエリ・自動変換・実行許可を生成しない。外部公開統計のJSON Schemaとは別契約。フィールド表の全面的なコード一致・版変更・投影の統合検証はC/P1-03/P1-04で継続する。今回のテストはSchema違反・未承認の有効化・未知source・条件矛盾・主要フィールドの契約を対象とする。P1-03の世代コンテキスト、node/server・node/health、NodeWatch補助経路、指標別品質は未完了。
 
 固定環境でのB-3試験と配布資源の確認は未実施。Cの固定読取操作・隔離試験へ進む前に確認する。実機接続・正式プロファイル有効化・依存変更なし。
+
+
+## 8. B-3固定環境試験結果
+
+運用者提供ログ（a8a97e4、sakia）: Python 3.15.2、lock 21 packages / 1ms、Ruff lint合格、17 files already formatted、pytest 66/66合格（1.15秒）。追加profile_contracts14件合格。編集可能インストール上の資源読取りは確認済み、wheel同梱は未確認。NodeWatch countの未実装経路表記をP0-06診断コードに合わせて /api/symbol/nodes/count に訂正した。
+
+## 9. C-1 固定HTTP読取境界
+
+RESTの5固定GETとNodeWatchのAPI/Peer固定GETを型付きメソッドで実装し、任意URL/HTTPメソッド/クライアントを公開APIから受け取らない。RESTは明示設定のhost/port/tlsを再検証し、NodeWatchはnetwork別の固定baseを使用する。block Heightは正のsigned int64のみ。公開factoryはenabledと固定候補プロファイルの実行許可を接続前に検査する。現状全候補falseのため実ネットワーク接続不可。内部readerはHTTPX MockTransportでのみ検証する。Python内部属性は任意コード実行を防ぐセキュリティ境界ではない。
+
+接続5秒/読取15秒、pool1、TLS検証有効、環境プロキシ等を無視、リダイレクト追従なし、応答16 MiB上限（Phase 0調査上限を採用）、JSON UTF-8のみ、重複キー/NaN/Infinity拒否、Content-Encodingはidentityのみを許可する。30秒の応答予算は受信中/終了時のチェックであり厳密な実時間強制終了ではない（単一読取タイムアウトとHTTPX内部バッファの影響あり）。再試行は初期実装では0回。予算内最大3試行とバックオフ/全体deadline、負荷検証はP1-04の実行制御で扱う。実装は応答全体を正規化前にメモリへ保持する。
+
+HTTP異常は入力URL/本文を含まないHttpReadErrorに変換し、invalid/unavailableを区別する。正規化エラーも別途保持する。通信失敗からのNodeSnapshot状態生成、NodeWatchの指標別品質統合は後続。node/server・node/health・NodeWatch補助経路は未実装。ログ設定やトレース/外部ライブラリの出力制御、実際のソケット/TLS検証は未検証。C-1のMockTransport試験を追加したが固定環境未実行。C-2 MongoDB固定読取・クエリ計画ガード、C-3 隔離環境と統合受入は残る。実機接続・定期起動・依存変更なし。

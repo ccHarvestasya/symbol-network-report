@@ -108,7 +108,7 @@
     },
     "count": {
       "status": "deferred",
-      "description": "GET /api/symbol/count; empty history unavailable",
+      "description": "GET /api/symbol/nodes/count; empty history unavailable",
       "required_fields": {},
       "optional_fields": {},
       "conditional_fields": []
