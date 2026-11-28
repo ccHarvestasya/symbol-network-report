@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 0 Testnet: bounded block/transaction count and fee reconciliation."""
+"""Phase 0: bounded block/transaction count and fee reconciliation."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -58,7 +58,7 @@ const txProjection = {"meta.height": 1, "meta.index": 1, "meta.hash": 1,
     "meta.aggregateId": 1, "meta.aggregateHash": 1, "transaction.type": 1,
     "transaction.network": 1, "transaction.size": 1, "transaction.maxFee": 1,
     "transaction.signerPublicKey": 1, "transaction.cosignatures.signerPublicKey": 1};
-const fixedLo = NumberLong("3930471"), fixedHi = NumberLong("3930480");
+const fixedLo = NumberLong(sampleParams.lo), fixedHi = NumberLong(sampleParams.hi);
 const latest = rangeMode ? [] : read("LATEST_TX", "transactions",
     {"meta.height": {$lte: fixedHi}}, {"meta.height": -1},
     {_id: 0, "meta.height": 1, "meta.aggregateId": 1, "meta.index": 1,
@@ -121,9 +121,16 @@ if (splitMode) {
     if (!seen.size) throw Error("SNR_NO_AGGREGATE_SAMPLE");
 } else {
     result = {
-        emptyCandidate: sample(fixedLo, fixedHi, NumberLong("3930470")),
+        [sampleParams.mainnet ? "blockCandidate" : "emptyCandidate"]: sample(fixedLo, fixedHi, NumberLong(sampleParams.prev)),
         txCandidate: atHeight(latest[0].meta.height)
     };
+    if (sampleParams.mainnet) {
+        const importance = read("IMPORTANCE_SAMPLE", "blocks",
+            {"block.type": NumberInt(33347), "block.height": {$gte: NumberLong("2"), $lte: fixedHi}},
+            {"block.height": -1}, {_id: 0, "block.height": 1}, 1,
+            "block.type_1_block.height_-1");
+        if (importance.length) result.importanceCandidate = atHeight(importance[0].block.height);
+    }
 }
 print(JSON.stringify(EJSON.serialize(rangeMode ? {samples: result, timings} : result, {relaxed: false})));
 """
@@ -153,7 +160,7 @@ def oid(v):
     return v["$oid"].lower()
 
 
-def check_sample(sample, anchor, max_blocks=10):
+def check_sample(sample, anchor, max_blocks=10, expected_network=152):
     lo, hi = n64(sample["lo"]), n64(sample["hi"])
     require(2 <= lo <= hi <= anchor and hi - lo < max_blocks, "invalid sample range")
     blocks, txs = sample["blocks"], sample["txs"]
@@ -172,7 +179,7 @@ def check_sample(sample, anchor, max_blocks=10):
     for expected, doc in zip(range(lo - 1, hi + 1), blocks):
         b, m = doc["block"], doc["meta"]
         h = n64(b["height"])
-        require(h == expected and n32(b["network"]) == 152, "block height/network mismatch")
+        require(h == expected and n32(b["network"]) == expected_network, "block height/network mismatch")
         bh = binary(m["hash"], 32)
         ts = n64(b["timestamp"])
         binary(b["previousBlockHash"], 32)
@@ -216,7 +223,7 @@ def check_sample(sample, anchor, max_blocks=10):
             ids.add(identity)
             code = n32(t["type"])
             idx = n32(meta["index"])
-            require(n32(t["network"]) == 152, "Tx network mismatch")
+            require(n32(t["network"]) == expected_network, "Tx network mismatch")
             binary(t["signerPublicKey"], 32)
             if "aggregateId" in meta:
                 parent = oid(meta["aggregateId"])
@@ -287,10 +294,11 @@ def check_sample(sample, anchor, max_blocks=10):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--network", choices=["mainnet", "testnet"], default="testnet")
     p.add_argument("--rest-port", type=int, required=True)
     connection = p.add_mutually_exclusive_group(required=True)
     connection.add_argument("--mongo-container")
-    connection.add_argument("--mongo-port", type=int, choices=[27018])
+    connection.add_argument("--mongo-port", type=int, choices=[27017, 27018])
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--aggregate-samples", action="store_true")
     mode.add_argument("--padding-sample", action="store_true")
@@ -307,6 +315,16 @@ def main():
                       help="Bounded confirmed range, at most 100 heights")
     args = p.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
+    mainnet = args.network == "mainnet"
+    expected_network = 104 if mainnet else 152
+    sample_hi = 5991920 if mainnet else 3930480
+    if mainnet:
+        require(args.rest_port == 53000 and args.mongo_port == 27017,
+                "Mainnet requires confirmed direct loopback ports")
+        require(not (args.range_100 or args.range_500 or args.range_2000 or args.split_check),
+                "fixed range modes are Testnet only")
+    elif args.mongo_port is not None:
+        require(args.mongo_port == 27018, "Testnet requires confirmed MongoDB port")
     if args.mongo_container is not None:
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
     range_mode = args.range_100 or args.range_500 or args.range_2000 or args.split_check or args.live_delta is not None or args.height_range is not None
@@ -319,20 +337,20 @@ def main():
     start = time.monotonic()
     connection_args = (["--mongo-container", args.mongo_container] if args.mongo_container
                        else ["--mongo-port", str(args.mongo_port)])
-    identity_args = []
+    identity_args = ["--network", args.network]
     if args.live_delta is not None:
         previous_height = uint(args.live_delta[0], 2**63 - 1, "invalid previous height")
         previous_fingerprint = args.live_delta[1].lower()
         require(previous_height >= 1 and re.fullmatch(r"[0-9a-f]{64}", previous_fingerprint),
                 "invalid checkpoint")
-        identity_args = ["--fingerprints", "--checkpoint-height", str(previous_height)]
+        identity_args += ["--fingerprints", "--checkpoint-height", str(previous_height)]
     identity = subprocess.run(
         [sys.executable, str(Path(__file__).with_name("inspect_chain_identity.py")),
          "--rest-port", str(args.rest_port)] + connection_args + identity_args,
         capture_output=True, text=True, timeout=120)
     require(identity.returncode == 0, "chain identity recheck failed")
     anchor = json.loads(identity.stdout)
-    require(anchor["result"] == "pass" and anchor["networkIdentifier"] == 152,
+    require(anchor["result"] == "pass" and anchor["networkIdentifier"] == expected_network,
             "chain identity recheck failed")
     h = uint(anchor["finalizedHeight"], 2**63 - 1, "invalid finalized height")
     if args.live_delta is not None:
@@ -353,7 +371,7 @@ def main():
                 "result": "deferred", "reason": "delta exceeds diagnostic cap"}, indent=2))
             return 1
         lo, hi = previous_height + 1, h
-    require(h >= (hi if range_mode else 3930480), "sample is above current finalized boundary")
+    require(h >= (hi if range_mode else sample_hi), "sample is above current finalized boundary")
     identity_seconds = time.monotonic() - start
     prefix = ["docker", "exec", args.mongo_container] if args.mongo_container else []
     mongo_port = 27017 if args.mongo_container else args.mongo_port
@@ -365,6 +383,8 @@ def main():
          + "; const paddingMode = " + json.dumps(args.padding_sample)
          + "; const rangeMode = " + json.dumps(range_mode)
          + "; const splitMode = " + json.dumps(args.split_check)
+         + "; const sampleParams = " + json.dumps({"lo": str(sample_hi - 9), "hi": str(sample_hi),
+                                                    "prev": str(sample_hi - 10), "mainnet": mainnet})
          + "; const rangeParams = " + json.dumps({"lo": str(lo), "hi": str(hi), "prev": str(lo - 1),
                                                    "blockLimit": hi - lo + 2}) + ";\n" + JS],
         capture_output=True, text=True, timeout=60)
@@ -377,14 +397,16 @@ def main():
     data = json.loads(raw)
     timings = data["timings"] if range_mode else None
     simulated_caps = {"whole": 3926550, "first": 3926500, "second": 3926550} if args.split_check else {}
-    samples = {k: check_sample(v, simulated_caps.get(k, h), max_blocks if range_mode else 10)
+    samples = {k: check_sample(v, simulated_caps.get(k, h), max_blocks if range_mode else 10, expected_network)
                for k, v in (data["samples"] if range_mode else data).items()}
     if not samples and args.padding_sample:
         print(json.dumps({"finalizedHeight": str(h), "samples": {},
             "result": "coverage_incomplete", "reason": "no padding candidate in 100 Tx documents"}, indent=2))
         return 1
     require(bool(samples), "no samples")
-    passed = all(x["candidateChecksPass"] for x in samples.values())
+    passed = all(x["candidateChecksPass"] and all(
+        row["topLevelIndexZeroBasedContiguous"] and row["embeddedIndexZeroBasedContiguous"]
+        for row in x["rows"]) for x in samples.values())
     coverage = set()
     embedded = 0
     for sample in samples.values():
@@ -395,7 +417,8 @@ def main():
     padding_covered = any(row["topLevel"] >= 2 and row["interTxPaddingBytes"] > 0
         and row["topLevelIndexZeroBasedContiguous"]
         for sample in samples.values() for row in sample["rows"])
-    incomplete = (args.aggregate_samples and not coverage_complete) or (
+    importance_covered = any(row["blockType"] == 33347 for x in samples.values() for row in x["rows"])
+    incomplete = (mainnet and not range_mode and not args.aggregate_samples and not args.padding_sample and not importance_covered) or (args.aggregate_samples and not coverage_complete) or (
         args.padding_sample and not padding_covered)
     status = "candidate_mismatch" if not passed else (
         "coverage_incomplete" if incomplete else "pass")
@@ -475,6 +498,7 @@ def main():
             "result": status}, indent=2))
         return 0 if status == "pass" else 1
     print(json.dumps({"finalizedHeight": str(h), "samples": samples,
+        "importanceSampleCovered": importance_covered,
         "aggregateTypeCoverage": sorted(coverage), "embeddedSampleCount": embedded,
         "nonzeroInterTxPaddingCovered": padding_covered,
         "result": status}, indent=2))
