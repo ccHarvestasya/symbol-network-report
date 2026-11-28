@@ -150,6 +150,6 @@ def load_config(path: Path) -> ReportConfig:
     try:
         with path.open("rb") as stream:
             data = tomllib.load(stream)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         raise ConfigError("cannot read configuration") from None
     return parse_config(data)
