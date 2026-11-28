@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -29,6 +30,7 @@ IMAGE = "mongo:7.0.45"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 HASH = b"h" * 32
 KEY = b"k" * 32
+KNOWN_STATUSES = {"created", "running", "paused", "restarting", "removing", "exited", "dead"}
 
 
 class FixtureCheckError(RuntimeError):
@@ -66,6 +68,42 @@ def docker(*args, timeout=20):
     ).stdout.strip()
 
 
+def failure_label(exc, client):
+    """Exception class names and numeric codes only, never messages or addresses."""
+    label = type(exc).__name__
+    if isinstance(exc, OperationFailure) and type(exc.code) is int:
+        return f"{label} code={exc.code}"
+    # Server selection wraps the actual connection error; name its classes too.
+    for server in client.topology_description.server_descriptions().values():
+        error = server.error
+        while error is not None:
+            label += f"/{type(error).__name__}"
+            if isinstance(error, OSError) and type(error.errno) is int:
+                label += f" errno={error.errno}"
+            error = error.__cause__
+    return label
+
+
+def container_state(container_id):
+    state = json.loads(docker("inspect", container_id))[0]["State"]
+    return {
+        "Status": state["Status"] if state["Status"] in KNOWN_STATUSES else "other",
+        "ExitCode": int(state["ExitCode"]),
+        "OOMKilled": bool(state["OOMKilled"]),
+    }
+
+
+def diagnose(failures, state, elapsed):
+    print(f"isolated MongoDB: DIAG elapsed={elapsed:.0f}s", flush=True)
+    for label, count in failures.most_common():
+        print(f"isolated MongoDB: DIAG ping {label} x{count}", flush=True)
+    print(
+        "isolated MongoDB: DIAG container "
+        + " ".join(f"{key}={value}" for key, value in state.items()),
+        flush=True,
+    )
+
+
 @contextmanager
 def isolated_server():
     token = secrets.token_hex(16)
@@ -79,8 +117,9 @@ def isolated_server():
         step("container run")
         container_id = docker(
             "run",
+            # No --rm: a self-exited container must keep its exit code until the finally
+            # block below removes it by generated ID and label.
             "--detach",
-            "--rm",
             "--pull=never",
             "--name",
             name,
@@ -129,13 +168,18 @@ def isolated_server():
             connectTimeoutMS=1000,
             socketTimeoutMS=5000,
         ) as admin:
-            deadline = time.monotonic() + 90
+            started = time.monotonic()
+            deadline = started + 90
+            failures = Counter()
             while True:
                 try:
                     admin.admin.command("ping")
                     break
-                except PyMongoError:
-                    if time.monotonic() >= deadline:
+                except PyMongoError as exc:
+                    failures[failure_label(exc, admin)] += 1
+                    state = container_state(container_id)
+                    if state["Status"] != "running" or time.monotonic() >= deadline:
+                        diagnose(failures, state, time.monotonic() - started)
                         raise FixtureCheckError("isolated server readiness failed") from None
                     time.sleep(1)
             step("server version")
