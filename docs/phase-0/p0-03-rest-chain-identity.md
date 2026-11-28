@@ -128,3 +128,9 @@ forkHeightsの確認値（全9項目）:
 [tools/phase0/inspect_chain_identity.py](../../tools/phase0/inspect_chain_identity.py) を使用する。運用者が既存Docker権限で実行する有限の調査専用コード。ローカルRESTのポートとMongoDBコンテナ名を指定し、Testnetのみを許可する。RESTのchain/infoを再取得して確定Height/epoch/pointを固定し、node/infoとnetwork/propertiesのSeed/ネットワークを再確認する。GET /blocks/1 と /blocks/{確定Height}、MongoDB blocksのHeight完全一致検索、finalizedBlocksのepoch/point完全一致検索で、Height、network、ハッシュと確定情報を照合する。MongoDBは対象索引をqueryPlannerで確認してから上限2文書の固定読取を行い、1文書でない場合は失敗とする。ハッシュのBSON型・長さ、RESTの16進文字列を確認する。実値はプロセス内でのみ比較し出力しない。
 
 一致しない場合は統計取得を開始しない。旧確定記録が残っていない場合も原因確認まで停止する（世代不一致と即断しない）。取得結果の不足や想定外のプランでは停止し、他ノード・他Heightに自動切替しない。照合成功時はChain ID候補の入力を得たとみなすが、世代登録は行わない。調査ツールはReport本体ではなくDocker内部の接続成功を確認するもの。Report実行ユーザーのホスト側接続、ローカル設定ファイルからの独立したSeed照合、Mainnet、設定履歴、補助手数料GETは未検証。
+
+## 5. P0-03-2 初回実行失敗と切り分け（2026-11-28）
+
+運用者提供の初回実行では `MongoDB query failed (plan, missing record, or connection)` が返った。コード上、REST側の検証を通過してDocker経由のmongosh起動/実行の非ゼロ終了に達したと判断できる。MongoDBとの照合は未完了。P0-01でDockerソケットへのアクセスが拒否されたOSユーザーで今回実行されており、Docker権限不足を第一候補とするが原因は未確定。既存のDocker操作権限を持つ運用ユーザーで再実行する。Report用OSユーザーへのDocker権限付与やソケット権限変更は行わない。
+
+調査ツールをコミット `06bf483150dba7b7b97c1bbc8d32c6601ed50227` で改訂し、Docker権限、コンテナ状態、接続、クエリ計画、文書欠損/重複の既知エラーを固定診断コードで区別する。生の標準出力/標準エラーを表示しない。修正版の実機再実行は未実施。エラーが解消しない場合は診断コードから原因を切り分け、既定の確定ゲートを緩和しない。
