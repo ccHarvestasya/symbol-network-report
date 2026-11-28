@@ -324,7 +324,7 @@ def main():
     mode.add_argument("--range-500", action="store_true",
                       help="Fixed network-specific 500-height sample including known aggregates")
     mode.add_argument("--range-2000", action="store_true",
-                      help="Fixed 2000-height sample containing the 500-height sample")
+                      help="Fixed network-specific 2000-height sample containing the 500-height sample")
     mode.add_argument("--live-delta", nargs=2, metavar=("PREVIOUS_HEIGHT", "FINGERPRINT"),
                       help="Verify actual finalized delta of at most 100 heights")
     mode.add_argument("--split-check", action="store_true",
@@ -340,7 +340,7 @@ def main():
     if mainnet:
         require(args.rest_port == 53000 and args.mongo_port == 27017,
                 "Mainnet requires confirmed direct loopback ports")
-        require(not (args.range_100 or args.range_2000 or args.split_check),
+        require(not (args.range_100 or args.split_check),
                 "these fixed range modes are Testnet only")
     elif args.mongo_port is not None:
         require(args.mongo_port == 27018, "Testnet requires confirmed MongoDB port")
@@ -353,6 +353,8 @@ def main():
                    (3926301, 3926800) if args.range_500 else (3930175, 3930274))
     if mainnet and args.range_500:
         fixed_range = (5991441, 5991940)
+    elif mainnet and args.range_2000:
+        fixed_range = (5989941, 5991940)
     lo, hi = args.height_range or fixed_range
     require(2 <= lo <= hi <= 2**63 - 1 and hi - lo < max_blocks, "invalid bounded range")
     start = time.monotonic()
