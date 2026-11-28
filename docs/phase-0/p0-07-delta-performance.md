@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分境界解決合格 / 範囲取得測定待ち
+- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割照合・負荷確認待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -481,3 +481,35 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 ```
 
 取得後に両ネットワークの資源・REST健康状態を確認する。DB側内部走査量、測定中ピーク、実PyMongoカーソル、永続状態は未検証。前半42 Heightの加算一致試験は両範囲の結果を確認した後に行う。500/2000 Heightへの拡大は結果・負荷確認まで保留。日時境界解決と取得は別実行であり、本体での世代・境界一致確認が必要。基本設計・調査コード変更なし。
+
+## 27. Mainnet P0-07-3 10分・30分範囲取得実測（2026-11-28）
+
+運用者提供結果。明示Mainnet・直接loopback接続、両試験の実確定上限5991964、result=pass。対象19/61 Heightは26節の期待件数に一致。10分側は通常空19、30分側は通常空60、Tx含有1、Importanceはいずれも0。30分側のAggregate Complete(16705) 1、Embedded 1、Cosignature 1、S/A/E=0/1/1、T/O/V=1/1/2、最大Tx文書数/ブロック2、手数料59200最小単位。10分側のTx・手数料は0。両側padding0、ブロックサイズ合計7144/23336 bytes。既存の構造・件数・サイズ・手数料・index連続性・クエリ計画ガードを通過。
+
+| 測定項目 | 10分 | 30分 |
+|---|---:|---:|
+| blocks explain ms / find ms / rows | 16 / 7 / 20 | 18 / 12 / 62 |
+| transactions explain ms / find ms / rows | 3 / 2 / 0 | 4 / 7 / 2 |
+| identitySeconds | 0.632179 | 0.785609 |
+| queryProcessSeconds | 0.579791 | 0.607863 |
+| validationSeconds | 0.003277 | 0.007258 |
+| totalSeconds | 1.215252 | 1.400738 |
+| EJSON bytes | 15950 | 49648 |
+| Python max RSS KiB | 26240 | 26648 |
+| children max RSS KiB | 217840 | 218128 |
+
+blocksは直前参照1行を含む。Testnet同一日時範囲は19/62 Height、両方Tx文書0、全体1.425904/1.322674秒。Mainnetも今回の低Tx密度サンプルで約1.2〜1.4秒で完了し、通常取得周期30分（10分等へ設定可能）を初期候補として維持する。単発・キャッシュ/負荷差のある比較であり長期性能、高Tx密度、実装後の周期保証ではない。取得中ピーク、DB内部走査量、取得後資源状態、実PyMongo/永続化は未確認。
+
+## 28. Mainnet 小範囲分割取得の加算一致試験
+
+30分側の先頭42 Height（5972174〜5972215）を追加取得し、既測後半19 Height・一括61 Heightと加算項目を照合する。既存監視と現在の資源・REST状態が正常で暫定ガードに該当しない場合のみ、候補OSユーザーで実行する。既存の100 Height/Tx1000文書上限を維持。
+
+```bash
+timeout 200s python3 tools/phase0/inspect_block_tx.py \
+    --network mainnet --rest-port 53000 --mongo-port 27017 \
+    --height-range 5972174 5972215
+```
+
+期待値は42ブロック、空41、S/A/E=0/1/1、T/O/V=1/1/2、Complete1、Cosignature1、Importance0、padding0、blockSize16192 bytes、totalFee59200、最大Tx文書数/ブロック2。いずれも既測一括・後半から算出した期待値で、前半の実測ではない。最大値は分割間のmaxで比較する。加算一致は全中間統計のマージ、別実行間の境界Hash同一性、原子的な永続化を保証しない。後半はTx空のため両分割にTxを含む試験は別途必要。
+
+その後、両ネットワークの取得後負荷・REST状態を24節と同様に再確認する。異常時は停止し500/2000 Heightへ進まない。データFSの直近確認値は52%使用で、状況が変化した場合は再確認する。次の拡大は前半結果と負荷の確認後に決定する。基本設計・調査コード変更なし。
