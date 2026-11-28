@@ -29,3 +29,7 @@
 ## A固定環境試験結果（2026-11-29）
 
 sakia・tsuduri（Ubuntu 26.04、Python 3.15.2、uv 0.13.10）、commit f50d8a4。`mise run check`: lock 21 packages、Ruff lint合格、24 files already formatted、pytest 144/144合格（1.14秒、うちchain_identity 35件）。実装・期待値の変更なし。固定ベクトル2件はPython hashlibを使わず、65/72バイト列を16進で構成してcoreutils `sha256sum` で計算し一致を確認した。実機接続なし。
+
+## B. 世代登録・切替（2026-11-29）
+
+`chain_registry.py`。世代・有効化の両履歴をappend-onlyの不変値とし、ネットワーク別の最後の有効化を現世代とする。更新・削除の操作は持たない。登録は有効化しない。登録/有効化は、操作種別・Chain ID・切替前の有効Chain ID（未設定はNone）を明示したApprovalとの完全一致を要求する（切替前指定は並行変更・取り違えの検出）。参照名は短いラベルのみ。登録は独立Seed照合済みの観測に限る。世代番号はネットワーク別の表示用連番、過去世代への復帰も新しい有効化記録として追加する。読み込まれた履歴は構築時に重複・孤立・連鎖を検証する。epochAdjustmentは登録時に管理者が確認した値を世代へ固定し、以後の観測値との相違をDで停止する。永続化はP1-05。Approvalは誤操作防止の契約であり、本人認証ではない（OS権限に依存）。
