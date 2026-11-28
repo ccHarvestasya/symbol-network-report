@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnetの2000 Height限定取得合格 / 拡大後の負荷確認・非空分割と差分条件の検証待ち
+- 状態: Testnetの2000 Height・非空分割合格 / 拡大後の負荷確認・実確定差分検証待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -274,3 +274,31 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 ```
 
 実確定上限の変化を使った差分取得・空差分・再取得条件は残課題。正式な永続カーソル・原子性はPhase 1以降。Mainnetの独立実機調査も残る。基本設計変更なし。
+
+## 16. P0-07-7 非空分割の実機結果（2026-11-28）
+
+運用者提供結果。実確定上限3931144、模擬上限は一括3926550、前半3926500、後半3926550。対象100 Height（一括）と50+50 Height（分割）。Tx文書27=24+3。全7条件（allProtocolChecks、blockProjectionMatch、boundaryReferenceMatch、transactionProjectionMatch、perHeightStatisticsMatch、indexContinuityMatch、nonemptyBothParts）がtrue、result=pass。全体1.436134秒。投影文書・境界参照・Height別検証結果が一致した。実際の確定上限の進行に従った処理、全中間統計マージ、永続カーソル/原子性はまだ検証していない。500/2000 Height以降のホスト/コンテナ負荷とREST health/chain/infoの記録は未提供。
+
+## 17. P0-07-8 実確定上限による差分・空差分
+
+コミット `dec12f4273c2af17ec33c54f1c6d7cca7877f551` でチェーン照合に任意のフィンガープリント出力と旧HeightのREST/MongoDB照合を追加。Chain IDはP0-03の定義、境界識別値はSHA-256(Chain IDの32バイト || Heightの8バイトunsigned big-endian || ブロックHashの32バイト)。生の公開鍵・ブロックHash・接続情報を出力しない。フィンガープリントは診断上の同一性比較用であり署名/認証ではない。
+
+コミット `abbd907b830250040894fc0714ced1a3fddf3548` で `--live-delta PREVIOUS_HEIGHT FINGERPRINT` を追加。毎回実確定上限をREST/DBで照合し、旧境界を照合したうえで固定。旧Heightと現上限が同じなら範囲検索なし（同一性確認の点検索のみ）、empty_deltaとして終了。上限進行時は旧Height+1〜今回上限を取得し、既存の件数/親子/サイズ/fee/連続性検証と直前・末尾のフィンガープリント照合を行う。100 Height超はdeferred、逆行や旧境界の不一致はfail。Tx上限1000、索引確認、5秒maxTimeMS、有限実行を維持し、自動再試行や範囲拡大なし。成功結果だけを次回の診断チェックポイント候補とする。
+
+500/2000 Height以降の負荷・健康・同期を運用者が確認し、暫定見送り条件を満たさない場合のみ実施する。候補OSユーザーで以下。実機未検証。
+
+```bash
+git pull --ff-only
+timeout 120s python3 tools/phase0/inspect_chain_identity.py \
+    --rest-port 63000 --mongo-port 27018 --fingerprints
+```
+
+出力のfinalizedHeightとanchorFingerprintを使い、以下を実行する（PREVIOUS_HEIGHT/FINGERPRINTは実測値に置き換える）。
+
+```bash
+timeout 200s python3 tools/phase0/inspect_block_tx.py \
+    --rest-port 63000 --mongo-port 27018 \
+    --live-delta PREVIOUS_HEIGHT FINGERPRINT
+```
+
+最初の実行でempty_deltaなら、通常運用の中で実確定上限が進行した後に同じ旧境界で再実行し、非空差分を観測する。最初に非空差分が得られた場合は、その成功結果のfinalizedHeightとcheckpointFingerprintを次の旧境界として再実行し、空差分を確認する機会とする。上限が動き続ける等で空差分を観測できない場合は未確認として記録し、ループや無限待機を行わない。旧境界が変化しない場合の再取得は診断範囲に限り同じ入力で比較可能だが、永続DBの二重加算防止は未実装・未検証。診断は手動で、永続状態の書き込みや本番タイマー開始は行わない。Mainnetの独立検証とP0-08の判定は残る。基本設計変更なし。
