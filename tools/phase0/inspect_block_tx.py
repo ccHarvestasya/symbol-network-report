@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from inspect_chain_identity import (
-    require, uint, bson_number, bson_hash, mongo_failure_reason,
+    require, uint, bson_number, mongo_failure_reason,
 )
 
 MAX_TX = 1000
@@ -53,8 +53,9 @@ const txProjection = {"meta.height": 1, "meta.index": 1, "meta.hash": 1,
 const fixedLo = NumberLong("3930471"), fixedHi = NumberLong("3930480");
 const latest = read("LATEST_TX", "transactions",
     {"meta.height": {$lte: fixedHi}}, {"meta.height": -1},
-    {_id: 0, "meta.height": 1, "meta.aggregateId": 1, "transaction.type": 1},
-    aggregateMode ? 30 : 1, "meta.height_-1");
+    {_id: 0, "meta.height": 1, "meta.aggregateId": 1, "meta.index": 1,
+     "transaction.type": 1, "transaction.size": 1},
+    paddingMode ? 100 : aggregateMode ? 30 : 1, "meta.height_-1");
 if (!latest.length) throw Error("SNR_NO_TX_SAMPLE");
 function sample(lo, hi, prev) {
     const blocks = read("BLOCK_RANGE", "blocks",
@@ -71,7 +72,25 @@ function atHeight(h) {
     return sample(h, h, prev);
 }
 let result;
-if (aggregateMode) {
+if (paddingMode) {
+    result = {};
+    const groups = new Map();
+    for (const doc of latest) {
+        if (Object.prototype.hasOwnProperty.call(doc.meta, "aggregateId")) continue;
+        const key = doc.meta.height.toString();
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(doc);
+    }
+    for (const docs of groups.values()) {
+        if (docs.length < 2) continue;
+        docs.sort((a, b) => a.meta.index - b.meta.index);
+        if (!docs.slice(0, -1).some(x => Number.isInteger(x.transaction?.size) &&
+            x.transaction.size > 0 && x.transaction.size % 8 !== 0)) continue;
+        const h = docs[0].meta.height;
+        result["paddingHeight" + h.toString()] = atHeight(h);
+        break;
+    }
+} else if (aggregateMode) {
     result = {};
     const seen = new Set();
     for (const code of [16705, 16961]) {
@@ -255,7 +274,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rest-port", type=int, required=True)
     p.add_argument("--mongo-container", required=True)
-    p.add_argument("--aggregate-samples", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--aggregate-samples", action="store_true")
+    mode.add_argument("--padding-sample", action="store_true")
     args = p.parse_args()
     require(1 <= args.rest_port <= 65535, "invalid REST port")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container), "invalid container")
@@ -272,12 +293,17 @@ def main():
     result = subprocess.run(
         ["docker", "exec", args.mongo_container, "mongosh", "--norc", "--quiet",
          "mongodb://127.0.0.1:27017/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000",
-         "--eval", "const aggregateMode = " + json.dumps(args.aggregate_samples) + ";\n" + JS],
+         "--eval", "const aggregateMode = " + json.dumps(args.aggregate_samples)
+         + "; const paddingMode = " + json.dumps(args.padding_sample) + ";\n" + JS],
         capture_output=True, text=True, timeout=60)
     if result.returncode:
         raise ValueError(mongo_failure_reason(result))
     data = json.loads(result.stdout.strip().splitlines()[-1])
     samples = {k: check_sample(v, h) for k, v in data.items()}
+    if not samples and args.padding_sample:
+        print(json.dumps({"finalizedHeight": str(h), "samples": {},
+            "result": "coverage_incomplete", "reason": "no padding candidate in 100 Tx documents"}, indent=2))
+        return 1
     require(bool(samples), "no samples")
     passed = all(x["candidateChecksPass"] for x in samples.values())
     coverage = set()
@@ -287,10 +313,16 @@ def main():
             coverage.update(row["aggregateTypeCounts"])
             embedded += row["embedded"]
     coverage_complete = AGGREGATE_TYPES <= coverage and embedded > 0
+    padding_covered = any(row["topLevel"] >= 2 and row["interTxPaddingBytes"] > 0
+        and row["topLevelIndexZeroBasedContiguous"]
+        for sample in samples.values() for row in sample["rows"])
+    incomplete = (args.aggregate_samples and not coverage_complete) or (
+        args.padding_sample and not padding_covered)
     status = "candidate_mismatch" if not passed else (
-        "coverage_incomplete" if args.aggregate_samples and not coverage_complete else "pass")
+        "coverage_incomplete" if incomplete else "pass")
     print(json.dumps({"finalizedHeight": str(h), "samples": samples,
         "aggregateTypeCoverage": sorted(coverage), "embeddedSampleCount": embedded,
+        "nonzeroInterTxPaddingCovered": padding_covered,
         "result": status}, indent=2))
     return 0 if status == "pass" else 1
 
