@@ -1,0 +1,16 @@
+# Offline configuration example. These are illustrative local ports, not live endpoints.
+config_version = 1
+
+[networks.testnet]
+enabled = false
+
+[networks.testnet.mongo]
+host = "127.0.0.1"
+port = 27017
+auth = "none"
+tls = false
+
+[networks.testnet.rest]
+host = "127.0.0.1"
+port = 3000
+tls = false
