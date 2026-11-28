@@ -1,11 +1,11 @@
 # P1-06 — 実機小範囲試験の事前調査・準備
 
 - 作成日: 2026-11-29
-- 状態: **事前調査・準備のみ。実機接続・プロファイル有効化・世代登録/有効化は未承認・未実行**
+- 状態: **準備・中断処理の修正は完了。D1（REST/Dockerの限定確認）は許可済みで運用者の実施待ち。本番MongoDBの読取・プロファイル有効化・世代登録/有効化は未承認・未実行**（判断は8節、確認結果は9節）
 - 正本: [基本設計](../basic-design.md) 3-8〜3-10、5-9、10-1
 - 前段: [P1-06](p1-06-vertical-and-live.md)。隔離MongoDB試験は2026-11-29に管理者が合格を受け入れ、追加の隔離再試験は行わない。
 
-本書の手順は、8節の管理者判断が揃うまで実行しない。実行者欄の「運用者」は既存Docker権限を持つユーザー、「Report」はtsuduriを指す。
+8節の承認範囲を超える手順は実行しない。実機試験中は開発エージェントを終了し、管理者が設定・証拠の作成と全コマンドの実行を行う。実行者欄の「運用者」は既存Docker権限を持つユーザー、「Report」はtsuduriを指す。
 
 ## 1. 準備作業で行ったこと・行っていないこと
 
@@ -24,7 +24,7 @@ Phase 0で得た事実（当時の観測。現在も同じとはみなさない�
 | 報告版 | Catapult 1.0.3.11相当 / MongoDB 7.0.45 / REST 2.5.2 | 同左 |
 | イメージdigest・稼働ソースの同一性 | 未確認 | 未確認 |
 
-以下は運用者がネットワークごとに実施する。コンテナ名は各自の環境の値を使う。`docker inspect` の全出力、環境変数、設定ファイル、内部IPは表示・共有しない。
+以下は運用者がネットワークごとに実施する。通常は、同じ確認を安全な形に固定した9-2のスクリプトを使う（個別コマンドは内訳の参考）。コンテナ名は各自の環境の値を使う。`docker inspect` の全出力、環境変数、設定ファイル、内部IPは表示・共有しない。
 
 ```sh
 D="docker --host unix:///var/run/docker.sock"
@@ -149,19 +149,32 @@ C=(--config $L/config/$N.toml --evidence $L/evidence/$N.toml --network $N --data
 | T2 | 管理者の端末で `chain inspect --show-chain-id "${C[@]}"`、続けて `chain register --chain-id <ID> --reference <名> "${C[@]}"` | 0 | 管理者 |
 | T3 | `"${S[@]}" chain activate --chain-id <ID> --reference <名> --data-root $L/data/trial` | 0 | 管理者 |
 | T4 | 4節で得た確定Height F から開始点 S=F−19 を決め、`collect init --start-height <S> --reference <名> "${C[@]}"` | 0 | 管理者 |
-| T5 | `/usr/bin/time -f '%e s %M KiB' timeout --signal=INT 180 "${S[@]}" collect run --max-heights 20 --chunk-heights 20 "${C[@]}"`（1回目） | 0、`commits: 1`、`blocks: 20` | Report |
+| T5 | `/usr/bin/time -f '%e s %M KiB' timeout --preserve-status --signal=INT 180 "${S[@]}" collect run --max-heights 20 --chunk-heights 20 "${C[@]}"`（1回目） | 0、`commits: 1`、`blocks: 20` | Report |
 | T6 | 4節の再確認。問題があれば終了 | 開始条件内 | 運用者 |
 | T7 | 確定が20 Height以上進んだ後（目安15〜30分）に同じコマンド（2回目・差分） | 0、`blocks: 20`（進行が少なければ1〜19、進行なしなら0） | Report |
 | T8 | 4節の再確認、`jobs list --data-root $L/data/trial` の件数・状態だけを記録 | 2件のcollectを含め全てcompleted | Report |
 
 - 2回目が0件なら空差分の確認とみなし、非空差分は未確認と記録する。追加実行は行わず管理者に確認する。
 - 終了コード: 3 deferredは原因の解消後に管理者が再開を判断する。4 blockedと5 failedは**その場で終了**し、unblockしない。自動再試行・常駐・timerは使わない。
-- 120秒の予算切れは `deferred`。180秒の `timeout` は二重の歯止めで、割り込み時はジョブを `interrupted` と記録して終わる。実装上、割り込み時の終了コードは6にならず、`timeout` では124になり、tracebackがstderrに出る。stderrは共有しない。
+- 120秒の予算切れは `deferred`。180秒の `timeout` は二重の歯止めで、割り込み時はジョブを `interrupted` と記録して終わる。割り込み時の終了コードは6で、確定済みのcommits/blocksを表示する（9-1）。`--preserve-status` がないと `timeout` は124を返す。登録・有効化の途中で割り込んだ場合は、`chain list` で保存の有無を確認してから判断する。
 - 記録する値: コミット、UTC時刻、終了コード、固定コード、commits/blocks/caught_up、所要秒、最大RSS、前後の4節の値（共有するのは割合と判定）。Chain ID、Seed、ハッシュ、URI、証拠、DB内容は記録しない。
 - MainnetはTestnetの2回が合格し、管理者が結果を確認した後に、T0から独立に行う。Testnetの値（版・認証・開始点・証拠）を流用しない。
 - 合格条件: T1〜T8が期待どおりで、前後でノードの健康・資源に異常がないこと。合格しても20 Height×2回の範囲の証拠であり、100 Height以上への拡大、Phase 1完了、本番稼働の許可ではない。
 
 ## 8. 管理者の判断事項
+
+管理者の回答（2026-11-29）: 基本的に推奨案を採用。
+
+| ID | 決定 |
+|---|---|
+| D1 | 運用者による限定的なREST・Dockerの読取確認を許可 |
+| D2 | **保留。** 認証モードの実態確認後に判断 |
+| D3〜D5 | 推奨どおり（Seedの根拠、epochAdjustmentの適用根拠、RepoDigests） |
+| D6 | **保留。** 事前確認の結果が揃ってから承認。試験専用コミット方式を採用 |
+| D7〜D11 | 推奨どおり。実機試験中は開発エージェントを終了し、管理者が設定・証拠を作成して実行 |
+| D12 | **保留。** `chain inspect` 合格後にネットワーク別に承認 |
+
+本番MongoDBの読取は未承認。`chain inspect` はMongoDBを読むため、D2・D6の承認とMongoDB読取の承認が揃うまで実行できない。以下は判断時に提示した内容。
 
 | ID | 判断 | 推奨 | 理由・影響 |
 |---|---|---|---|
@@ -179,3 +192,44 @@ C=(--config $L/config/$N.toml --evidence $L/evidence/$N.toml --network $N --data
 | D12 | 世代登録・有効化の承認（ネットワーク別） | T1合格後に個別承認 | 有効世代の記録は追記専用で取り消せない |
 
 D3・D4・D6・D7・D8・D12は特に影響が大きい。D1とD2・D5の確認結果が揃うまで、証拠ファイルは完成しない。
+
+## 9. 中断処理の修正とD1の事前確認
+
+### 9-1. 中断処理（実機試験開始前の必須修正、完了）
+
+- 原因: 割り込みを記録した後に再送出し、CLIが受けていなかった。このため終了コードが6にならず、tracebackが出ていた。
+- 修正: `collector.py` は割り込みを結果として返し、確定済みのcommits/blocksを表示する。`cli.py` はジョブ外と記録中の割り込みも終了コード6とする。スレッドとファイナライザの例外は、既定のtracebackの代わりにクラス名だけを表示する。
+- 回帰試験 `tests/test_interrupt.py` 16件: 取得中、コミット中（ロールバック）、記録中の2回目、接続の終了処理、他のlive操作、別プロセスへの実SIGINT、再開後の重複・欠落なし。
+- 秘密情報: 例外のメッセージ・原因・文脈、スレッド名、資格情報の環境変数（実ドライバーの接続失敗を含む）、Seed、ブロックHash、接続先、証拠のdigestを仕込み、stdoutとstderrに出ないことを確認した。pymongoがtracebackを直接出すのは購読者の例外だけで、購読者は使っていない。
+- 変異確認: 修正箇所4つを1つずつ無効化すると、すべて試験が失敗する（1件は割り込みで試験が中断）。作業ツリーは復元済み。
+- 手順書と同じ `timeout → mise → uv` 経由でも、模擬チェーンで終了コード6・tracebackなし・ジョブの `interrupted` を確認した。
+- 残る制約: `main()` に入る前（モジュール読込中）の割り込みではPython標準のtracebackが出る。この時点で設定・証拠・資格情報は読んでいない。SIGTERM/SIGKILLは記録なしで終了し、次回に `abandoned` となる（従来どおり）。引数の誤りでは、argparseが不明な引数をそのまま表示する。
+
+### 9-2. 運用者用の確認スクリプト
+
+tsuduriはDocker権限を持たず、D1の実行者は運用者であるため、`tools/phase1/check_live_readiness.py` を用意した（試験は `tests/test_live_readiness_script.py`、模擬のみ）。固定のdocker inspect/port/stats/execと `GET /node/health`・`/chain/info` だけを行い、MongoDBへは接続しない。コンテナ名、アドレス、環境変数、Hash、生出力は表示しない。digestは、指定した場合だけ0600の新規ファイルへ書く。
+
+運用者の作業ツリーで最新の `feat/phase1-completion` を取得し、ネットワークごとに実行する。
+
+```sh
+umask 077
+python3 -I tools/phase1/check_live_readiness.py --client 名 --broker 名 --db 名 --rest 名 --rest-port ポート --digest-file "$HOME/p106-testnet-digests.json"
+```
+
+- 所要は約3分。終了コード0は `problems` が空、3は問題あり、1は確認失敗、6は中断。3または1なら繰り返さず報告する。
+- 標準出力のJSONは共有できる。digestファイルは共有せず、管理者が証拠の記入に使う。
+- `auth_arguments` が1以上なら認証引数あり。0でも `config_file_arguments` が1以上なら設定ファイルを運用者が手元で確認し、none / read_onlyだけを伝える。両方0なら認証引数なし。
+- 既存監視による先端との差は判定できないため、管理者が別に「正常／遅延／不明」を記録する。
+- 稼働版のうちCatapultとRESTはタグの確認までで、実版の照合は `chain inspect` が行う。
+
+### 9-3. 結果（2026-11-29）
+
+| 項目 | 結果 |
+|---|---|
+| ホスト（tsuduri、22:16 UTC = 11-28） | available 10 GiB、/ 空き約48%、vmstat後続3サンプルのwa 0%、idle 95〜96%。開始条件内 |
+| データ保存先 | 未作成（既存ディレクトリなし） |
+| Testnet / MainnetのDocker・REST確認 | **未実施（運用者の実行待ち）** |
+| 認証モード（D2）・digest（D5） | **未確認（同上）** |
+| 既存監視による同期状態（D9） | **未確認（管理者の記録待ち）** |
+
+記録: スクリプト作成中、認証引数の個数を数える処理の試験が、同じホストの実mongodプロセスの `/proc` を読んだ（pytest内で2回、手動で1回）。プロセス名とコマンドラインを読んで個数だけを出力し、環境変数の読取は権限で拒否された。値の表示・保存、MongoDBへの接続はない。D1の実行者を運用者とする範囲から外れるため、この個数はD2の根拠にせず、試験は疑似ディレクトリだけを読む形に直した。

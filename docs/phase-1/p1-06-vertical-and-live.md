@@ -1,6 +1,6 @@
 # P1-06 — 縦断試験・小範囲実機試験
 
-- 状態: 模擬縦断試験合格 / 隔離MongoDB再試験合格・管理者受入済み（2026-11-29、追加の再試験なし） / 実機小範囲試験は[事前準備](p1-06-live-preparation.md)まで、承認待ち（**Phase 1は条件付き保留**）
+- 状態: 模擬縦断試験合格 / 隔離MongoDB再試験合格・管理者受入済み（2026-11-29、追加の再試験なし） / 実機小範囲試験は[事前準備](p1-06-live-preparation.md)とD1の確認待ち（**Phase 1は条件付き保留**）
 - 正本: [基本設計](../basic-design.md) 3-6、3-8〜3-10、4-11、10、11-1、12、13-2
 - 前段: [P1-03](p1-03-chain-and-period.md)、[P1-04](p1-04-acquisition-and-metrics.md)、[P1-05](p1-05-storage.md)
 
@@ -10,7 +10,7 @@
 
 `preflight.py` は接続前にavailable 4GiB未満、データルートの親FS空き10%未満、1秒×3回連続のwa 10%以上で延期する（Phase 0暫定値）。DBコンテナの上限比85%と再同期はReportから観測できないため管理者が実行前に確認する。
 
-CLI: `profiles list`、`metrics list|validate`、`chain list|inspect|register|activate`、`collect init|run`、`jobs list|unblock`。終了コードは0完了、2引数、3 deferred、4 blocked、5 failed、6中断。出力は固定コードと件数のみで、Chain IDは管理者が `--show-chain-id` を付けた場合だけ表示する。実行には (1) enabled設定、(2) 有効な管理者確認ファイル、(3) 実行許可済みプロファイル、(4) 登録・有効化済み世代の全てが必要。(3)は全候補がfalseのため、現時点では全live操作が接続・データルート作成前に `profile_not_approved` で停止する。
+CLI: `profiles list`、`metrics list|validate`、`chain list|inspect|register|activate`、`collect init|run`、`jobs list|unblock`。終了コードは0完了、2引数、3 deferred、4 blocked、5 failed、6中断（Ctrl-C時に6を返さない不具合は修正済み、[準備書](p1-06-live-preparation.md) 9-1）。出力は固定コードと件数のみで、Chain IDは管理者が `--show-chain-id` を付けた場合だけ表示する。実行には (1) enabled設定、(2) 有効な管理者確認ファイル、(3) 実行許可済みプロファイル、(4) 登録・有効化済み世代の全てが必要。(3)は全候補がfalseのため、現時点では全live操作が接続・データルート作成前に `profile_not_approved` で停止する。
 
 ## 2. 模擬縦断試験（2026-11-29、sakia・tsuduri）
 
