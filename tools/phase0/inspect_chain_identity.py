@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Phase 0 Testnet: fixed read-only REST/MongoDB chain identity inspection."""
+
+import argparse
+import base64
+import json
+import re
+import subprocess
+import urllib.request
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def require(condition, label):
+    if not condition:
+        raise ValueError(label)
+
+
+def uint(value, maximum, label):
+    if type(value) is int:
+        n = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        n = int(value)
+    else:
+        raise ValueError(label)
+    require(0 <= n <= maximum, label)
+    return n
+
+
+def hash32(value):
+    require(isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value),
+            "invalid REST hash/seed")
+    return bytes.fromhex(value)
+
+
+def bson_number(value, kind, maximum):
+    require(isinstance(value, dict) and set(value) == {kind}, "unexpected BSON numeric type")
+    return uint(value[kind], maximum, "invalid BSON integer")
+
+
+def bson_hash(value):
+    require(isinstance(value, dict) and set(value) == {"$binary"}, "unexpected BSON hash type")
+    b = base64.b64decode(value["$binary"]["base64"], validate=True)
+    require(len(b) == 32, "invalid BSON hash length")
+    return b
+
+
+JS = r"""
+const d = db.getSiblingDB("catapult");
+function readOne(name, filter, projection, expectedIndex) {
+    const q = {find: name, filter, projection, limit: 2,
+        batchSize: 2, singleBatch: true, maxTimeMS: 5000};
+    const e = d.runCommand({explain: q, verbosity: "queryPlanner", maxTimeMS: 5000});
+    if (!e.ok || !e.queryPlanner?.winningPlan) throw Error("explain failed");
+    const p = e.queryPlanner.winningPlan;
+    const stages = [];
+    function walk(x) {
+        if (!x || typeof x !== "object") return;
+        if (x.stage) stages.push(x);
+        for (const v of Object.values(x)) walk(v);
+    }
+    walk(p.queryPlan || p);
+    const scans = stages.filter(x => x.stage === "IXSCAN");
+    if (scans.length !== 1 || scans[0].indexName !== expectedIndex ||
+        stages.some(x => ["COLLSCAN", "SORT"].includes(x.stage)))
+        throw Error("unexpected query plan: " + name);
+    const r = d.runCommand(q);
+    if (!r.ok || !r.cursor || r.cursor.firstBatch.length !== 1)
+        throw Error("missing or duplicate document: " + name);
+    return r.cursor.firstBatch[0];
+}
+function block(h) {
+    return readOne("blocks", {"block.height": NumberLong(h)},
+        {_id: 0, "block.height": 1, "block.network": 1, "meta.hash": 1},
+        "block.height_-1");
+}
+const result = {
+    nemesis: block("1"),
+    finalizedBlock: block(anchor.height),
+    finalizedRecord: readOne("finalizedBlocks",
+        {"block.finalizationEpoch": NumberInt(anchor.epoch),
+         "block.finalizationPoint": NumberInt(anchor.point)},
+        {_id: 0, "block.height": 1, "block.finalizationEpoch": 1,
+         "block.finalizationPoint": 1, "block.hash": 1},
+        "block.finalizationEpoch_-1_block.finalizationPoint_-1")
+};
+print(JSON.stringify(EJSON.serialize(result, {relaxed: false})));
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rest-port", type=int, required=True)
+    parser.add_argument("--mongo-container", required=True)
+    args = parser.parse_args()
+    require(1 <= args.rest_port <= 65535, "invalid REST port")
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.mongo_container),
+            "invalid container name")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    base = f"http://127.0.0.1:{args.rest_port}"
+
+    def get(path):
+        with opener.open(base + path, timeout=15) as response:
+            data = response.read(4194305)
+        require(len(data) <= 4194304, "REST response too large")
+        return json.loads(data)
+
+    chain = get("/chain/info")
+    node = get("/node/info")
+    network = get("/network/properties")["network"]
+    net = uint(node["networkIdentifier"], 255, "invalid network")
+    require(net == 152 and network["identifier"] == "testnet", "not Testnet")
+    seed = hash32(node["networkGenerationHashSeed"])
+    require(seed == hash32(network["generationHashSeed"]), "REST seed mismatch")
+
+    final = chain["latestFinalizedBlock"]
+    height = uint(final["height"], 2**63 - 1, "invalid finalized height")
+    tip = uint(chain["height"], 2**63 - 1, "invalid chain height")
+    require(1 <= height <= tip, "invalid finalization boundary")
+    epoch = uint(final["finalizationEpoch"], 2**31 - 1, "invalid epoch")
+    point = uint(final["finalizationPoint"], 2**31 - 1, "invalid point")
+    final_hash = hash32(final["hash"])
+
+    def rest_block(h):
+        doc = get(f"/blocks/{h}")
+        require(uint(doc["block"]["height"], 2**63 - 1, "REST block height") == h,
+                "REST block height mismatch")
+        require(uint(doc["block"]["network"], 255, "REST block network") == net,
+                "REST block network mismatch")
+        return hash32(doc["meta"]["hash"])
+
+    nemesis_hash = rest_block(1)
+    require(rest_block(height) == final_hash, "REST finalized hash mismatch")
+    anchor = json.dumps({"height": str(height), "epoch": epoch, "point": point})
+    result = subprocess.run(
+        ["docker", "exec", args.mongo_container, "mongosh", "--norc", "--quiet",
+         "mongodb://127.0.0.1:27017/?directConnection=true&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000",
+         "--eval", "const anchor = " + anchor + ";\n" + JS],
+        capture_output=True, text=True, timeout=30,
+    )
+    require(result.returncode == 0, "MongoDB query failed (plan, missing record, or connection)")
+    data = json.loads(result.stdout.strip().splitlines()[-1])
+
+    for label, h, expected_hash in (
+        ("nemesis", 1, nemesis_hash), ("finalizedBlock", height, final_hash)
+    ):
+        doc = data[label]
+        require(bson_number(doc["block"]["height"], "$numberLong", 2**63 - 1) == h,
+                label + " height mismatch")
+        require(bson_number(doc["block"]["network"], "$numberInt", 255) == net,
+                label + " network mismatch")
+        require(bson_hash(doc["meta"]["hash"]) == expected_hash, label + " hash mismatch")
+
+    record = data["finalizedRecord"]["block"]
+    require(bson_number(record["height"], "$numberLong", 2**63 - 1) == height,
+            "finalized record height mismatch")
+    require(bson_number(record["finalizationEpoch"], "$numberInt", 2**31 - 1) == epoch,
+            "finalized record epoch mismatch")
+    require(bson_number(record["finalizationPoint"], "$numberInt", 2**31 - 1) == point,
+            "finalized record point mismatch")
+    require(bson_hash(record["hash"]) == final_hash, "finalized record hash mismatch")
+
+    print(json.dumps({
+        "networkIdentifier": net,
+        "generationHashSeedMatch": True,
+        "nemesisBlockMatch": True,
+        "finalizedHeight": str(height),
+        "finalizationEpoch": epoch,
+        "finalizationPoint": point,
+        "restFinalizedHashMatch": True,
+        "mongoFinalizedBlockMatch": True,
+        "mongoFinalizedRecordMatch": True,
+        "hashLengthBytes": 32,
+        "result": "pass"
+    }, indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, IndexError, OSError, subprocess.SubprocessError) as exc:
+        # Do not expose raw documents, subprocess output, or connection details.
+        if type(exc) is ValueError and len(exc.args) == 1 and isinstance(exc.args[0], str) and re.fullmatch(r"[A-Za-z0-9 ()/,_-]{1,100}", exc.args[0]):
+            print(json.dumps({"result": "fail", "reason": exc.args[0]}))
+        else:
+            print(json.dumps({"result": "fail", "reason": type(exc).__name__}))
+        raise SystemExit(1)
