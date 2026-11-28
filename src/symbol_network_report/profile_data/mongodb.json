@@ -1,6 +1,6 @@
 {
   "profile_id": "mongodb-catapult-1.0.3.11-mongo7",
-  "profile_version": "1",
+  "profile_version": "2",
   "source": "mongodb",
   "supported_versions": [
     "catapult:1.0.3.11",
@@ -263,6 +263,19 @@
         "block.hash": {
           "type": "bson_binary",
           "constraint": "generic subtype 0; 32 bytes",
+          "handling": "normalized"
+        }
+      },
+      "optional_fields": {},
+      "conditional_fields": []
+    },
+    "server_version": {
+      "status": "implemented",
+      "description": "fixed buildInfo metadata read; server_version",
+      "required_fields": {
+        "version": {
+          "type": "json_string",
+          "constraint": "three dotted decimal numbers; compared with supported_versions",
           "handling": "normalized"
         }
       },

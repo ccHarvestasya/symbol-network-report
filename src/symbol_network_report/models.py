@@ -88,6 +88,12 @@ class RestNodeIdentity:
 
 
 @dataclass(frozen=True, slots=True)
+class NodeHealth:
+    api_up: bool
+    database_up: bool
+
+
+@dataclass(frozen=True, slots=True)
 class BlockIdentity:
     height: int
     network_identifier: int

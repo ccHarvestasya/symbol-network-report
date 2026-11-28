@@ -5,7 +5,13 @@ from unittest.mock import Mock
 
 import pytest
 from bson import Int64
-from pymongo.errors import OperationFailure
+from pymongo.errors import (
+    AutoReconnect,
+    CursorNotFound,
+    ExecutionTimeout,
+    OperationFailure,
+    ServerSelectionTimeoutError,
+)
 
 from symbol_network_report.config import ConfigError, MongoConfig, NetworkConfig, RestConfig
 from symbol_network_report.models import TESTNET
@@ -205,3 +211,43 @@ def test_unapproved_factory_never_constructs_client(monkeypatch: pytest.MonkeyPa
     ):
         pytest.fail("unexpected reader")
     factory.assert_not_called()
+
+
+def test_server_version(database) -> None:
+    wrapper, db, _ = database
+    db.command.return_value = {"version": "7.0.45", "other": "ignored"}
+    assert _MongoReader(wrapper, TESTNET).server_version() == "7.0.45"
+    assert set(db.command.call_args.args[0]) == {"buildInfo", "maxTimeMS"}
+    for bad in ({}, {"version": 7}, {"version": "7.0"}):
+        db.command.return_value = bad
+        with pytest.raises(MongoReadError, match="version"):
+            _MongoReader(wrapper, TESTNET).server_version()
+
+
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [
+        (AutoReconnect("x"), "unavailable"),
+        (ServerSelectionTimeoutError("x"), "unavailable"),
+        (ExecutionTimeout("x", 50), "unavailable"),
+        (CursorNotFound("x", 43), "unavailable"),
+        (OperationFailure("x", 13), "invalid"),
+        (OperationFailure("x", 18), "invalid"),
+        (OperationFailure("x"), "invalid"),
+    ],
+)
+def test_failure_classification(database, error: Exception, kind: str) -> None:
+    wrapper, db, _ = database
+    db.command.side_effect = error
+    with pytest.raises(MongoReadError) as exc:
+        _MongoReader(wrapper, TESTNET).block_identity(2)
+    assert exc.value.kind == kind
+
+
+def test_missing_and_ambiguous_are_distinct(database) -> None:
+    wrapper, _, collection = database
+    for rows, kind in (([], "missing"), ([identity(), identity()], "invalid")):
+        collection.find.return_value = nullcontext(iter(rows))
+        with pytest.raises(MongoReadError) as exc:
+            _MongoReader(wrapper, TESTNET).block_identity(2)
+        assert exc.value.kind == kind

@@ -9,6 +9,7 @@ from symbol_network_report.models import (
     FeeMultiplierObservation,
     FinalizationRecord,
     NetworkProperties,
+    NodeHealth,
     RestBlockIdentity,
     RestNodeIdentity,
 )
@@ -91,6 +92,26 @@ def normalize_node_info(raw: object, *, expected_network: int) -> RestNodeIdenti
         _hash(doc.get("networkGenerationHashSeed")),
         _integer(doc.get("version"), _U32),
     )
+
+
+def normalize_server_version(raw: object) -> str:
+    version = _object(_object(raw).get("serverInfo")).get("restVersion")
+    if type(version) is not str or not re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}", version):
+        raise RestNormalizationError("invalid REST version")
+    return version
+
+
+def normalize_health(raw: object) -> NodeHealth:
+    status = _object(_object(raw).get("status"))
+    values = (status.get("apiNode"), status.get("db"))
+    if any(value not in ("up", "down") for value in values):
+        raise RestNormalizationError("invalid REST health")
+    return NodeHealth(values[0] == "up", values[1] == "up")
+
+
+def catapult_version(value: int) -> str:
+    """Four-byte node version as reported by node/info, for example 1.0.3.11."""
+    return ".".join(str(byte) for byte in _integer(value, _U32).to_bytes(4, "big"))
 
 
 def normalize_block_identity(

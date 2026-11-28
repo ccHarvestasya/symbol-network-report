@@ -16,6 +16,7 @@ from symbol_network_report.models import (
     ChainInfo,
     FeeMultiplierObservation,
     NetworkProperties,
+    NodeHealth,
     NodeSnapshot,
     RestBlockIdentity,
     RestNodeIdentity,
@@ -26,23 +27,37 @@ from symbol_network_report.rest_normalization import (
     normalize_block_identity,
     normalize_chain_info,
     normalize_fee_multipliers,
+    normalize_health,
     normalize_network_properties,
     normalize_node_info,
+    normalize_server_version,
 )
 
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _RESPONSE_BUDGET_SECONDS = 30
 _MAX_HEIGHT = (1 << 63) - 1
 
-type FailureKind = Literal["unavailable", "invalid"]
+type FailureKind = Literal["unavailable", "missing", "invalid"]
+
+_TRANSIENT_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 
 
 class HttpReadError(RuntimeError):
     """Sanitized acquisition failure; never contains raw response or URL."""
 
-    def __init__(self, kind: FailureKind, reason: str) -> None:
+    def __init__(self, kind: FailureKind, reason: str, retry_after: int | None = None) -> None:
         super().__init__(reason)
         self.kind = kind
+        self.retry_after = retry_after
+
+
+def _status_error(response: httpx.Response) -> HttpReadError:
+    status = response.status_code
+    if status in _TRANSIENT_STATUS:
+        delay = response.headers.get("retry-after", "")
+        seconds = int(delay) if delay.isascii() and delay.isdecimal() and len(delay) < 7 else None
+        return HttpReadError("unavailable", "unexpected HTTP status", seconds)
+    return HttpReadError("missing" if status == 404 else "invalid", "unexpected HTTP status")
 
 
 def _network(config: NetworkConfig) -> int:
@@ -103,8 +118,7 @@ class _JsonReader:
                 "GET", self._origin + path, params=params, follow_redirects=False
             ) as response:
                 if response.status_code != 200:
-                    kind = "invalid" if 300 <= response.status_code < 400 else "unavailable"
-                    raise HttpReadError(kind, "unexpected HTTP status")
+                    raise _status_error(response)
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise HttpReadError("invalid", "unsupported content encoding")
                 media = response.headers.get("content-type", "").split(";", 1)[0].strip()
@@ -161,6 +175,12 @@ class _RestReader:
         return normalize_network_properties(
             self._reader._get("/network/properties"), expected_network=self._network
         )
+
+    def server_version(self) -> str:
+        return normalize_server_version(self._reader._get("/node/server"))
+
+    def health(self) -> NodeHealth:
+        return normalize_health(self._reader._get("/node/health"))
 
     def fee_multipliers(self) -> FeeMultiplierObservation:
         return normalize_fee_multipliers(self._reader._get("/network/fees/transaction"))

@@ -1,0 +1,23 @@
+# 管理者が確認した証拠の記入例。実値はGit外の0600ファイルに置き、共有・コミットしない。
+# この例はすべての確認がfalseで、期間も無効なため実行許可として読み込まれない。
+evidence_version = 1
+
+[networks.testnet]
+independent_seed = "0000000000000000000000000000000000000000000000000000000000000000"
+seed_reference = "example-seed-source"
+epoch_adjustment_seconds = 0
+catapult_version = "0.0.0.0"
+mongodb_version = "0.0.0"
+rest_version = "0.0.0"
+catapult_image_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+mongodb_image_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+rest_image_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+mongo_auth = "none"          # none または read_only（設定ファイルと一致させる）
+deployment = "same_host"     # same_host または remote
+sync_monitoring_confirmed = false
+resource_baseline_confirmed = false
+read_approved = false
+approval_reference = "example-approval"
+approved_at = 2000-01-01T00:00:00Z
+expires_at = 2000-01-02T00:00:00Z
+max_heights_per_run = 20

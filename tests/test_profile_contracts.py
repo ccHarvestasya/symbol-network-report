@@ -68,7 +68,7 @@ def test_fixed_source_names_only() -> None:
         load_profile_document("../schema")
 
 
-def test_required_condition_and_deferred_operation() -> None:
+def test_required_condition_and_operation_status() -> None:
     mongo = load_profile_document("mongodb")
     transactions = mongo["operations"]["transactions"]
     assert "_id" in transactions["required_fields"]
@@ -81,7 +81,13 @@ def test_required_condition_and_deferred_operation() -> None:
     assert "transaction.maxFee" in embedded["forbidden_fields"]
     assert embedded["required_fields"]["meta.aggregateId"]["type"] == "bson_object_id"
     rest = load_profile_document("symbol-rest")
-    assert rest["operations"]["node_server"]["status"] == "deferred"
+    for name, field in (
+        ("node_server", "serverInfo.restVersion"),
+        ("node_health", "status.apiNode"),
+    ):
+        assert rest["operations"][name]["status"] == "implemented"
+        assert field in rest["operations"][name]["required_fields"]
+    assert "version" in mongo["operations"]["server_version"]["required_fields"]
     watch = load_profile_document("nodewatch")
     fields = watch["operations"]["node_list"]["optional_fields"]
     assert fields["roles"]["handling"] == "normalized"

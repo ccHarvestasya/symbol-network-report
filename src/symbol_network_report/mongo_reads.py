@@ -1,13 +1,15 @@
 """Fixed MongoDB read boundary; no live factory until profiles are approved."""
 
 import os
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Literal
 
 from bson import BSON, Int64
 from bson.errors import BSONError
 from pymongo import MongoClient, timeout
-from pymongo.errors import PyMongoError
+from pymongo.errors import ConnectionFailure, OperationFailure, PyMongoError
 
 from symbol_network_report.config import MongoConfig, NetworkConfig, _mongo
 from symbol_network_report.models import (
@@ -80,14 +82,34 @@ _FINAL_FIELDS = (
     "block.finalizationPoint",
     "block.hash",
 )
+_VERSION = re.compile(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2}")
 _HEIGHT_INDEX = (("block.height", -1),)
 _TIMESTAMP_INDEX = (("block.timestamp", -1),)
 _TX_INDEX = (("meta.height", -1),)
 _ROUND_INDEX = (("block.finalizationEpoch", -1), ("block.finalizationPoint", -1))
 
 
+type FailureKind = Literal["unavailable", "missing", "limit", "invalid"]
+
+
 class MongoReadError(RuntimeError):
     """Sanitized read failure, without connection or document values."""
+
+    def __init__(self, reason: str, kind: FailureKind = "invalid") -> None:
+        super().__init__(reason)
+        self.kind = kind
+
+
+# Transient server conditions only; authorization and command errors are not retried.
+_TRANSIENT_CODES = frozenset({43, 50, 91, 189, 262, 11600, 11602, 13435, 13436})
+
+
+def _failure_kind(error: PyMongoError) -> FailureKind:
+    if isinstance(error, ConnectionFailure) or error.timeout:
+        return "unavailable"
+    if isinstance(error, OperationFailure) and error.code in _TRANSIENT_CODES:
+        return "unavailable"
+    return "invalid"
 
 
 def _height(value: object) -> Int64:
@@ -242,11 +264,25 @@ class _MongoReader:
                     for row in cursor:
                         byte_count += len(BSON.encode(row))
                         if len(rows) >= limit or byte_count > _MAX_BSON_BYTES:
-                            raise MongoReadError("MongoDB read limit exceeded")
+                            raise MongoReadError("MongoDB read limit exceeded", "limit")
                         rows.append(row)
-        except PyMongoError, BSONError:
+        except PyMongoError as error:
+            raise MongoReadError("MongoDB read failed", _failure_kind(error)) from None
+        except BSONError:
             raise MongoReadError("MongoDB read failed") from None
         return rows
+
+    def server_version(self) -> str:
+        """Fixed metadata read; compared with the approved profile versions."""
+        try:
+            with timeout(_TIMEOUT_MS / 1000):
+                result = self._database.command({"buildInfo": 1, "maxTimeMS": _TIMEOUT_MS})
+        except PyMongoError as error:
+            raise MongoReadError("MongoDB read failed", _failure_kind(error)) from None
+        version = result.get("version") if type(result) is dict else None
+        if type(version) is not str or not _VERSION.fullmatch(version):
+            raise MongoReadError("invalid server version")
+        return version
 
     def block_identity(self, height: int) -> BlockIdentity:
         requested = _height(height)
@@ -254,7 +290,8 @@ class _MongoReader:
             "blocks", {"block.height": requested}, _IDENTITY_FIELDS, _HEIGHT_INDEX, limit=2
         )
         if len(rows) != 1:
-            raise MongoReadError("block identity missing or ambiguous")
+            kind = "invalid" if rows else "missing"
+            raise MongoReadError("block identity missing or ambiguous", kind)
         block = _mapping(rows[0].get("block"))
         meta = _mapping(rows[0].get("meta"))
         actual = _nonnegative(block.get("height"), 64, "height", positive=True)
@@ -296,7 +333,7 @@ class _MongoReader:
             direction="backward",
         )
         if len(rows) > _MAX_TX_ROWS:
-            raise MongoReadError("transaction row limit exceeded")
+            raise MongoReadError("transaction row limit exceeded", "limit")
         top, embedded = normalize_transactions(rows, expected_network=self._network)
         if any(not low <= row.height <= high for row in (*top, *embedded)):
             raise MongoReadError("transaction outside requested range")
@@ -311,7 +348,8 @@ class _MongoReader:
             limit=2,
         )
         if len(rows) != 1:
-            raise MongoReadError("finalization round missing or ambiguous")
+            kind = "invalid" if rows else "missing"
+            raise MongoReadError("finalization round missing or ambiguous", kind)
         record = normalize_finalization(rows[0])
         if (record.epoch, record.point) != (epoch, point):
             raise MongoReadError("finalization round mismatch")

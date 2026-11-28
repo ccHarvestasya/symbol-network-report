@@ -2,14 +2,17 @@
 
 import pytest
 
-from symbol_network_report.models import TESTNET
+from symbol_network_report.models import TESTNET, NodeHealth
 from symbol_network_report.rest_normalization import (
     RestNormalizationError,
+    catapult_version,
     normalize_block_identity,
     normalize_chain_info,
     normalize_fee_multipliers,
+    normalize_health,
     normalize_network_properties,
     normalize_node_info,
+    normalize_server_version,
 )
 
 HASH = "ab" * 32
@@ -119,3 +122,21 @@ def test_fee_minimum_and_lowest_differ() -> None:
     )
     assert result.lowest == 0
     assert result.minimum == 100
+
+
+def test_server_version_and_health() -> None:
+    assert normalize_server_version({"serverInfo": {"restVersion": "2.5.2"}}) == "2.5.2"
+    for bad in ({}, {"serverInfo": {"restVersion": 2}}, {"serverInfo": {"restVersion": "2.5.2-x"}}):
+        with pytest.raises(RestNormalizationError):
+            normalize_server_version(bad)
+    assert normalize_health({"status": {"apiNode": "up", "db": "down"}}) == NodeHealth(True, False)
+    for bad in ({}, {"status": {"apiNode": "up"}}, {"status": {"apiNode": True, "db": "up"}}):
+        with pytest.raises(RestNormalizationError):
+            normalize_health(bad)
+
+
+def test_catapult_version_encoding() -> None:
+    assert catapult_version(16_777_995) == "1.0.3.11"
+    for bad in (True, -1, 1 << 32, "1.0.3.11"):
+        with pytest.raises(RestNormalizationError):
+            catapult_version(bad)

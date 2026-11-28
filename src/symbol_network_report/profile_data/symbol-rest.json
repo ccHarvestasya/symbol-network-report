@@ -1,6 +1,6 @@
 {
   "profile_id": "symbol-rest-2.5.2",
-  "profile_version": "1",
+  "profile_version": "2",
   "source": "symbol-rest",
   "supported_versions": [
     "rest:2.5.2"
@@ -58,7 +58,7 @@
         },
         "version": {
           "type": "json_integer",
-          "constraint": "uint32; version support gate deferred",
+          "constraint": "uint32; four-byte version compared with approved versions",
           "handling": "normalized"
         }
       },
@@ -240,16 +240,33 @@
       "conditional_fields": []
     },
     "node_server": {
-      "status": "deferred",
-      "description": "GET /node/server; version observation pending",
-      "required_fields": {},
+      "status": "implemented",
+      "description": "GET /node/server; normalize_server_version",
+      "required_fields": {
+        "serverInfo.restVersion": {
+          "type": "json_string",
+          "constraint": "three dotted decimal numbers; compared with supported_versions",
+          "handling": "normalized"
+        }
+      },
       "optional_fields": {},
       "conditional_fields": []
     },
     "node_health": {
-      "status": "deferred",
-      "description": "GET /node/health; health observation pending",
-      "required_fields": {},
+      "status": "implemented",
+      "description": "GET /node/health; normalize_health",
+      "required_fields": {
+        "status.apiNode": {
+          "type": "json_string",
+          "constraint": "up or down",
+          "handling": "normalized"
+        },
+        "status.db": {
+          "type": "json_string",
+          "constraint": "up or down",
+          "handling": "normalized"
+        }
+      },
       "optional_fields": {},
       "conditional_fields": []
     }

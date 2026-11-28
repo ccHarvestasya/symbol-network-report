@@ -161,3 +161,26 @@ def test_rest_origin_validation() -> None:
         _rest_origin(config(host="example.invalid"))
     with pytest.raises(ConfigError):
         _rest_origin(config(host="127.0.0.1/?secret"))
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "kind", "retry_after"),
+    [
+        (429, {"retry-after": "7"}, "unavailable", 7),
+        (503, {"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}, "unavailable", None),
+        (503, {"retry-after": "9999999999"}, "unavailable", None),
+        (404, {}, "missing", None),
+        (400, {}, "invalid", None),
+        (401, {}, "invalid", None),
+    ],
+)
+def test_status_classification(
+    status: int, headers: dict, kind: str, retry_after: int | None
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, headers=headers, json={})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(HttpReadError) as exc:
+            _RestReader(_JsonReader(client, ORIGIN), TESTNET).chain_info()
+    assert (exc.value.kind, exc.value.retry_after) == (kind, retry_after)
