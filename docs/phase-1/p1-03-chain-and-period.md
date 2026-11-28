@@ -1,6 +1,6 @@
 # P1-03 — Chain ID・世代・期間・確定境界
 
-- 状態: 着手、実行許可なし
+- 状態: A実装済み、固定環境試験待ち、実行許可なし
 - 正本: [基本設計](../basic-design.md) 1-4、3-5、3-8〜3-11、5-3、5-7、10-2
 - 根拠: [P0-03](../phase-0/p0-03-rest-chain-identity.md)、[P0-05](../phase-0/p0-05-period-finalization.md)、[P0-08](../phase-0/p0-08-integration-review.md)、[P1-02](p1-02-models-and-profiles.md)
 
@@ -14,3 +14,14 @@
 初期は純粋関数と合成証拠で検証する。本番接続はまだ許可しない。Chain IDはSHA-256(network byte || seed 32 bytes || nemesis hash 32 bytes)、FingerprintはSHA-256(chain ID 32 bytes || height 8-byte unsigned BE || block hash 32 bytes)。世代番号は表示用。新規世代登録・切替は管理者明示承認のみ。現在のREST設定は歴史的適用を証明しない。Height減少だけでリセット認定しない。
 
 確定不足・再同期・観測不足は延期候補、識別/保存済み確定Hash矛盾・未知版・不正型は停止候補。詳細は各実装時に定義する。P1-04のチャンク検証とP1-05の原子的保存を省略しない。
+
+
+## A. チェーン識別と確定アンカー（2026-11-29）
+
+`chain_identity.py` に純粋な照合関数とfrozen/slotsの証拠・観測・アンカー型を追加する。Chain ID/FingerprintはP0-03で決定したバイト列に従う。内部digestはbytes32、文字列表現は小文字hex。対応networkは104/152のみ。HeightはMongo索引との互換のため正のsigned int64範囲（Fingerprintの符号化自体はunsigned BE）。bool/文字列/不正ハッシュ長は拒否する。確定roundはuint32、実MongoDBでの検索可能範囲は既存制約を維持。観測時刻はUTCであり確定時刻ではない。
+
+識別はnode/infoとnetwork/propertiesのnetwork/Seed、両取得元のHeight1/hashを比較する。独立Seedが供給された場合も照合し、不一致はblocked。独立Seed未提供時はindependent_seed_matched=falseの候補観測のみ返す。Dの実行ゲートで必須とする。実際の設定ファイルからの取得・根拠の信頼・対応版検証はD以降。MongoDBのgenerationHashをSeedとして扱わない。
+
+確定はchain/infoの固定Height/epoch/point/hash、両取得元の同一Heightブロック、MongoDB確定roundを照合する。欠損はdeferred、ネットワーク・Height・hash・roundの矛盾はblocked。取得済み矛盾が判明している場合は欠損より優先する（chain/info自体がない場合は比較不可）。登録済み識別の相違と旧確定アンカーのhash相違はblocked。旧アンカーは両取得元で確認する。確定Height後退・旧アンカー欠損はdeferredとし、別世代登録や保存済み進捗の巻戻しを行わない。照合成功は取得元間の限定的な整合性であって暗号学的証明でも実行許可でもない。
+
+固定digest試験ベクトル、型境界、Seed/ネットワーク/Nemesis/確定round不一致、欠損、genesis、旧アンカーを合成試験で確認する。固定環境は未実行。Bで登録承認と世代管理、Cで期間解決、Dで証拠取得順序/版・独立Seed・統合ゲート、最終再確認を実装する。観測型の直接生成は許可証ではない。現時点でCLI/永続状態/実機接続・プロファイル変更なし。
