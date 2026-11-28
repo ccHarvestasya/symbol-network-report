@@ -1,6 +1,6 @@
 # P0-04 — ブロック・Tx・プロトコル照合
 
-- 状態: Testnet主要限定調査完了 / Mainnet通常・Standalone・Importance照合合格、Aggregate・Padding確認待ち
+- 状態: Testnet主要限定調査完了 / Mainnet通常・Standalone・Importance・Complete・Padding照合合格 / Bonded・Cosignature実例待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-2、3-6〜3-9、10-1
 - 前段: [P0-03](p0-03-rest-chain-identity.md) Testnetの初回チェーン照合成功
 
@@ -187,3 +187,24 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 全サンプルのcandidateChecksPass、blockSizeMatch、topLevelCountMatch、totalCountMatch、feeMatch、importanceFieldsMatch、genericBinarySubtypeMatch、topLevelIndexZeroBasedContiguous、embeddedIndexZeroBasedContiguousはtrue。既存クエリ計画ガードを通過。Importanceの4フィールドと通常ブロックでの欠如を検証。単独Txのサイズ197 bytesは8の倍数ではなく、末尾にpaddingを加えない式の実例。今回の実手数料19700は最小単位。空ブロックはメタ件数と照合済み。Embedded・Aggregate・Cosignatureは今回0件であり、空集合のindex検査等を実例の検証と混同しない。
 
 次は既存の --aggregate-samples と --padding-sample を明示Mainnet・同じ固定確定上限5991920以下の候補探索で順次実行する。最新側30/100 Tx文書、最大2/1所属Height、各範囲Tx1000文書上限。未出現はcoverage_incompleteとして記録し、自動拡大しない。両Aggregate種別の実例が不足した場合は、既存索引で負荷を限定可能な追加探索のみ検討する。Mainnetの初回実行は合格したが追加モードは未実機検証。容量上限の過去設定・全値域・全履歴・性能保証は未確認。基本設計・調査コード変更なし。
+
+## 13. Mainnet Aggregate Complete・非ゼロTx間Padding実測（2026-11-28）
+
+運用者提供結果。両モードの確定上限5991944。Aggregateモードは5991795のComplete(16705)を確認、S/A/E=0/1/4、T/O/V=1/4/5、cosignatureCount=0、aggregateParentsWithoutEmbedded=0。メタ件数1/5、ヘッダ376、トップレベルTxサイズ648、Padding0、計算/実測サイズ1024/1024、計算/実測手数料66744/66744（最小単位）。candidateChecksPass=true、index連続性・親子関係・全照合合格。aggregateTypeCoverage=[16705]、embeddedSampleCount=4。Bondedは30文書の候補に現れずresult=coverage_incompleteであり、不整合ではない。
+
+Paddingモードは5991789でS/A/E=2/0/0、T/O/V=2/2/2、ヘッダ376、Txサイズ合計322、Padding7、計算/実測サイズ705/705、計算/実測手数料19642/19642。全照合・index連続性合格、nonzeroInterTxPaddingCovered=true、result=pass。12節と合わせ14の異なる対象Heightで照合成功。Importance未出現のモード結果は既確認のImportance合格を取り消さない。
+
+両ネットワークでサイズ式、末尾paddingなし、非ゼロTx間padding、Complete親子計数・手数料照合の実例が揃った。MainnetのBondedとCosignature非空配列は未確認。共通ロジック候補を維持し、全履歴・全版・値域・設定適用履歴・高負荷性能は保証しない。
+
+## 14. Mainnet Bonded限定探索
+
+コミット `47a71010a0676c21a91c79bcc24be4099f5fc738` で --bonded-sample を追加。Mainnet明示指定限定。既存transaction.type_1の等値16961、順序指定なし、最大30文書、固定投影（Height/aggregateId/type/Cosignature件数）、queryPlannerガード、maxTimeMS 5000msを使用する。Heightの追加ソートや広範囲探索はしない。取得した最大30候補からクライアント側で親文書かつHeight2〜既測確定上限5991920のものに限定し、可能ならCosignature非空候補を1件選択する。選択順は最新順を保証しない。対象1 Heightと直前参照、Tx1000文書上限で既存照合。Bonded・Embedded実例および親に子が存在することを要求する。Cosignature非空は独立した観測事項。候補なしはcoverage_incompleteで終了し、再探索・範囲拡大しない。索引不適合時は停止。初回実機未検証。
+
+```bash
+git pull --ff-only
+timeout 200s python3 tools/phase0/inspect_block_tx.py \
+    --network mainnet --rest-port 53000 --mongo-port 27017 \
+    --bonded-sample
+```
+
+基本設計変更なし。歴史的な古いサンプルが選ばれ得るため現在のネットワーク設定の適用を仮定しない。
