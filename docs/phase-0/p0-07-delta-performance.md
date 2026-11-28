@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet基準負荷確認待ち
+- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet基準負荷確認済み / 100 Height限定測定待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -375,3 +375,32 @@ done
 ```
 
 既存監視で両ネットワークの同期状態を運用者が確認する。4節の暫定ガードを共通ホストと両DBに適用し、異常時は拡大を見送る。基準結果確認後、既存 --height-range 5991741 5991840（100 Height、既確認のStandalone、Complete、Padding、Importanceを含む）を最初の測定候補とする。実確定上限の再確認と既存のTx1000文書上限を維持し、負荷に応じて順次10/30分相当・500/2000 Height候補・分割・実確定差分へ進む。500/2000等の固定モードは現時点でTestnet専用のため、後段でMainnetの範囲を明示して対応させる。未確認の性能を保証せず、全週・全履歴取得なし。基本設計・調査コード変更なし。
+
+## 22. Mainnet P0-07-1 基準負荷の実測・100 Height開始条件（2026-11-28）
+
+運用者提供結果。共通ホストRAM23 GiB、used13 GiB、free9.4 GiB、buff/cache1.4 GiB、available10 GiB、swapなし。load average 0.52/0.47/0.46。vmstat初行を除く5サンプルはidle96%、wa0%、steal0%。データFSは1.2 TiB級、579G使用、550G空き、52%使用。
+
+| コンポーネント | CPU | メモリ使用/上限表示 | 累積BlockIO read/write |
+|---|---:|---|---|
+| Mainnet DB | 0.63% | 4.477/7 GiB | 191/26.9 GB |
+| Mainnet Client | 5.16% | 1.308/23.46 GiB | 146/155 GB |
+| Mainnet Broker | 0.31% | 177.6 MiB/23.46 GiB | 23.8/190 MB |
+| Mainnet REST | 0.19% | 102.6 MiB/23.46 GiB | 70.9/34.6 MB |
+| Testnet DB | 1.37% | 4.777/7 GiB | 165/20.8 GB |
+| Testnet Client | 5.76% | 568.4 MiB/23.46 GiB | 43.3/53.5 GB |
+| Testnet Broker | 0.36% | 24.92 MiB/23.46 GiB | 230/291 MB |
+| Testnet REST | 0.15% | 109.6 MiB/23.46 GiB | 182/75.4 MB |
+
+DB上限表示比はMainnet約64.0%、Testnet約68.2%。両RESTともapiNode/db up。Mainnet height5991989/finalized5991964（差25）、Testnet3931274/3931248（差26）。以前の観測から両チェーンが進行。短時間観測の資源・healthは4節の暫定ガード内。既存監視での再同期・先端との同期差は独立確認していない。運用者が両ネットワークの同期・健康正常を確認する条件で100 Heightへ進む。BlockIOは丸め済み累積値。
+
+### Mainnet P0-07-2
+
+既存の明示Mainnet対応 --height-range を使用。対象5991741〜5991840の100 Heightと直前参照5991740。P0-04で照合済みの5991789（非ゼロPadding）、5991795（Complete/Embedded）、5991799（Standalone）、5991840（Importance）を含む。Bondedが含まれるとは仮定しない。確定上限を再確認し、既存索引・queryPlannerガード、5秒maxTimeMS、単一バッチ、Tx1000文書上限、有限プロセスを維持。取得プロセス時間・クエリ計測・EJSON量・RSS・各プロトコル照合を記録する。Mainnetの100 Heightモード実機未検証。
+
+```bash
+timeout 200s python3 tools/phase0/inspect_block_tx.py \
+    --network mainnet --rest-port 53000 --mongo-port 27017 \
+    --height-range 5991741 5991840
+```
+
+測定直後に21節の両ネットワーク基準負荷・REST確認を再実施する。短時間サンプルは取得中ピークを証明しない。両ネットワークの健康・同期・資源悪化、件数上限、検証不一致、タイムアウト、想定外計画で停止し、自動拡大しない。100 Height結果と直後状態を確認してから10/30分相当へ移る。基本設計・調査コード変更なし。
