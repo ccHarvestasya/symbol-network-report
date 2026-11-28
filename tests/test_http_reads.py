@@ -134,18 +134,23 @@ def test_disabled_and_unapproved_factories(monkeypatch: pytest.MonkeyPatch) -> N
         pytest.fail("HTTP client must not be constructed")
 
     monkeypatch.setattr("symbol_network_report.http_reads._client", fail)
-    with pytest.raises(HttpReadError, match="disabled"), open_rest(
-        config(enabled=False), profile_id="symbol-rest-2.5.2", versions=("rest:2.5.2",)
+    with (
+        pytest.raises(HttpReadError, match="disabled"),
+        open_rest(config(enabled=False), profile_id="symbol-rest-2.5.2", versions=("rest:2.5.2",)),
     ):
         pytest.fail("unexpected reader")
-    with pytest.raises(ProfileError), open_rest(
-        config(), profile_id="symbol-rest-2.5.2", versions=("rest:2.5.2",)
+    with (
+        pytest.raises(ProfileError),
+        open_rest(config(), profile_id="symbol-rest-2.5.2", versions=("rest:2.5.2",)),
     ):
         pytest.fail("unexpected reader")
-    with pytest.raises(ProfileError), open_nodewatch(
-        config(),
-        profile_id="nodewatch-openapi-1.0.0-observed",
-        versions=("openapi:3.0.3", "api:1.0.0"),
+    with (
+        pytest.raises(ProfileError),
+        open_nodewatch(
+            config(),
+            profile_id="nodewatch-openapi-1.0.0-observed",
+            versions=("openapi:3.0.3", "api:1.0.0"),
+        ),
     ):
         pytest.fail("unexpected reader")
 
