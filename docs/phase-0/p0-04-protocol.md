@@ -1,6 +1,6 @@
 # P0-04 — ブロック・Tx・プロトコル照合
 
-- 状態: Testnet空/単独/Aggregate/Embeddedの限定照合成功・対応版候補ソース確認済み / 値域・サイズ等追加検証待ち
+- 状態: Testnetの代表構造・サイズ・BSON subtype照合成功 / 非ゼロPadding・稼働ビルド由来確認待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-2、3-6〜3-9、10-1
 - 前段: [P0-03](p0-03-rest-chain-identity.md) Testnetの初回チェーン照合成功
 
@@ -104,3 +104,37 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py --rest-port 63000 --mongo-
 ```
 
 改訂ツールは実機未検証。別途、既存ノードの稼働イメージ・バイナリの版/ビルド由来を運用者確認する。基本設計は変更しない。
+
+## 8. P0-04-3 Testnet実機結果（2026-11-28）
+
+通常モード・Aggregateモードともにresult=pass。確定上限3930888。前段の13対象ブロック（参照用の直前ブロックを除く）に対して全件blockSizeMatch、importanceFieldsMatch、genericBinarySubtypeMatch、件数および手数料照合がtrue。
+
+| サンプル | 件数 | ヘッダ bytes | トップレベルTxサイズ合計 bytes | 実測/計算ブロックサイズ bytes |
+|---|---:|---:|---:|---|
+| 通常空 3930471〜3930479 | 9 | 376 | 0 | 376/376 |
+| Importance空 3930480 | 1 | 424 | 0 | 424/424 |
+| 単独 3930224 | 1 | 376 | 217 | 593/593 |
+| Complete 3926457 | 1 | 376 | 432 | 808/808 |
+| Bonded 3926542 | 1 | 376 | 352 | 728/728 |
+
+すべてのinterTxPaddingBytesは0。単独Txの217 bytesは8の倍数ではないため、末尾にpaddingを付加しない挙動の実例となる。複数トップレベルTx間の非ゼロpaddingは未確認。Importance固有4項目の存在・型・非負値・Hash長と通常ブロックの欠如、取得バイナリのsubtype 00・長さは限定サンプルで確認済み。意味上の全値域・負値復元・過去設定・全履歴での保証は未完了。
+
+ブロック/トップレベルTxサイズ、タイプ別手数料、Importance固有情報の取得・算出はTestnetで実装可能と判断する。ただし正式採否はMainnet・対象版・性能・必要設定の検証と合わせてP0-08で記録する。容量使用率は設定適用履歴等が未確認のため引き続き条件付き。基本設計は変更しない。
+
+## 9. P0-04-4 非ゼロTx間Paddingと稼働ビルド由来
+
+コミット `13c2c4fee8ec3a224a05e86b08763f97a4cf6c20` の追加モードで、以前の確定Height以下の最新側100 Tx文書を既存meta.height索引で取得し、親文書のHeight/index/sizeをクライアント側で整理する。複数トップレベルTxが観測され、最終観測Txより前に8の倍数でないsizeがあるHeightを最大1件選ぶ。対象Heightの全Tx候補と直前ブロックを既存制約で取得し、同一の構造・件数・手数料・サイズ照合を行う。トップレベル2件以上、index連続、非ゼロpadding実例が得られなければcoverage_incomplete。検索は100文書までとし、自動拡大しない。limitにより適切な候補が見つからない可能性を許容し、該当ブロックが存在しないとは断定しない。改訂版は実機未検証。
+
+```bash
+git pull --ff-only
+timeout 200s python3 tools/phase0/inspect_block_tx.py \
+    --rest-port 63000 --mongo-container testnet-db-1 --padding-sample
+```
+
+稼働ビルド由来の初回確認は運用者が既存Docker権限でコンテナ名とイメージ参照だけを確認する。
+
+```bash
+docker ps --filter name=testnet --format '{{.Names}}\t{{.Image}}'
+```
+
+公開記録ではホスト/コンテナ名等を除外し、Catapult API/peerのイメージ版・必要に応じイメージdigest・公開ビルド根拠を確認する。タグ名だけでソースコミットの一致を保証しない。調査でコンテナを再起動したりイメージをpullしたりしない。P0-05で日時境界/確定履歴/設定適用根拠へ進む。符号境界の復元はソース確認済みフィールドに対する合成試験で行う（Phase 1実装時の受入条件として残す）。Mainnet・負荷検証も未完了。
