@@ -1,6 +1,6 @@
 # P0-04 — ブロック・Tx・プロトコル照合
 
-- 状態: Testnetの主要限定実機検証成功 / 版タグ一致確認 / P0-05へ移行可能（残検証あり）
+- 状態: Testnet主要限定調査完了 / Mainnet限定プロトコル調査開始
 - 基本設計: [basic-design.md](../basic-design.md) 3-2、3-6〜3-9、10-1
 - 前段: [P0-03](p0-03-rest-chain-identity.md) Testnetの初回チェーン照合成功
 
@@ -159,3 +159,17 @@ nonzeroInterTxPaddingCovered=true、result=pass。過去の13対象ブロック�
 運用者提供のDocker一覧ではCatapult client/brokerが `symbolplatform/symbol-server:gcc-1.0.3.11`、RESTが `symbolplatform/symbol-rest:2.5.2`、MongoDBが `mongo:7.0.45`。REST nodeVersionの版候補および調査した公開ソースrefとCatapultの版タグが一致した。digest/ビルドコミットの完全一致、公式イメージの来歴、過去Heightの実行版は未確認。版タグと実機結果を対応プロファイルの根拠とし、ビルドの暗号学的証明と区別する。
 
 TestnetのP0-04主要限定実機調査を完了としP0-05へ移行する。全値域・符号境界の合成試験、未確認Txタイプ/版差、設定適用履歴、Mainnet、性能、Report本体の実装試験、必要に応じたビルド由来の精査は残す。正式対応プロファイルと条件付き指標の採否はP0-08にて整理。基本設計は変更しない。
+
+## 11. Mainnet P0-04開始（2026-11-28）
+
+P0-02で主要索引・通常ブロック・単独/Complete/Embeddedの代表BSON型、P0-03で同一性・確定上限・設定値の取得を確認済み。コミット `5aa152f3ed524ffbb687ceb90ec95878598392bd` で inspect_block_tx.py に明示 --network mainnet を追加。確認済みMainnetの直接loopbackポートの組み合わせのみ許容し、各実行でチェーン照合を再実行する。ブロックおよびTxのnetwork値は明示ネットワークと比較。Testnet固有の固定大範囲/分割モードはMainnetで拒否する。既存Testnetコマンドのdefaultを維持する。すべてのサンプルモードの最終判定にトップレベル/Embedded index連続性も含めた。
+
+初回Mainnetサンプルは既測確定Height5991920以下に固定。5991911〜5991920の10 Heightと直前参照、最新側Tx文書1件の所属Height、block.type+Height複合索引で取得した最新Importance候補1件の所属Heightを順次照合する。各所属Heightの全Tx候補は1001文書で打ち切り、1000超で停止。固定projection、期待索引のqueryPlanner、5秒maxTimeMS、有限プロセスを維持。Importance候補がない場合はcoverage_incomplete（他の試験結果も報告）とし、索引不適合・確定上限不足は停止する。実機未検証。
+
+```bash
+git pull --ff-only
+timeout 200s python3 tools/phase0/inspect_block_tx.py \
+    --network mainnet --rest-port 53000 --mongo-port 27017
+```
+
+初回結果を確認してから既存のAggregate/非ゼロPadding候補探索をMainnetで追加実行する。最新30/100 Tx文書に限定し、未出現なら未確認として扱う。Mainnetは既存の同期/負荷を事前確認し、異常時は停止。固定100/500/2000 HeightモードはTestnet用のまま。新しいMainnet性能試験範囲はP0-07で別に決める。基本設計変更なし。
