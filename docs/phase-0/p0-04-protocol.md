@@ -1,6 +1,6 @@
 # P0-04 — ブロック・Tx・プロトコル照合
 
-- 状態: Testnetの代表構造・サイズ・BSON subtype照合成功 / 非ゼロPadding・稼働ビルド由来確認待ち
+- 状態: Testnetの主要限定実機検証成功 / 版タグ一致確認 / P0-05へ移行可能（残検証あり）
 - 基本設計: [basic-design.md](../basic-design.md) 3-2、3-6〜3-9、10-1
 - 前段: [P0-03](p0-03-rest-chain-identity.md) Testnetの初回チェーン照合成功
 
@@ -138,3 +138,24 @@ docker ps --filter name=testnet --format '{{.Names}}\t{{.Image}}'
 ```
 
 公開記録ではホスト/コンテナ名等を除外し、Catapult API/peerのイメージ版・必要に応じイメージdigest・公開ビルド根拠を確認する。タグ名だけでソースコミットの一致を保証しない。調査でコンテナを再起動したりイメージをpullしたりしない。P0-05で日時境界/確定履歴/設定適用根拠へ進む。符号境界の復元はソース確認済みフィールドに対する合成試験で行う（Phase 1実装時の受入条件として残す）。Mainnet・負荷検証も未完了。
+
+## 10. P0-04-4 Testnet実機結果（2026-11-28）
+
+確定上限3930888、Height 3929617で非ゼロTx間Paddingの実例を確認。単独Tx 2、Aggregate 0、Embedded 0、T=O=V=2。トップレベルindexの0始まり連続性、構造、件数・手数料・サイズの照合が全てtrue。
+
+| 項目 | 値 |
+|---|---:|
+| ヘッダ | 376 bytes |
+| トップレベルTxサイズ合計 | 426 bytes |
+| Tx間padding | 6 bytes |
+| 計算ブロックサイズ | 808 bytes |
+| 実測ブロックサイズ | 808 bytes |
+| 計算手数料 / meta.totalFee | 195108 / 195108 |
+
+nonzeroInterTxPaddingCovered=true、result=pass。過去の13対象ブロックと合わせ14の異なるHeightで代表構造・サイズ・件数・手数料の照合成功。各範囲の参照用直前ブロックはこの件数に含めない。末尾paddingなしと非ゼロのTx間paddingを実機で確認したため、サイズ式の採用根拠が揃った。
+
+### 稼働版確認
+
+運用者提供のDocker一覧ではCatapult client/brokerが `symbolplatform/symbol-server:gcc-1.0.3.11`、RESTが `symbolplatform/symbol-rest:2.5.2`、MongoDBが `mongo:7.0.45`。REST nodeVersionの版候補および調査した公開ソースrefとCatapultの版タグが一致した。digest/ビルドコミットの完全一致、公式イメージの来歴、過去Heightの実行版は未確認。版タグと実機結果を対応プロファイルの根拠とし、ビルドの暗号学的証明と区別する。
+
+TestnetのP0-04主要限定実機調査を完了としP0-05へ移行する。全値域・符号境界の合成試験、未確認Txタイプ/版差、設定適用履歴、Mainnet、性能、Report本体の実装試験、必要に応じたビルド由来の精査は残す。正式対応プロファイルと条件付き指標の採否はP0-08にて整理。基本設計は変更しない。
