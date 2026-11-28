@@ -144,3 +144,10 @@ def test_memory_numbers_only(monkeypatch) -> None:
     text = "oom_kill 0\nshmem 4096\nunknown 9\nmemory.current 8192\nmemory.max max\nmemory.peak"
     monkeypatch.setattr(script, "inside", lambda *_: text)
     assert script.cgroup("id") == "oom_kill=0 shmem=4096 memory.current=8192"
+
+
+def test_container_space_budget() -> None:
+    """Five 100 MiB journal files plus data fit, and the memory limit covers a full tmpfs."""
+    script = load()
+    assert script.DATA_TMPFS_MIB >= 5 * 100 + 128
+    assert script.DATA_TMPFS_MIB + script.CACHE_MIB + 128 <= script.MEMORY_MIB == 1024

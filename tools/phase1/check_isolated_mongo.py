@@ -31,6 +31,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 VERTICAL = "snr_vertical"
 IMAGE = "mongo:7.0.45"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+# WiredTiger allocates 100 MiB journal files for real: up to five can coexist (old files from
+# the initialization mongod, the current one, and preallocation). A 256 MiB data tmpfs ended
+# the initialization mongod with ENOSPC. Data pages count toward the unchanged memory limit.
+MEMORY_MIB = 1024
+DATA_TMPFS_MIB = 640
+CACHE_MIB = 256
 HASH = b"h" * 32
 KEY = b"k" * 32
 KNOWN_SEVERITIES = ("F", "E", "W", "I", "D1", "D2", "D3", "D4", "D5")
@@ -378,10 +384,10 @@ def isolated_server():
             f"snr.isolated={token}",
             "--publish",
             "127.0.0.1::27017",
-            "--memory=1g",
+            f"--memory={MEMORY_MIB}m",
             "--cpus=1",
             "--tmpfs",
-            "/data/db:rw,size=256m",
+            f"/data/db:rw,size={DATA_TMPFS_MIB}m",
             "--tmpfs",
             "/data/configdb:rw,size=64m",
             "--env",
@@ -390,7 +396,7 @@ def isolated_server():
             f"MONGO_INITDB_ROOT_PASSWORD={password}",
             IMAGE,
             "--wiredTigerCacheSizeGB",
-            "0.25",
+            str(CACHE_MIB / 1024),
             timeout=45,
         )
         step("container identity, mounts, port")
