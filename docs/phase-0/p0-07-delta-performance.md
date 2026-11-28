@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定合格 / 取得後負荷確認待ち
+- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分境界解決待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -419,3 +419,38 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py \
 5節のTestnet 100 Height（Tx文書1件、全体1.481199秒、EJSON79321 bytes、Python26408 KiB、子216152 KiB）と比較して、MainnetはTx文書18件・全体約1.54秒で同程度の時間規模。異なるサンプル・時点・キャッシュ状態の単発計測であり、速度差の有意性や高Tx密度での性能を主張しない。find時間はクライアント側計測、EJSONはBSON転送量と異なり、子RSSはプロセスツリー合計でない。取得中ピークとDB内部走査量は未測定。
 
 100 Height限定取得自体は合格。21節と同じ両ネットワークのホスト/コンテナ/データFS/REST状態の取得後確認は未提供であり、拡大は保留する。既存運用者が状態を確認し、問題なければ次はTestnetと同じ2026-11-22 00:00 JSTを終点とする10分/30分区間の実Height境界を解決する。安全条件と上限を維持。基本設計・調査コード変更なし。
+
+## 24. Mainnet P0-07-2 取得後状態の確認（2026-11-28）
+
+運用者提供結果。ホストRAM23 GiB、used13 GiB、free9.3 GiB、buff/cache1.5 GiB、available10 GiB、swapなし。vmstat初行を除く5サンプルはidle95〜96%、wa0%、steal0%。
+
+| コンポーネント | CPU | メモリ使用/上限表示 | 累積BlockIO read/write |
+|---|---:|---|---|
+| Mainnet DB | 1.54% | 4.480/7 GiB | 191/26.9 GB |
+| Mainnet Client | 11.16% | 1.309/23.46 GiB | 146/155 GB |
+| Mainnet Broker | 0.97% | 177.1 MiB/23.46 GiB | 23.8/190 MB |
+| Mainnet REST | 0.16% | 102.6 MiB/23.46 GiB | 70.9/34.6 MB |
+| Testnet DB | 1.01% | 4.777/7 GiB | 165/20.8 GB |
+| Testnet Client | 6.25% | 568.5 MiB/23.46 GiB | 43.3/53.5 GB |
+| Testnet Broker | 0.44% | 24.43 MiB/23.46 GiB | 230/291 MB |
+| Testnet REST | 0.15% | 109.6 MiB/23.46 GiB | 182/75.5 MB |
+
+22節の基準と比較しavailableは10 GiBで同じ。Mainnet DBの表示メモリ増加は0.003 GiB、上限比64.0%、Testnetは68.2%。Mainnet Client CPUは5.16%から11.16%へ変化したが、調査への因果帰属はできない。丸め済み累積BlockIOから調査固有I/Oを分離できない。両RESTはapiNode/db up。Mainnet height5991994/finalized5991964（差30）、Testnet3931277/3931264（差13）。両チェーンの進行を確認。データFSは22節の52%使用を直近基準として参照し、今回は再測定していない。実行中ピーク、既存監視による同期確認、ネットワーク先端との差は未確認。
+
+100 Height限定測定と取得後短時間状態確認を合格とし、運用者が引き続き両系統の同期・資源正常を確認する条件で次へ進む。負荷に影響がないという保証ではない。
+
+## 25. Mainnet P0-07-3 10分・30分相当の日時境界解決
+
+Testnetと同じ2026-11-22 00:00 JSTを共通終点として、直前10分と30分の実Height範囲を解決する。既存Mainnet対応の境界ツールを使用し、週全体の取得や目標間隔からのHeight推定はしない。チェーン照合、確定上限、固定索引・各境界1文書、有限タイムアウトを維持。現在のepochAdjustmentによる診断用変換であり、過去設定適用履歴の証明とは区別する。
+
+```bash
+timeout 200s python3 tools/phase0/inspect_period_boundary.py \
+    --network mainnet --rest-port 53000 --mongo-port 27017 \
+    --start 2026-11-21T23:50:00+09:00 --end 2026-11-22T00:00:00+09:00
+
+timeout 200s python3 tools/phase0/inspect_period_boundary.py \
+    --network mainnet --rest-port 53000 --mongo-port 27017 \
+    --start 2026-11-21T23:30:00+09:00 --end 2026-11-22T00:00:00+09:00
+```
+
+両方pass、非空・各100 Height以内、同じ終了Heightで10分範囲が30分範囲に包含されることを確認後、実測Height範囲で取得・照合・性能計測を行う。異常、空範囲、件数上限超過時は自動拡大しない。500/2000 Height試験は後段で判断する。基本設計・調査コード変更なし。
