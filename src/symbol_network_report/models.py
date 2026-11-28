@@ -1,6 +1,7 @@
 """Source-independent records; validation at the normalization boundary."""
 
 from dataclasses import dataclass
+from datetime import datetime
 
 MAINNET = 104
 TESTNET = 152
@@ -71,3 +72,76 @@ class FinalizationRecord:
     epoch: int
     point: int
     block_hash: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class ChainInfo:
+    height: int
+    finalized: FinalizationRecord
+
+
+@dataclass(frozen=True, slots=True)
+class RestNodeIdentity:
+    network_identifier: int
+    generation_hash_seed: bytes
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class RestBlockIdentity:
+    height: int
+    network_identifier: int
+    block_hash: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkProperties:
+    network_identifier: int
+    generation_hash_seed: bytes
+    epoch_adjustment_seconds: int
+    block_generation_target_seconds: int
+    block_time_smoothing_factor: int
+    max_difficulty_blocks: int
+    max_transactions_per_block: int
+    currency_mosaic_id: int
+    importance_grouping: int
+    voting_set_grouping: int
+    min_harvester_balance: int
+    min_voter_balance: int
+    default_dynamic_fee_multiplier: int
+    fork_heights: tuple[tuple[str, int | tuple[int, ...]], ...]
+    raw_fields: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FeeMultiplierObservation:
+    average: int
+    median: int
+    highest: int
+    lowest: int
+    minimum: int
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class NodeRecord:
+    main_public_key: bytes | None
+    node_public_key: bytes | None
+    endpoint: str | None
+    version: str | None
+    roles: int | None
+    height: int | None
+    finalized_height: int | None
+    rest_version: str | None
+    ssl_enabled: bool | None
+    healthy: bool | None
+    issues: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class NodeSnapshot:
+    network_identifier: int
+    scope: str
+    retrieved_at: datetime
+    rows: tuple[NodeRecord, ...]
+    quality: str
+    reasons: tuple[str, ...]

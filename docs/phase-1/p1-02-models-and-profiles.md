@@ -1,6 +1,6 @@
 # P1-02 — 型・正規化・取得元プロファイル・読取制約
 
-- 状態: B前半（MongoDB共通モデル・正規化）実装 / 固定環境試験待ち
+- 状態: B-1固定環境合格 / B-2 REST・NodeWatch正規化実装、試験待ち
 - 正本: [基本設計](../basic-design.md) 3-7、3-11、9-2、10-1、12
 - 根拠: [P0-08](../phase-0/p0-08-integration-review.md)、[P0-02](../phase-0/p0-02-mongodb-schema.md)、[P0-04](../phase-0/p0-04-protocol.md)
 
@@ -30,3 +30,16 @@ Aの初回試験はlock/lint合格、formatの例外括弧1箇所で停止。58a
 型・値域・親子不一致・欠損はエラーとし、エラー文に入力値を含めない。共通レコードは検証済み世代コンテキストに所属させる前段の正規化結果であり、単独では世代・確定を保証しない。P1-03でコンテキスト・識別・版の実行ゲート、P1-04でチャンク上限・index連続性・件数/fee/size照合を追加する。Nemesis構造はソース根拠による候補で実履歴試験は未完了。固定プロファイルは全て実行無効のまま。
 
 次のB後半で正式フィールド表/JSON Schema、REST/NodeWatchの正規化と観測品質、共通コンテキスト契約を追加する。Cの接続アダプター・隔離試験は未着手。本コミットの合成試験は固定環境で未実行。既存の依存ロックは変更しない。
+
+
+## 4. B-1固定環境試験結果
+
+運用者提供ログ（26a8b2f、sakia）: Python 3.15.2、lock 21 packages / 1ms、Ruff lint合格、12 files already formatted、pytest 31/31合格（0.22秒）。CLI4、config9、Mongo正規化13、profiles2、runtime3。A再試験も合格として記録する。本番DB/HTTP接続・正式プロファイルの受入ではない。
+
+## 5. B-2 REST・NodeWatch正規化
+
+REST必須4経路の応答からChainInfo・RestNodeIdentity・RestBlockIdentity・NetworkPropertiesを生成する純粋関数を実装。Heightはsigned索引上限、確定Height<=先端、Hash/Seed32 bytes、ネットワーク/指定Height一致を要求する。現在設定は観測値であり過去Heightへの適用根拠としない。P0-03の秒表現・10進桁区切り・16進通貨ID・fork単一値/集合/空を項目別に解析する。観測済みfork項目を必須とし、未知追加項目は統計根拠に使用しない。選択した原文字列を保持する（全生応答保存や設定履歴は後続）。fee補助観測ではlowestとminを別値として保持。node/server・node/healthの契約は版/接続ゲートと併せて後続実装する。独立Seed照合、世代登録、旧確定Hash照合はP1-03。
+
+NodeWatchはAPI/Peer一覧を別スコープ、取得時刻をUTCに統一し、元観測時刻/網羅性/チェーン識別の未確認理由を保持する。正常な応答もpartial、空一覧は全ネットワーク0件と解釈しない。行単位で欠損/null/不正を区別し、Height不整合をロール・版の利用可能性と分離する。未知rolesビットを残す。共有キーや完全同一行はこの段階では削除しない（後続の指標別同一性処理）。不正行も母数の証拠として残す。endpointはHTTP(S)の基本構造のみ検証し、資格情報入りは保持しない。DNS解決・個別接続は行わない。個別値は公開出力しない。balance/nameは契約診断のみ、集計対象外。未使用の任意フィールド（finalizedEpoch/Point/Hash等）の型契約、取得失敗時のunavailable/invalid状態、指標別品質集約は後続で追加する。staleは根拠がないため付与しない。
+
+B-2は合成入力による試験を追加したが固定環境では未実行。B-3のプロファイルJSON/Schema・フィールド表、Cの接続アダプター/隔離試験は残る。候補プロファイルのruntime_enabledは全てfalse。依存追加・実機接続・定期起動なし。
