@@ -1,9 +1,9 @@
 # Symbol Network Report — 基本設計・決定記録
 
-- 状態: 策定中（STEP 3-1 まで承認済み、全体凍結前）
+- 状態: 策定中（STEP 3-2 まで承認済み、全体凍結前）
 - 更新日: 2026-11-28
 - 対象: v1.0
-- 次の検討: STEP 3-2 MongoDBスキーマ・取得項目
+- 次の検討: STEP 3-3 Symbol REST API
 
 本書は承認済み設計方針の正本とする。未決事項、実装検証待ち事項、将来拡張案は確定仕様と区別する。以降のSTEPでは本書を参照し、承認された内容を逐次追記・修正する。例示データは仕様ではないため保存対象外とする。
 
@@ -190,6 +190,23 @@ v1.0は独立運用可能な基盤: MongoDB/REST、両ネットワーク・世�
 - 必要なフィールドだけ取得し、大量データの分割取得でメモリとノード負荷を制御する。取得障害と集計障害を区別し、実ノードなしでもテストできるようアダプターを差し替え可能とする。
 - 暫定モジュール構成: adapters/{mongodb,symbol_rest,nodewatch}、models、normalization、validation、aggregation、storage、charts、reports、cli。Python・具体的なディレクトリ構成はSTEP 9等で確定する。
 
+### 3-2 MongoDBスキーマ・取得項目 — C案（必要フィールド取得・スキーマ検証・段階取得）
+- blocksとtransactionsを主対象とし、finalizedBlocksは履歴分析の検証対象とする。accountsの現在状態、unconfirmedTransactions、partialTransactions、transactionStatusesは初期集計対象外。transactionStatements、addressResolutionStatements、mosaicResolutionStatementsは後続の必要指標に応じ取得する。
+- blocksの取得候補: block.height/timestamp/difficulty/signerPublicKey/beneficiaryAddress/feeMultiplier/size/type/network/version/previousBlockHash、meta.hash/transactionsCount/totalTransactionsCount/totalFee。Importance Blockの追加候補: block.harvestingEligibleAccountsCount/votingEligibleAccountsCount/totalVotingBalance/previousImportanceBlockHash。通常ブロックの追加フィールド欠如は正常とする。
+- transactionsの取得候補: _id、meta.height/index/hash/aggregateId/aggregateHash、transaction.type/version/network/signerPublicKey/size/maxFee/cosignatures.signerPublicKey。本文・署名など不要フィールドは取得しない。Embeddedはmeta.aggregateIdを基本に識別し、親の_id、Height、aggregateHash、親のTxタイプ、内部indexとの整合性を確認する。Embeddedにトップレベル用size/maxFeeを要求しない。
+- Height範囲ごとにblocksとtransactionsを段階取得し、既存インデックス（block.height、block.timestamp、meta.height、meta.aggregateId等）とProjectionを活用する。必要フィールドを必須・任意に分類し、スキーマ・BSON型・欠損を検証する。MongoDB側に重い集計を集中させず、書き込み・インデックス新設・スキーマ変更は禁止。バッチサイズ等は3-6で定義する。
+- 各Heightのトップレベル件数をmeta.transactionsCount、トップレベル＋Embedded件数をmeta.totalTransactionsCount、トップレベルの実手数料合計をmeta.totalFeeと照合する方針。実機および対象版の計数仕様を確認して確定する。容量上限に使う計数と同一とは仮定しない。
+- finalizedBlocksの取得候補はblock.finalizationEpoch/finalizationPoint/height/hash。実際の確定時刻を示すフィールドではない。履歴保持範囲を確認できれば常駐なしの進行履歴分析を検討する。
+- v1.0追加候補（実機検証後に採否確定）: ブロックサイズ、トップレベルTxサイズ、Txタイプ別手数料、Importance Blockのハーベスト適格アカウント数・投票適格アカウント数・投票対象残高、finalizedBlocksの進行履歴。適格数と生成署名者数は母集団・観測単位が異なり、比を厳密な参加率とみなさない。容量使用率は引き続き条件付き。2-12の必須範囲を無条件に拡大しない。
+- ソースコード調査の根拠（symbol/symbol devブランチ）: client/catapult/scripts/mongo/mongoDbPrepare.js、client/catapult/extensions/mongo/src/mappers/{BlockMapper,MapperUtils,TransactionMapper}.cpp、client/catapult/extensions/mongo/plugins/aggregate/src/AggregateMapper.cpp、client/catapult/src/catapult/model/BlockUtils.cpp。devの記述を稼働環境の実スキーマと同一視しない。
+
+#### 実機検証 — 未実施・実装前の必須作業
+ユーザー指示により、MongoDBの実構成は実機側で確認する。設計段階では実ノードに接続せず、推定スキーマを確定契約としない。
+- Mainnet/Testnetの対象実機で、読み取り専用権限を用いてCatapult/MongoDBバージョン、DB名・コレクション一覧、既存インデックス、代表的な通常/Importance Block、単独/Aggregate/Embedded Tx、finalizedBlocksを少量確認する。
+- BSON型、符号なし整数の表現、フィールド欠損・版差、親子参照、ブロック別件数/手数料の照合、finalizedBlocks履歴範囲、範囲検索の実行計画・負荷を検証する。全件走査・書き込みを伴う検証はしない。
+- ブロック容量上限の計数方法は稼働版のCatapult実装と設定値でも確認する。
+- 結果と対象バージョン、取得可否、差異、条件付き指標の採否をリポジトリの検証記録へ残す。接続情報・認証情報はコミットしない。結果に応じ設計変更を明示承認し、実機未検証の状態を検証済みにしない。
+
 ### STEP 3の検討順序
 3-2 MongoDBスキーマ・取得項目、3-3 Symbol REST API、3-4 NodeWatch API、3-5 日時・Height範囲の解決、3-6 取得効率・負荷制御、3-7 共通データモデル・正規化、3-8 ネットワーク・チェーン世代識別、3-9 整合性・完全性検証、3-10 取得障害・欠損処理、3-11 プロトコル・スキーマ変更対応。
 
@@ -211,8 +228,9 @@ v1.0は独立運用可能な基盤: MongoDB/REST、両ネットワーク・世�
 | 2-11 | 期間比較・長期推移 | C案確定 |
 | 2-12 | 指標優先度・初期実装範囲 | C案確定（全バージョン非常駐） |
 | 3-1 | データ取得アーキテクチャ | C案確定 |
-| 3-2 | MongoDBスキーマ・取得項目 | 次回 |
-| 3-3〜3-11 | データ取得・正規化の詳細 | 未決定 |
+| 3-2 | MongoDBスキーマ・取得項目 | C案確定（実機検証待ち） |
+| 3-3 | Symbol REST API | 次回 |
+| 3-4〜3-11 | データ取得・正規化の詳細 | 未決定 |
 | 4 | 集計エンジン | 未決定 |
 | 5 | 永続化・履歴 | 未決定 |
 | 6 | 可視化 | 未決定 |
