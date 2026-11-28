@@ -1,6 +1,6 @@
 # P0-03 — REST・チェーン識別の検証
 
-- 状態: Testnet主要チェーン照合成功 / Mainnetチェーン照合開始（補助調査残あり）
+- 状態: 両ネットワークの主要チェーン照合成功 / Mainnet設定値・両ネットワーク補助調査残あり
 - 基本設計: [basic-design.md](../basic-design.md) 3-3、3-8、3-9、10-1
 - 前段: [P0-02](p0-02-mongodb-schema.md)
 - Mainnetは独立して検証する。
@@ -160,3 +160,11 @@ P0-04の限定調査に進める。各取得時にチェーン一致と確定上
 P0-01/02でMainnetのloopback経路、REST報告Network Identifier 104、主要索引・代表BSON型を確認済み。1節の設定取得を確認済みMainnet RESTポートに変更して実施し、設定・Seed一致・単位を独立記録する。
 
 コミット `b81af8d3f116612a53fba6137c548da17527663c` でチェーン照合ツールに明示的な --network mainnet を追加。Mainnetは確認済み直接loopbackポートの組み合わせのみ許可し、Docker経由は許可しない。Testnet既存呼出しはdefault=testnetを維持し、直接接続のMongoDBポートを既存確認値に限定する。RESTの数値Network Identifierとnetwork.identifierを要求し、既存のNemesis・確定Height/Hash・確定記録の照合をすべて維持。自動ネットワーク切替なし。Mainnetモードは実機未検証、設定履歴・独立Seed照合・補助GETは残る。成功まで統計取得を行わない。基本設計変更なし。
+
+## 8. Mainnetチェーン照合実機結果（2026-11-28）
+
+運用者提供結果。明示 --network mainnet、候補OSユーザーの直接loopback接続でresult=pass。Network Identifier=104、Generation Hash SeedのREST間一致、Nemesis Block Hash一致、chain/infoとRESTブロック確定Hash一致、MongoDB blocksおよびfinalizedBlocksの確定Hash/Height/epoch/point一致を確認。確定Height5991944、epoch4163、point5、Hash長32 bytes。Chain IDと境界フィンガープリントの生成成功。既測TestnetのChain IDとは異なる値であることを確認した。識別値の実値は公開記録に保存しない。
+
+Mainnetの明示指定・直接接続で既存照合方式が成立した。6節の65バイト連結SHA-256方式を維持。ネットワーク別世代の自動登録・切替は行わない。信頼した取得元間の整合性確認であり、暗号学的独立検証ではない。ローカルノード設定からの独立Seed照合と過去の設定適用履歴は未確認。
+
+次は1節のREST設定取得をMainnetの確認済みポートに変更して行う。現在のnetwork/chain/forkHeightsの限定候補値・表現を確認し、Testnetとの違いを記録する。両ネットワークの補助GET /network/fees/transaction も固定のloopback接続で確認する。現時点の手数料情報・設定値を過去ブロックへ適用しない。応答の型・取得不能を区別する。設定詳細確認後にP0-04へ移行する。基本設計・調査コード変更なし。
