@@ -87,3 +87,20 @@ TとVのメタデータ照合、トップレベルSize×FeeMultiplierの手数�
 BSONの符号なし復元はソースで確認できたフィールドと幅に限定し、負値に2**32または2**64を加える候補とする。元BSON型、符号付き範囲、プロトコル値域をそれぞれ検証。Height/Timestampの符号境界越えを既存索引の自然順序で扱うことは保証しないため初期対応範囲外として停止する。Difficultyの範囲、サイズ、件数等の意味上の制約を別に適用する。全負値を一律に変換しない。実機で負値の例を強制取得するための全件走査・書込は禁止。符号境界ケースは合成データでテストする。
 
 残検証: 稼働ビルド由来、実機の数値/バイナリサブタイプ・サイズ照合、Importance固有フィールドの実値制約、index生成箇所の追加確認、設定適用履歴（P0-05）、Mainnet、負荷。P0-04の完了扱いにはしない。
+
+## 7. P0-04-3 サイズ・Importance構造・binary subtypeの追加検証
+
+コミット `7158e714fab4f9b51f9aa4742b88f9825140ce67` でinspect_block_tx.pyを改訂。既存のサンプルを再使用し、追加範囲・ノード設定変更なしで次を確認する。
+
+- 対応版候補のブロックヘッダ構造に基づき通常376 bytes、Importance 424 bytesを検証候補とする。トップレベルTxのsizeの合計に最終Tx以外の各8バイト境界paddingを加え、block.sizeと一致するか確認する。EmbeddedおよびCosignatureを別途加算しない（親TxのSizeに含まれる）。
+- Importance固有の4フィールドの存在、BSON型・非負値・ハッシュ長を検証し、通常ブロックにこれらがないことを確認する。値の意味上の制約や適用設定は未確定。
+- 検査対象のHash/公開鍵/受益者アドレスのgeneric binary subtype 00および長さを確認する。符号境界の負値は既存の調査コードでは依然停止し、復元処理は本体実装と合成試験で検証する。
+- index順でTxサイズを加算。サンプルには複数トップレベルTxのあるブロックが含まれていないため、非ゼロのpadding実例は別途必要となる可能性がある。
+
+```bash
+git pull --ff-only
+timeout 200s python3 tools/phase0/inspect_block_tx.py --rest-port 63000 --mongo-container testnet-db-1
+timeout 200s python3 tools/phase0/inspect_block_tx.py --rest-port 63000 --mongo-container testnet-db-1 --aggregate-samples
+```
+
+改訂ツールは実機未検証。別途、既存ノードの稼働イメージ・バイナリの版/ビルド由来を運用者確認する。基本設計は変更しない。
