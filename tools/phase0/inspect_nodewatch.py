@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Phase 0: bounded NodeWatch observations, without exporting node records."""
 
+import argparse
 from collections import Counter, defaultdict
 from datetime import date, datetime, timezone
 import hashlib
@@ -8,6 +9,7 @@ import json
 import re
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 BASE = "https://nodewatch.symbol.tools"
 MAX_BYTES = 16 * 1024 * 1024
@@ -41,7 +43,7 @@ def key(value):
 
 
 def positive(value):
-    return type(value) is int and value >= 1
+    return type(value) is int and 1 <= value <= 2**63 - 1
 
 
 def get(opener, path):
@@ -77,7 +79,50 @@ def list_summary(data):
     field_types = {f: Counter() for f in FIELDS}
     extras, roles, versions, rest_versions = Counter(), Counter(), Counter(), Counter()
     invalid = Counter()
+    height_patterns, endpoint_by_role = Counter(), defaultdict(Counter)
+    optional_issues = Counter()
     for row in data:
+        h, f = row.get("height"), row.get("finalizedHeight")
+        problems = []
+        for name, value in (("height", h), ("finalizedHeight", f)):
+            if not positive(value):
+                problems.append(name + ("Zero" if type(value) is int and value == 0
+                                        else "Negative" if type(value) is int and value < 0
+                                        else "Invalid"))
+        if positive(h) and positive(f) and f > h:
+            problems.append("finalizedAboveHeight")
+        if problems:
+            height_patterns["+".join(problems)] += 1
+        role = row.get("roles")
+        role_label = str(role) if type(role) is int and 1 <= role <= 7 else "unknown"
+        endpoint = row.get("endpoint")
+        endpoint_kind = "missing_or_invalid"
+        if isinstance(endpoint, str):
+            if not endpoint:
+                endpoint_kind = "empty"
+            else:
+                try:
+                    u = urlsplit(endpoint)
+                    port = u.port
+                    if (u.scheme.lower() in ("http", "https") and u.hostname
+                            and not u.username and not u.password
+                            and not any(c.isspace() for c in endpoint)):
+                        endpoint_kind = u.scheme.lower()
+                    else:
+                        endpoint_kind = "other_or_invalid"
+                except ValueError:
+                    endpoint_kind = "other_or_invalid"
+        endpoint_by_role[role_label][endpoint_kind] += 1
+        for field in ("isHealthy", "isSslEnabled"):
+            if row.get(field) is not None and type(row[field]) is not bool:
+                optional_issues[field] += 1
+        for field in ("finalizedEpoch", "finalizedPoint"):
+            if field in row and not positive(row[field]):
+                optional_issues[field] += 1
+        if row.get("finalizedHash") is not None and key(row["finalizedHash"]) is None:
+            optional_issues["finalizedHash"] += 1
+        if role_label == "unknown":
+            optional_issues["roles"] += 1
         extras.update(set(row) - set(FIELDS))
         for f in FIELDS:
             field_types[f][kind(row[f]) if f in row else "missing"] += 1
@@ -117,6 +162,9 @@ def list_summary(data):
             "additionalFields": dict(extras),
             "roles": dict(roles), "versions": dict(versions),
             "restVersions": dict(rest_versions),
+            "heightIssuePatterns": dict(height_patterns),
+            "endpointKindsByRole": {k: dict(v) for k, v in endpoint_by_role.items()},
+            "optionalFieldIssues": dict(optional_issues),
             "identity": identity_summary(data)}, data
 
 
@@ -143,6 +191,8 @@ def identity_summary(rows):
     def duplicates(c):
         return sum(v > 1 for v in c.values())
     return {"uniqueMainKeys": len(main), "duplicateMainKeyGroups": duplicates(main),
+            "mainKeyDuplicateGroupSizes": sorted(v for v in main.values() if v > 1),
+            "nodeKeyDuplicateGroupSizes": sorted(v for v in node.values() if v > 1),
             "uniqueNodeKeys": len(node), "duplicateNodeKeyGroups": duplicates(node),
             "rowsWithoutValidNodeKey": len(rows) - sum(node.values()),
             "uniqueEndpoints": len(endpoints), "duplicateEndpointGroups": duplicates(endpoints),
@@ -247,10 +297,18 @@ def inspect_network(opener, prefix):
 
 
 def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--compact", action="store_true", help="Omit unchanged field type tables")
+    args = p.parse_args()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     out = {"startedAt": now(), "mainnet": inspect_network(opener, ""),
            "testnet": inspect_network(opener, "/testnet"), "finishedAt": now(),
            "result": "observations_only"}
+    if args.compact:
+        for net in ("mainnet", "testnet"):
+            for label in ("api", "peer"):
+                summary = out[net][label].get("summary", {})
+                summary.pop("fieldTypes", None)
     print(json.dumps(out, indent=2, allow_nan=False))
 
 
