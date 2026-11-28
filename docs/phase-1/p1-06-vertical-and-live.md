@@ -1,6 +1,6 @@
 # P1-06 — 縦断試験・小範囲実機試験
 
-- 状態: 模擬縦断試験合格 / 隔離MongoDB再試験合格（5回目、tmpfs容量の修正後）・実機小範囲試験は管理者待ち（**Phase 1は条件付き保留**）
+- 状態: 模擬縦断試験合格 / 隔離MongoDB再試験合格・管理者受入済み（2026-11-29、追加の再試験なし） / 実機小範囲試験は[事前準備](p1-06-live-preparation.md)まで、承認待ち（**Phase 1は条件付き保留**）
 - 正本: [基本設計](../basic-design.md) 3-6、3-8〜3-10、4-11、10、11-1、12、13-2
 - 前段: [P1-03](p1-03-chain-and-period.md)、[P1-04](p1-04-acquisition-and-metrics.md)、[P1-05](p1-05-storage.md)
 
@@ -32,7 +32,7 @@ CLI: `profiles list`、`metrics list|validate`、`chain list|inspect|register|ac
 
 ## 3. 隔離MongoDB再試験（4回失敗後に原因を特定・修正し5回目で合格）
 
-tsuduriはDocker権限を持たないため実行していない。`tools/phase1/check_isolated_mongo.py` にbuildInfo、hint付き固定読取、索引なしhintの拒否、バッチを超える実カーソルによる1249 Heightの縦断（幅2000/137の一致、find限定ロール）を追加した。追加部分の縦断関数は模擬DBでのみ通常pytestから確認済み。既存のDocker権限を持つ運用者が、[C-3手順](p1-02-c3-isolated-tests.md)の条件で次を1回実行する。
+tsuduriはDocker権限を持たないため、運用者側で実施した（3-1〜3-4。以下の実行手順は実施済みで、再実行は不要）。`tools/phase1/check_isolated_mongo.py` にbuildInfo、hint付き固定読取、索引なしhintの拒否、バッチを超える実カーソルによる1249 Heightの縦断（幅2000/137の一致、find限定ロール）を追加した。追加部分の縦断関数は模擬DBでのみ通常pytestから確認済み。既存のDocker権限を持つ運用者が、[C-3手順](p1-02-c3-isolated-tests.md)の条件で次を1回実行する。
 
 ```sh
 mise exec -- uv run --locked --no-sync python tools/phase1/check_isolated_mongo.py
@@ -94,6 +94,8 @@ mise exec -- uv run --locked --no-sync python tools/phase1/check_isolated_mongo.
 
 ## 4. 実機読取前に必要な管理者確認（ネットワーク別）
 
+調査結果、確認手順、判断事項の一覧は[実機小範囲試験の事前準備](p1-06-live-preparation.md)を正とする。本節と5節は要約。
+
 | 項目 | 確認内容 |
 |---|---|
 | 対象・配置 | Testnet→Mainnetの順、同一ホストloopbackか、接続先（設定ファイルはGit外） |
@@ -123,7 +125,7 @@ mise exec -- uv run --locked --no-sync python tools/phase1/check_isolated_mongo.
 
 ## 6. 判定・未検証事項
 
-- **模擬縦断・安全機構は合格。隔離MongoDB再試験は合格。P1-06は両ネット実機小範囲試験が残るため未完了。Phase 1完了・v0.1完了・本番稼働許可を宣言しない。**
+- **模擬縦断・安全機構は合格。隔離MongoDB再試験は合格し、管理者が受け入れた。P1-06は両ネット実機小範囲試験が残るため未完了。Phase 1完了・v0.1完了・本番稼働許可を宣言しない。**
 - 未検証: 1〜3回目の失敗が同じ容量不足だったこと（推定）、実ソケット・TLS、実版/独立Seed/digest、実負荷・取得中ピーク、実高密度ブロック、実確定差分、実FSの電源断、長期容量、実行ログ基盤全体の秘匿。
 - 範囲外のまま: 値別度数・集合・集中度・連続区間、設定スナップショット履歴、世代をまたぐ期間、過去設定の適用根拠、統計リビジョン/採用版、出力、バックアップ/移行、定期起動。確定roundのuint32上位は非対応で停止する。
 - 中間統計の定義はPhase 2で拡張され、定義版の変更により新しいストリームの再取得が必要になる。実機小範囲試験のデータは受入用とし、無期限保存の正式データの起点にするかは別途管理者が判断する。

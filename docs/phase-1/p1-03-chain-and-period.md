@@ -50,7 +50,7 @@ Phase 0実測の週次境界（両ネットのSymbol Timestamp範囲）をベク
 
 読取層に失敗分類（unavailable/missing/limit/invalid）を追加。HTTPは408/425/429/5xxの一部のみ一時障害、404はmissing、その他はinvalid。MongoDBは接続障害・時間超過・カーソル失効等のみ一時障害とし、認証/権限/コマンド異常は再試行対象にしない。HTTP応答コードの分類はC-1から変更した（従来は非3xxを一律unavailable）。プロファイルのnode/server・node/health・server_version契約を実装済みに更新しprofile_versionを2とした。runtime_enabledは全てfalseのまま。
 
-合成チェーン `tests/sim_chain.py` は生BSON/JSONを固定読取・正規化・ゲートへ通す。実機・実ソケット・実MongoDBの検証ではない。buildInfo読取は隔離MongoDBで未確認（既存のDocker権限を持つ運用者による再試験事項）。
+合成チェーン `tests/sim_chain.py` は生BSON/JSONを固定読取・正規化・ゲートへ通す。実機・実ソケット・実MongoDBの検証ではない。buildInfo読取は、その後の隔離MongoDB再試験（2026-11-29、[P1-06](p1-06-vertical-and-live.md) 3-4）で確認済み。
 
 ## P1-03受入判定
 
