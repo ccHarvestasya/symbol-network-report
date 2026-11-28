@@ -1,7 +1,7 @@
 # P1-01 — プロジェクト構成・実行環境・依存管理
 
 - 日付: 2026-11-28
-- 状態: 実機基盤合格・P1-02移行可 / Ubuntu 24.04互換性確認残
+- 状態: 実機基盤合格（Ubuntu 24.04互換性は受入対象外）
 - 根拠: [基本設計](../basic-design.md) 9、12、13、[P0-08](../phase-0/p0-08-integration-review.md) 2、5
 - 変更対象: 開発基盤のみ。凍結済み方針を変更しない。
 
@@ -9,7 +9,7 @@
 
 | 項目 | 採用 | 理由 |
 |---|---|---|
-| OS | Ubuntu 24.04基準、26.04実機確認 | 基本設計を維持。OS付属Pythonと分離 |
+| OS | Ubuntu 26.04（現行実機） | 24.04互換性は不要。OS付属Pythonと分離 |
 | Python | 3.15.2（>=3.15,<3.16） | ユーザー指示により最新安定系列を選択。2031年10月まで保守予定 |
 | mise / uv | miseでPythonとuv 0.13.10を固定 | OS/Python分離と再現可能な依存解決。mise自体は運用者導入済み版を記録 |
 | ビルド | uv_build 0.13.10、src layout | uvと同版、追加のビルドフレームワークを避ける |
@@ -33,7 +33,7 @@ CLIはhelp/versionのみ。無引数でhelpを表示し、未実装コマンド�
 1. mise trust / mise install で固定Python・uvを用意する。mise exec -- python --version、mise exec -- uv --version、mise --version、OS版を記録する。
 2. 初回のみ mise run lock で実生成したuv.lockをレビューしコミットする。手書き・疑似ロックは禁止。通常は mise run sync（--locked）を使用する。ロックなしでの通常起動を許可しない。
 3. mise run check でlock整合性、Ruff lint/format、pytestを実行する。CLI help/version・不明コマンド拒否、標準ライブラリ、依存版とローカル契約を検証する。試験は本番DB・REST・NodeWatchへ接続しない。
-4. Ubuntu 24.04と26.04実機で同じロック済み環境を検証する。既存ノードの設定・Python・Docker・サービスを変更しない。認証/配置確認は本体実機読取前の別ゲート。
+4. Ubuntu 26.04実機でロック済み環境を検証する。既存ノードの設定・Python・Docker・サービスを変更しない。認証/配置確認は本体実機読取前の別ゲート。
 5. 全結果を記録し、失敗/未実施は未完了扱いとする。
 
 ## 4. 現時点の検証状況（Python 3.15への変更後）
@@ -57,3 +57,8 @@ CLIはhelp/versionのみ。無引数でhelpを表示し、未実装コマンド�
 ## 6. 実機基盤検証結果（2026-11-28）
 
 運用者提供のsakia上の実行結果: Python 3.15.2、uv 0.13.10 (x86_64-unknown-linux-gnu)、lock check 21 packages / 1ms、Ruff lint合格、format 5 files already formatted、pytest 7/7合格（0.17秒、CLI 4件・runtime 3件）。git statusは未追跡uv.lockのみ。Phase 0で確認したホストはUbuntu 26.04だが今回OS版・mise版の再出力は未提供。実生成uv.lockのpushをGitHubで確認した（commit `c79ea46792b290da0f8bea38cd8bb7fbef3ab721`、blob `5fe54453a0a343277433355992d862e54de695fb`、21 packages、Python ==3.15.*）。依存版はpyprojectと一致。実機のローカル基盤試験として合格としP1-02へ進む。Ubuntu 24.04での同一lock環境確認、OS/mise版の再記録は未完了でPhase 1受入までに確認する。実ノード接続、正式な取得プロファイル登録、本番定期実行を許可するものではない。
+
+
+## 受入環境の変更（2026-11-29）
+
+ユーザー指示によりUbuntu 24.04互換性試験を受入条件から除外する。現行Ubuntu 26.04実機での基盤試験合格を維持する。過去記録にある24.04検証残は当時の条件であり、現行ゲートではない。OS/mise版の再記録、固定依存、実機接続前の確認は維持する。
