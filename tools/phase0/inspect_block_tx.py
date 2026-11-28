@@ -42,6 +42,8 @@ const blockProjection = {_id: 0, "block.height": 1, "block.timestamp": 1,
     "block.network": 1, "block.type": 1, "block.difficulty": 1,
     "block.feeMultiplier": 1, "block.size": 1, "block.previousBlockHash": 1,
     "block.signerPublicKey": 1, "block.beneficiaryAddress": 1,
+    "block.harvestingEligibleAccountsCount": 1, "block.votingEligibleAccountsCount": 1,
+    "block.totalVotingBalance": 1, "block.previousImportanceBlockHash": 1,
     "meta.hash": 1, "meta.transactionsCount": 1,
     "meta.totalTransactionsCount": 1, "meta.totalFee": 1};
 const txProjection = {"meta.height": 1, "meta.index": 1, "meta.hash": 1,
@@ -104,6 +106,7 @@ def n64(v):
 def binary(v, size):
     import base64
     require(isinstance(v, dict) and set(v) == {"$binary"}, "invalid binary type")
+    require(v["$binary"].get("subType") == "00", "unexpected binary subtype")
     raw = base64.b64decode(v["$binary"]["base64"], validate=True)
     require(len(raw) == size, "invalid binary length")
     return raw
@@ -136,16 +139,27 @@ def check_sample(sample, anchor):
         b, m = doc["block"], doc["meta"]
         h = n64(b["height"])
         require(h == expected and n32(b["network"]) == 152, "block height/network mismatch")
-        bh = bson_hash(m["hash"])
+        bh = binary(m["hash"], 32)
         ts = n64(b["timestamp"])
-        bson_hash(b["previousBlockHash"])
+        binary(b["previousBlockHash"], 32)
         binary(b["signerPublicKey"], 32)
         binary(b["beneficiaryAddress"], 24)
         n64(b["difficulty"])
-        n32(b["size"])
+        block_size = n32(b["size"])
         block_type = n32(b["type"])
+        header_sizes = {33091: 376, 33347: 424}
+        require(block_type in header_sizes, "unexpected sample block type")
+        importance_fields = ("harvestingEligibleAccountsCount", "votingEligibleAccountsCount",
+                             "totalVotingBalance", "previousImportanceBlockHash")
+        if block_type == 33347:
+            n64(b[importance_fields[0]])
+            n32(b[importance_fields[1]])
+            n64(b[importance_fields[2]])
+            binary(b[importance_fields[3]], 32)
+        else:
+            require(not any(k in b for k in importance_fields), "unexpected importance fields")
         if previous is not None:
-            require(bson_hash(b["previousBlockHash"]) == previous[0], "previous block hash mismatch")
+            require(binary(b["previousBlockHash"], 32) == previous[0], "previous block hash mismatch")
             require(ts > previous[1], "timestamp order mismatch")
         previous = (bh, ts)
         if h < lo:
@@ -160,6 +174,7 @@ def check_sample(sample, anchor):
         child_indices_by_parent = defaultdict(set)
         cosignature_count = 0
         fee = 0
+        sizes_by_index = {}
         for tx in by_height[h]:
             meta, t = tx["meta"], tx["transaction"]
             identity = oid(tx["_id"])
@@ -176,11 +191,11 @@ def check_sample(sample, anchor):
                 require((parent, idx) not in child_indexes, "duplicate embedded index")
                 child_indexes.add((parent, idx))
                 child_indices_by_parent[parent].add(idx)
-                children.append((parent, bson_hash(meta["aggregateHash"])))
+                children.append((parent, binary(meta["aggregateHash"], 32)))
                 counts["embedded"] += 1
             else:
                 require("aggregateHash" not in meta, "unexpected top-level structure")
-                th = bson_hash(meta["hash"])
+                th = binary(meta["hash"], 32)
                 require(th not in hashes and idx not in top_indexes, "duplicate top-level hash/index")
                 hashes.add(th)
                 top_indexes.add(idx)
@@ -190,6 +205,8 @@ def check_sample(sample, anchor):
                     aggregate_codes[code] += 1
                 size = n32(t["size"])
                 n64(t["maxFee"])
+                require(size > 0, "invalid Tx size")
+                sizes_by_index[idx] = size
                 fee += size * multiplier
                 cosignatures = t.get("cosignatures", [])
                 require(isinstance(cosignatures, list), "invalid cosignature array")
@@ -202,7 +219,11 @@ def check_sample(sample, anchor):
             require(top[parent][0] in AGGREGATE_TYPES and top[parent][1] == aggregate_hash,
                     "embedded parent type/hash mismatch")
         s, a, e = (counts[k] for k in ("standalone", "aggregate", "embedded"))
+        sizes = [sizes_by_index[i] for i in sorted(sizes_by_index)]
+        padding = sum((-size) % 8 for size in sizes[:-1])
+        calculated_size = header_sizes[block_type] + sum(sizes) + padding
         checks = {
+            "blockSizeMatch": block_size == calculated_size,
             "topLevelCountMatch": s + a == n32(m["transactionsCount"]),
             "totalCountMatch": s + a + e == n32(m["totalTransactionsCount"]),
             "feeMatch": fee == n64(m["totalFee"]),
@@ -221,6 +242,10 @@ def check_sample(sample, anchor):
             "topLevel": s + a, "operations": s + e, "documents": s + a + e,
             "metaTransactionsCount": n32(m["transactionsCount"]),
             "metaTotalTransactionsCount": n32(m["totalTransactionsCount"]),
+            "blockSize": block_size, "calculatedBlockSize": calculated_size,
+            "headerSize": header_sizes[block_type], "topLevelTxSizeSum": sum(sizes),
+            "interTxPaddingBytes": padding,
+            "importanceFieldsMatch": True, "genericBinarySubtypeMatch": True,
             "calculatedFee": str(fee), "metaTotalFee": str(n64(m["totalFee"])),
             **checks})
     return {"range": [str(lo), str(hi)], "rows": rows, "candidateChecksPass": all_pass}
