@@ -1,6 +1,6 @@
 # P0-03 — REST・チェーン識別の検証
 
-- 状態: Testnetの初回チェーン照合成功 / Chain ID符号化確定・補助調査残あり
+- 状態: Testnet主要チェーン照合成功 / Mainnetチェーン照合開始（補助調査残あり）
 - 基本設計: [basic-design.md](../basic-design.md) 3-3、3-8、3-9、10-1
 - 前段: [P0-02](p0-02-mongodb-schema.md)
 - Mainnetは独立して検証する。
@@ -154,3 +154,9 @@ forkHeightsの確認値（全9項目）:
 基本設計3-8のChain ID符号化を具体化する。Network Identifierの符号なし1バイト（0〜255）、Seedの32バイト、Nemesis Block Hashの32バイトをこの順に連結した65バイトをSHA-256に入力する。内部は32バイトdigest、文字列は小文字16進64文字。RESTの16進表記を検証してバイナリにデコードする。ネットワーク名称・版・現在Heightは含めない。識別入力が同一の履歴分岐を検出するため保存済み確定Hashの照合も必須。Chain IDの実値算出・世代登録・本体実装試験は未実施。これは既存設計の技術的詳細化であり、他の凍結方針を変えない。
 
 P0-04の限定調査に進める。各取得時にチェーン一致と確定上限を再確認する。ローカル設定ファイルによるSeedの独立確認、補助GET /network/fees/transaction、設定適用履歴、Report実行ユーザーからの直接接続、Mainnetは未検証。信頼した取得元の整合性確認であり、チェーンの暗号学的独立検証ではない。
+
+## 7. Mainnet P0-03開始（2026-11-28）
+
+P0-01/02でMainnetのloopback経路、REST報告Network Identifier 104、主要索引・代表BSON型を確認済み。1節の設定取得を確認済みMainnet RESTポートに変更して実施し、設定・Seed一致・単位を独立記録する。
+
+コミット `b81af8d3f116612a53fba6137c548da17527663c` でチェーン照合ツールに明示的な --network mainnet を追加。Mainnetは確認済み直接loopbackポートの組み合わせのみ許可し、Docker経由は許可しない。Testnet既存呼出しはdefault=testnetを維持し、直接接続のMongoDBポートを既存確認値に限定する。RESTの数値Network Identifierとnetwork.identifierを要求し、既存のNemesis・確定Height/Hash・確定記録の照合をすべて維持。自動ネットワーク切替なし。Mainnetモードは実機未検証、設定履歴・独立Seed照合・補助GETは残る。成功まで統計取得を行わない。基本設計変更なし。
