@@ -1,6 +1,6 @@
 # P0-05 — 期間境界・ファイナライズ・設定履歴
 
-- 状態: Testnet主要期間境界確認済み / Mainnet期間境界調査開始（設定履歴等は残る）
+- 状態: Testnet主要期間境界確認済み / Mainnet週次境界合格 / 特殊境界確認待ち（設定履歴等は残る）
 - 基本設計: [basic-design.md](../basic-design.md) 3-3、3-5、3-8、3-9、4-8、10-1
 - 前段: [P0-04](p0-04-protocol.md) Testnet主要限定実機検証成功
 
@@ -114,3 +114,43 @@ timeout 300s python3 tools/phase0/inspect_period_boundary.py \
 ```
 
 基本設計変更なし。
+
+## 8. Mainnet P0-05-1 週次境界実機結果（2026-11-28）
+
+運用者提供結果。明示Mainnetモード、直接loopback接続。result=pass、boundaryRestMatch=true、boundaryAdjacencyMatch=true、simulated=false。現行epochAdjustment=1615853185秒による限定日時変換試験。期間は2026-11-15 00:00 JST〜2026-11-22 00:00 JST未満、UTCでは2026-11-14 15:00〜2026-11-21 15:00未満。Symbol timestamp範囲[178815215000,179420015000) ms。
+
+| 境界 | Height | Symbol timestamp (ms) | UTC |
+|---|---:|---:|---|
+| beforeStart | 5952137 | 178815189615 | 2026-11-14 14:59:34.615 |
+| first | 5952138 | 178815223031 | 2026-11-14 15:00:08.031 |
+| last | 5972234 | 179420008762 | 2026-11-21 14:59:53.762 |
+| afterEnd | 5972235 | 179420017088 | 2026-11-21 15:00:02.088 |
+
+解決範囲5952138〜5972234、期待件数20097。確定上限5991964、終了直後も確定済み。Testnet同週の期待件数20136と比較可能な境界を取得したが、週全体の連続性・Tx完全性・週次統計は未検証。30秒の目標値を当該週の適用設定と認定しない。
+
+finalizedBlocksの最古観測記録はHeight1/epoch1/point1、最新はHeight5991964/epoch4163/point6。履歴中間の網羅性と実確定時刻は未確認。現行epoch値の過去への適用根拠も独立に確認していない。
+
+## 9. Mainnet P0-05-2 特殊境界検証条件
+
+8節の実測境界から3ケースを選定。既存ツールをそのまま使用し、各境界1文書・既存索引・有限タイムアウトを維持。順次実行する。実機未検証。
+
+```bash
+# A: 開始時刻に一致するブロック1件
+timeout 300s python3 tools/phase0/inspect_period_boundary.py \
+  --network mainnet --rest-port 53000 --mongo-port 27017 \
+  --start 2026-11-15T00:00:08.031+09:00 \
+  --end 2026-11-15T00:00:08.032+09:00
+
+# B: 終了時刻と一致するブロックは対象外
+timeout 300s python3 tools/phase0/inspect_period_boundary.py \
+  --network mainnet --rest-port 53000 --mongo-port 27017 \
+  --start 2026-11-15T00:00:00+09:00 \
+  --end 2026-11-15T00:00:08.031+09:00
+
+# C: 終了直後のブロックが未確定という条件を模擬
+timeout 300s python3 tools/phase0/inspect_period_boundary.py \
+  --network mainnet --rest-port 53000 --mongo-port 27017 \
+  --week-start 2026-11-15 --simulate-finalized-cap 5972234
+```
+
+期待結果: Aは[178815223031,178815223032) msでHeight5952138の1件、pass。Bは[178815215000,178815223031) ms、連続した前後Height5952137/5952138で空期間、resolvedHeightRange=null、expectedBlockCount=0、pass。Cは終了直後5972235が模擬確定上限を超えるためsimulated=true、result=deferred、reason=boundary not finalized、終了コード1。実際の確定状態を変更しない。Cは実障害・同期遅延の試験ではない。A/B/C確認後、P0-05主要調査完了判定とMainnet P0-07へ進む。基本設計・調査コード変更なし。
