@@ -1,0 +1,257 @@
+{
+  "profile_id": "symbol-rest-2.5.2",
+  "profile_version": "1",
+  "source": "symbol-rest",
+  "supported_versions": [
+    "rest:2.5.2"
+  ],
+  "model_version": "1",
+  "verified_at": "2026-11-28",
+  "runtime_enabled": false,
+  "operations": {
+    "chain_info": {
+      "status": "implemented",
+      "description": "GET /chain/info; normalize_chain_info",
+      "required_fields": {
+        "height": {
+          "type": "json_uint64",
+          "constraint": "integer or 1..20 decimal digits; positive signed index range; finalized <= tip",
+          "handling": "normalized"
+        },
+        "latestFinalizedBlock.height": {
+          "type": "json_uint64",
+          "constraint": "integer or 1..20 decimal digits; positive signed index range; finalized <= tip",
+          "handling": "normalized"
+        },
+        "latestFinalizedBlock.finalizationEpoch": {
+          "type": "json_integer",
+          "constraint": "uint32",
+          "handling": "normalized"
+        },
+        "latestFinalizedBlock.finalizationPoint": {
+          "type": "json_integer",
+          "constraint": "uint32",
+          "handling": "normalized"
+        },
+        "latestFinalizedBlock.hash": {
+          "type": "json_hex32",
+          "constraint": "64 hex digits",
+          "handling": "normalized"
+        }
+      },
+      "optional_fields": {},
+      "conditional_fields": []
+    },
+    "node_info": {
+      "status": "implemented",
+      "description": "GET /node/info; normalize_node_info",
+      "required_fields": {
+        "networkIdentifier": {
+          "type": "json_integer",
+          "constraint": "expected network identifier",
+          "handling": "normalized"
+        },
+        "networkGenerationHashSeed": {
+          "type": "json_hex32",
+          "constraint": "64 hex digits",
+          "handling": "normalized"
+        },
+        "version": {
+          "type": "json_integer",
+          "constraint": "uint32; version support gate deferred",
+          "handling": "normalized"
+        }
+      },
+      "optional_fields": {},
+      "conditional_fields": []
+    },
+    "block_identity": {
+      "status": "implemented",
+      "description": "GET /blocks/{height}; normalize_block_identity",
+      "required_fields": {
+        "block.height": {
+          "type": "json_uint64",
+          "constraint": "integer or decimal string; positive signed index range; requested height",
+          "handling": "normalized"
+        },
+        "block.network": {
+          "type": "json_integer",
+          "constraint": "expected network identifier",
+          "handling": "normalized"
+        },
+        "meta.hash": {
+          "type": "json_hex32",
+          "constraint": "64 hex digits",
+          "handling": "normalized"
+        }
+      },
+      "optional_fields": {},
+      "conditional_fields": []
+    },
+    "network_properties": {
+      "status": "implemented",
+      "description": "GET /network/properties; normalize_network_properties",
+      "required_fields": {
+        "network.identifier": {
+          "type": "json_string",
+          "constraint": "expected network name",
+          "handling": "normalized"
+        },
+        "network.generationHashSeed": {
+          "type": "json_hex32",
+          "constraint": "64 hex digits",
+          "handling": "normalized"
+        },
+        "network.epochAdjustment": {
+          "type": "seconds_property",
+          "constraint": "uint64 seconds",
+          "handling": "normalized"
+        },
+        "chain.blockGenerationTargetTime": {
+          "type": "seconds_property",
+          "constraint": "positive uint64 seconds",
+          "handling": "normalized"
+        },
+        "chain.blockTimeSmoothingFactor": {
+          "type": "decimal_property",
+          "constraint": "uint32",
+          "handling": "normalized"
+        },
+        "chain.defaultDynamicFeeMultiplier": {
+          "type": "decimal_property",
+          "constraint": "uint32",
+          "handling": "normalized"
+        },
+        "chain.maxDifficultyBlocks": {
+          "type": "decimal_property",
+          "constraint": "positive uint32",
+          "handling": "normalized"
+        },
+        "chain.maxTransactionsPerBlock": {
+          "type": "decimal_property",
+          "constraint": "positive uint32",
+          "handling": "normalized"
+        },
+        "chain.currencyMosaicId": {
+          "type": "hex_property",
+          "constraint": "positive uint64",
+          "handling": "normalized"
+        },
+        "chain.importanceGrouping": {
+          "type": "decimal_property",
+          "constraint": "positive uint64",
+          "handling": "normalized"
+        },
+        "chain.votingSetGrouping": {
+          "type": "decimal_property",
+          "constraint": "positive uint64",
+          "handling": "normalized"
+        },
+        "chain.minHarvesterBalance": {
+          "type": "decimal_property",
+          "constraint": "uint64",
+          "handling": "normalized"
+        },
+        "chain.minVoterBalance": {
+          "type": "decimal_property",
+          "constraint": "uint64",
+          "handling": "normalized"
+        },
+        "forkHeights.totalVotingBalanceCalculationFix": {
+          "type": "decimal_property",
+          "constraint": "nonnegative signed index range; zero retained",
+          "handling": "normalized"
+        },
+        "forkHeights.treasuryReissuance": {
+          "type": "decimal_property",
+          "constraint": "nonnegative signed index range; zero retained",
+          "handling": "normalized"
+        },
+        "forkHeights.strictAggregateTransactionHash": {
+          "type": "decimal_property",
+          "constraint": "nonnegative signed index range; zero retained",
+          "handling": "normalized"
+        },
+        "forkHeights.uniqueAggregateTransactionHash": {
+          "type": "decimal_property",
+          "constraint": "nonnegative signed index range; zero retained",
+          "handling": "normalized"
+        },
+        "forkHeights.strictVrfPublicKeyCheck": {
+          "type": "decimal_property",
+          "constraint": "nonnegative signed index range; zero retained",
+          "handling": "normalized"
+        },
+        "forkHeights.vrfGammaSubgroupCheck": {
+          "type": "decimal_property",
+          "constraint": "nonnegative signed index range; zero retained",
+          "handling": "normalized"
+        },
+        "forkHeights.skipSecretLockUniquenessChecks": {
+          "type": "height_list",
+          "constraint": "comma-separated heights; empty allowed; duplicate rejected",
+          "handling": "normalized"
+        },
+        "forkHeights.skipSecretLockExpirations": {
+          "type": "height_list",
+          "constraint": "comma-separated heights; empty allowed; duplicate rejected",
+          "handling": "normalized"
+        },
+        "forkHeights.forceSecretLockExpirations": {
+          "type": "height_list",
+          "constraint": "comma-separated heights; empty allowed; duplicate rejected",
+          "handling": "normalized"
+        }
+      },
+      "optional_fields": {},
+      "conditional_fields": []
+    },
+    "fee_multipliers": {
+      "status": "implemented",
+      "description": "GET /network/fees/transaction; normalize_fee_multipliers",
+      "required_fields": {
+        "averageFeeMultiplier": {
+          "type": "json_integer",
+          "constraint": "uint32; average/median within lowest..highest; min independent",
+          "handling": "normalized"
+        },
+        "medianFeeMultiplier": {
+          "type": "json_integer",
+          "constraint": "uint32; average/median within lowest..highest; min independent",
+          "handling": "normalized"
+        },
+        "highestFeeMultiplier": {
+          "type": "json_integer",
+          "constraint": "uint32; average/median within lowest..highest; min independent",
+          "handling": "normalized"
+        },
+        "lowestFeeMultiplier": {
+          "type": "json_integer",
+          "constraint": "uint32; average/median within lowest..highest; min independent",
+          "handling": "normalized"
+        },
+        "minFeeMultiplier": {
+          "type": "json_integer",
+          "constraint": "uint32; average/median within lowest..highest; min independent",
+          "handling": "normalized"
+        }
+      },
+      "optional_fields": {},
+      "conditional_fields": []
+    },
+    "node_server": {
+      "status": "deferred",
+      "description": "GET /node/server; version observation pending",
+      "required_fields": {},
+      "optional_fields": {},
+      "conditional_fields": []
+    },
+    "node_health": {
+      "status": "deferred",
+      "description": "GET /node/health; health observation pending",
+      "required_fields": {},
+      "optional_fields": {},
+      "conditional_fields": []
+    }
+  }
+}

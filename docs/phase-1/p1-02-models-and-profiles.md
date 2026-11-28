@@ -1,6 +1,6 @@
 # P1-02 — 型・正規化・取得元プロファイル・読取制約
 
-- 状態: B-1固定環境合格 / B-2 REST・NodeWatch正規化実装、試験待ち
+- 状態: B-2固定環境合格 / B-3 プロファイル契約実装、試験待ち
 - 正本: [基本設計](../basic-design.md) 3-7、3-11、9-2、10-1、12
 - 根拠: [P0-08](../phase-0/p0-08-integration-review.md)、[P0-02](../phase-0/p0-02-mongodb-schema.md)、[P0-04](../phase-0/p0-04-protocol.md)
 
@@ -43,3 +43,18 @@ REST必須4経路の応答からChainInfo・RestNodeIdentity・RestBlockIdentity
 NodeWatchはAPI/Peer一覧を別スコープ、取得時刻をUTCに統一し、元観測時刻/網羅性/チェーン識別の未確認理由を保持する。正常な応答もpartial、空一覧は全ネットワーク0件と解釈しない。行単位で欠損/null/不正を区別し、Height不整合をロール・版の利用可能性と分離する。未知rolesビットを残す。共有キーや完全同一行はこの段階では削除しない（後続の指標別同一性処理）。不正行も母数の証拠として残す。endpointはHTTP(S)の基本構造のみ検証し、資格情報入りは保持しない。DNS解決・個別接続は行わない。個別値は公開出力しない。balance/nameは契約診断のみ、集計対象外。未使用の任意フィールド（finalizedEpoch/Point/Hash等）の型契約、取得失敗時のunavailable/invalid状態、指標別品質集約は後続で追加する。staleは根拠がないため付与しない。
 
 B-2は合成入力による試験を追加したが固定環境では未実行。B-3のプロファイルJSON/Schema・フィールド表、Cの接続アダプター/隔離試験は残る。候補プロファイルのruntime_enabledは全てfalse。依存追加・実機接続・定期起動なし。
+
+
+## 6. B-2固定環境試験結果
+
+運用者提供ログ（e1650f4、sakia）: Python 3.15.2、lock 21 packages / 1ms、Ruff lint合格、16 files already formatted、pytest 52/52合格（0.23秒）。CLI4、config9、Mongo正規化13、NodeWatch7、profiles2、REST14、runtime3。初回のformat差分2箇所はe1650f4で修正済み。本番接続・正式プロファイルの受入ではない。
+
+## 7. B-3 プロファイル契約
+
+パッケージ内 `src/symbol_network_report/profile_data/` のmongodb.json、symbol-rest.json、nodewatch.jsonを固定候補レジストリの正本に変更し、schema.json（JSON Schema Draft 2020-12）でメタデータとフィールド表の構造を検証する。パッケージ資源として読取り、任意パス・任意ユーザーJSONから登録しない。従来のlist_profiles/require_runtime_profile契約を維持する。runtime_enabledは現段階ではSchemaでもfalse固定。verified_atはPhase 0限定調査日であり本体の正式対応認定日ではない。
+
+operation単位でrequired_fields、optional_fields、conditional_fields（条件・必須・禁止）を定義し、BSON型・JSON型・符号復元・値域・適用条件とhandling（normalized/diagnostic/deferred）を記録する。MongoDBの条件表は通常/Importance/Nemesis・トップレベル/Embedded・Aggregateの区別を反映する。RESTは必要4経路と手数料、NodeWatchは一覧のフィールド表を定義する。未実装経路/項目はdeferredで明示する。NodeWatchの必須は提供元契約であり、欠損時に行全体を破棄する指示ではない。
+
+JSON Schemaはプロファイル定義の契約を検証する。取得元の生BSON/JSONの意味検証は既存の明示コードが担当し、フィールド表から任意クエリ・自動変換・実行許可を生成しない。外部公開統計のJSON Schemaとは別契約。フィールド表の全面的なコード一致・版変更・投影の統合検証はC/P1-03/P1-04で継続する。今回のテストはSchema違反・未承認の有効化・未知source・条件矛盾・主要フィールドの契約を対象とする。P1-03の世代コンテキスト、node/server・node/health、NodeWatch補助経路、指標別品質は未完了。
+
+固定環境でのB-3試験と配布資源の確認は未実施。Cの固定読取操作・隔離試験へ進む前に確認する。実機接続・正式プロファイル有効化・依存変更なし。

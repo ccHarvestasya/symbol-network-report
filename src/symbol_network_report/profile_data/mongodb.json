@@ -1,0 +1,273 @@
+{
+  "profile_id": "mongodb-catapult-1.0.3.11-mongo7",
+  "profile_version": "1",
+  "source": "mongodb",
+  "supported_versions": [
+    "catapult:1.0.3.11",
+    "mongodb:7.0.45"
+  ],
+  "model_version": "1",
+  "verified_at": "2026-11-28",
+  "runtime_enabled": false,
+  "operations": {
+    "blocks": {
+      "status": "implemented",
+      "description": "catapult.blocks; normalize_block",
+      "required_fields": {
+        "block.height": {
+          "type": "bson_long",
+          "constraint": "1..2^63-1; signed index range",
+          "handling": "normalized"
+        },
+        "block.timestamp": {
+          "type": "bson_long",
+          "constraint": "0..2^63-1; milliseconds",
+          "handling": "normalized"
+        },
+        "block.difficulty": {
+          "type": "bson_long",
+          "constraint": "uint64 bit restoration",
+          "handling": "normalized"
+        },
+        "meta.totalFee": {
+          "type": "bson_long",
+          "constraint": "uint64 bit restoration",
+          "handling": "normalized"
+        },
+        "block.feeMultiplier": {
+          "type": "bson_int",
+          "constraint": "uint32 bit restoration",
+          "handling": "normalized"
+        },
+        "block.size": {
+          "type": "bson_int",
+          "constraint": "positive signed range",
+          "handling": "normalized"
+        },
+        "block.type": {
+          "type": "bson_int",
+          "constraint": "normal/importance/nemesis; height 1 iff nemesis",
+          "handling": "normalized"
+        },
+        "block.network": {
+          "type": "bson_int",
+          "constraint": "expected network identifier",
+          "handling": "normalized"
+        },
+        "block.version": {
+          "type": "bson_int",
+          "constraint": "1..255; version support gate deferred",
+          "handling": "normalized"
+        },
+        "block.signerPublicKey": {
+          "type": "bson_binary",
+          "constraint": "generic subtype 0; 32 bytes",
+          "handling": "normalized"
+        },
+        "block.previousBlockHash": {
+          "type": "bson_binary",
+          "constraint": "generic subtype 0; 32 bytes",
+          "handling": "normalized"
+        },
+        "meta.hash": {
+          "type": "bson_binary",
+          "constraint": "generic subtype 0; 32 bytes",
+          "handling": "normalized"
+        },
+        "block.beneficiaryAddress": {
+          "type": "bson_binary",
+          "constraint": "generic subtype 0; 24 bytes",
+          "handling": "normalized"
+        },
+        "meta.transactionsCount": {
+          "type": "bson_int",
+          "constraint": "nonnegative; total >= top-level",
+          "handling": "normalized"
+        },
+        "meta.totalTransactionsCount": {
+          "type": "bson_int",
+          "constraint": "nonnegative; total >= top-level",
+          "handling": "normalized"
+        }
+      },
+      "optional_fields": {},
+      "conditional_fields": [
+        {
+          "when": "importance or nemesis block",
+          "required_fields": {
+            "block.harvestingEligibleAccountsCount": {
+              "type": "bson_long",
+              "constraint": "nonnegative signed range",
+              "handling": "normalized"
+            },
+            "block.votingEligibleAccountsCount": {
+              "type": "bson_int",
+              "constraint": "nonnegative signed range",
+              "handling": "normalized"
+            },
+            "block.totalVotingBalance": {
+              "type": "bson_long",
+              "constraint": "uint64 bit restoration",
+              "handling": "normalized"
+            },
+            "block.previousImportanceBlockHash": {
+              "type": "bson_binary",
+              "constraint": "generic subtype 0; 32 bytes",
+              "handling": "normalized"
+            }
+          },
+          "forbidden_fields": []
+        },
+        {
+          "when": "normal block",
+          "required_fields": {},
+          "forbidden_fields": [
+            "block.harvestingEligibleAccountsCount",
+            "block.votingEligibleAccountsCount",
+            "block.totalVotingBalance",
+            "block.previousImportanceBlockHash"
+          ]
+        }
+      ]
+    },
+    "transactions": {
+      "status": "implemented",
+      "description": "catapult.transactions; normalize_transactions; same bounded chunk",
+      "required_fields": {
+        "_id": {
+          "type": "bson_object_id",
+          "constraint": "unique in chunk",
+          "handling": "normalized"
+        },
+        "meta.height": {
+          "type": "bson_long",
+          "constraint": "1..2^63-1; signed index range",
+          "handling": "normalized"
+        },
+        "meta.index": {
+          "type": "bson_int",
+          "constraint": "nonnegative signed range; duplicate index rejected",
+          "handling": "normalized"
+        },
+        "transaction.type": {
+          "type": "bson_int",
+          "constraint": "0..65535; preserve unknown code",
+          "handling": "normalized"
+        },
+        "transaction.network": {
+          "type": "bson_int",
+          "constraint": "expected network identifier",
+          "handling": "normalized"
+        },
+        "transaction.version": {
+          "type": "bson_int",
+          "constraint": "1..255; version support gate deferred",
+          "handling": "normalized"
+        },
+        "transaction.signerPublicKey": {
+          "type": "bson_binary",
+          "constraint": "generic subtype 0; 32 bytes",
+          "handling": "normalized"
+        }
+      },
+      "optional_fields": {},
+      "conditional_fields": [
+        {
+          "when": "top-level; no aggregateId",
+          "required_fields": {
+            "meta.hash": {
+              "type": "bson_binary",
+              "constraint": "generic subtype 0; 32 bytes; unique in chunk",
+              "handling": "normalized"
+            },
+            "transaction.size": {
+              "type": "bson_int",
+              "constraint": "positive signed range",
+              "handling": "normalized"
+            },
+            "transaction.maxFee": {
+              "type": "bson_long",
+              "constraint": "uint64 bit restoration",
+              "handling": "normalized"
+            }
+          },
+          "forbidden_fields": [
+            "meta.aggregateHash"
+          ]
+        },
+        {
+          "when": "embedded; aggregateId present",
+          "required_fields": {
+            "meta.aggregateId": {
+              "type": "bson_object_id",
+              "constraint": "parent in same chunk; aggregate type",
+              "handling": "normalized"
+            },
+            "meta.aggregateHash": {
+              "type": "bson_binary",
+              "constraint": "generic subtype 0; 32 bytes; parent hash match",
+              "handling": "normalized"
+            }
+          },
+          "forbidden_fields": [
+            "meta.hash",
+            "transaction.size",
+            "transaction.maxFee",
+            "transaction.cosignatures"
+          ]
+        },
+        {
+          "when": "top-level aggregate complete or bonded",
+          "required_fields": {
+            "transaction.cosignatures": {
+              "type": "bson_array",
+              "constraint": "required; empty allowed",
+              "handling": "normalized"
+            },
+            "transaction.cosignatures[].signerPublicKey": {
+              "type": "bson_binary",
+              "constraint": "each element; generic subtype 0; 32 bytes",
+              "handling": "normalized"
+            }
+          },
+          "forbidden_fields": []
+        },
+        {
+          "when": "top-level non-aggregate",
+          "required_fields": {},
+          "forbidden_fields": [
+            "transaction.cosignatures"
+          ]
+        }
+      ]
+    },
+    "finalized_blocks": {
+      "status": "implemented",
+      "description": "catapult.finalizedBlocks; normalize_finalization",
+      "required_fields": {
+        "block.height": {
+          "type": "bson_long",
+          "constraint": "1..2^63-1; signed index range",
+          "handling": "normalized"
+        },
+        "block.finalizationEpoch": {
+          "type": "bson_int",
+          "constraint": "uint32 bit restoration",
+          "handling": "normalized"
+        },
+        "block.finalizationPoint": {
+          "type": "bson_int",
+          "constraint": "uint32 bit restoration",
+          "handling": "normalized"
+        },
+        "block.hash": {
+          "type": "bson_binary",
+          "constraint": "generic subtype 0; 32 bytes",
+          "handling": "normalized"
+        }
+      },
+      "optional_fields": {},
+      "conditional_fields": []
+    }
+  }
+}

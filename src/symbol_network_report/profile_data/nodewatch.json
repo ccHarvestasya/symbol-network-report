@@ -1,0 +1,117 @@
+{
+  "profile_id": "nodewatch-openapi-1.0.0-observed",
+  "profile_version": "1",
+  "source": "nodewatch",
+  "supported_versions": [
+    "openapi:3.0.3",
+    "api:1.0.0"
+  ],
+  "model_version": "1",
+  "verified_at": "2026-11-28",
+  "runtime_enabled": false,
+  "operations": {
+    "node_list": {
+      "status": "implemented",
+      "description": "GET API/Peer lists separately; normalize_node_snapshot; per-row fields",
+      "required_fields": {
+        "mainPublicKey": {
+          "type": "json_hex32",
+          "constraint": "64 hex digits; not a unique node ID",
+          "handling": "normalized"
+        },
+        "endpoint": {
+          "type": "json_string",
+          "constraint": "HTTP(S) without credentials; empty is missing",
+          "handling": "normalized"
+        },
+        "version": {
+          "type": "json_string",
+          "constraint": "nonempty text",
+          "handling": "normalized"
+        },
+        "height": {
+          "type": "json_integer",
+          "constraint": "positive signed int64; finalized <= height",
+          "handling": "normalized"
+        },
+        "finalizedHeight": {
+          "type": "json_integer",
+          "constraint": "positive signed int64; finalized <= height",
+          "handling": "normalized"
+        },
+        "name": {
+          "type": "json_string",
+          "constraint": "string; not retained",
+          "handling": "diagnostic"
+        },
+        "balance": {
+          "type": "json_number",
+          "constraint": "finite nonnegative number; not retained",
+          "handling": "diagnostic"
+        }
+      },
+      "optional_fields": {
+        "nodePublicKey": {
+          "type": "json_hex32",
+          "constraint": "nullable; 64 hex digits; sharing not exclusion",
+          "handling": "normalized"
+        },
+        "roles": {
+          "type": "json_integer",
+          "constraint": "uint32; preserve unknown bits",
+          "handling": "normalized"
+        },
+        "restVersion": {
+          "type": "json_string",
+          "constraint": "nullable; nonempty text",
+          "handling": "normalized"
+        },
+        "isHealthy": {
+          "type": "json_boolean",
+          "constraint": "nullable; false is valid",
+          "handling": "normalized"
+        },
+        "isSslEnabled": {
+          "type": "json_boolean",
+          "constraint": "nullable; false is valid",
+          "handling": "normalized"
+        },
+        "finalizedEpoch": {
+          "type": "json_integer",
+          "constraint": "optional; not normalized yet",
+          "handling": "deferred"
+        },
+        "finalizedPoint": {
+          "type": "json_integer",
+          "constraint": "optional; not normalized yet",
+          "handling": "deferred"
+        },
+        "finalizedHash": {
+          "type": "json_hex32",
+          "constraint": "nullable; not normalized yet",
+          "handling": "deferred"
+        },
+        "geoLocation": {
+          "type": "json_object",
+          "constraint": "not used by initial metrics",
+          "handling": "deferred"
+        }
+      },
+      "conditional_fields": []
+    },
+    "height": {
+      "status": "deferred",
+      "description": "GET /api/symbol/height; supplementary median only",
+      "required_fields": {},
+      "optional_fields": {},
+      "conditional_fields": []
+    },
+    "count": {
+      "status": "deferred",
+      "description": "GET /api/symbol/count; empty history unavailable",
+      "required_fields": {},
+      "optional_fields": {},
+      "conditional_fields": []
+    }
+  }
+}
