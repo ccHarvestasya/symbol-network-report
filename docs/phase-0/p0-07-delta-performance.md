@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnetの100 Height・10分/30分取得合格 / 分割一致と測定後負荷確認待ち
+- 状態: Testnetの100 Height・10分/30分取得・簡易分割一致・測定後負荷確認済み / 500 Height試験待ち
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -177,3 +177,40 @@ timeout 200s python3 tools/phase0/inspect_block_tx.py --rest-port 63000 --mongo-
 ```
 
 この後、ホスト/コンテナ/RESTの状態を再取得し、基準負荷との比較を記録する。前回から測定後の状態が未提供であるため、500/2000 Heightへの拡大は保留。データFS確認は完了済みで、同一状態で再度のdfは不要。必要な測定のみ実行し、追加試験・基本設計の変更は行わない。
+
+## 10. P0-07-4 分割取得および測定後負荷の実測（2026-11-28）
+
+前半3911449〜3911491の43 Heightを直接取得。result=pass、確定上限3931128（既測一括・後半と同じ）。空ブロック43、通常型43、Tx文書0、手数料0、padding0、ブロック総サイズ16168 bytes。後半19 Heightとの加算結果は一括62 Heightの全出力加算項目と一致（サイズ16168+7144=23312）。別実行間のChain ID/境界Hashの実値は比較していない。実際の差分カーソル、非空Txの分割、Difficulty・連続空ブロック・主体別中間統計の統合、再開原子性は未検証。
+
+blocks explain/find=20/11 ms、44行（直前参照を含む）、transactions=4/3 ms、0行。identitySeconds=0.786832、queryProcessSeconds=0.635259、validationSeconds=0.005007、totalSeconds=1.427104、EJSON34579 bytes、Python最大RSS25896 KiB、子プロセス最大RSS215532 KiB。
+
+取得後の短時間負荷:
+
+| 項目 | 基準 | 取得後 |
+|---|---|---|
+| ホストavailable | 10 GiB | 10 GiB |
+| ホストfree / buff/cache | 10 GiB / 615 MiB | 7.9 GiB / 2.9 GiB |
+| vmstat後続5サンプル idle / wa / steal | 95〜96% / 0% / 0% | 95〜96% / 0% / 0% |
+| MongoDB CPU / メモリ | 0.66% / 4.772 GiB | 1.17% / 4.775 GiB |
+| Client CPU / メモリ | 6.66% / 566.7 MiB | 6.59% / 566.9 MiB |
+| Broker CPU / メモリ | 0.40% / 24.43 MiB | 0.40% / 24.91 MiB |
+| REST CPU / メモリ | 0.16% / 109.3 MiB | 0.18% / 109.3 MiB |
+| REST health | apiNode/db up | apiNode/db up |
+
+MongoDBの7 GiB上限表示は不変、取得後使用率約68.2%。累積BlockIO read/writeはDB163/20.6→164/20.7 GB、Client43.3/53.5 GB不変、Broker229/290 MB不変、REST181/74.9→182/74.9 MB（丸め表示）。間隔中の通常ノード活動を含み、Reportの寄与は分離不能。取得中ピーク・取得後のchain/info・既存同期監視の状態は未提供。観測された資源とhealthは暫定ガード内。同期正常を運用者が確認する条件で500 Heightへ進む。試験後に負荷無影響を保証するものではない。
+
+## 11. P0-07-5 500 Height限定取得・性能測定
+
+コミット `2e196bb3609723aeff4aad17bc8a6fe744689f80` で固定範囲3926301〜3926800（500 Height）を追加。P0-04で既知のAggregate Complete3926457、Bonded3926542を含むため、空ブロック主体だった既測範囲とは異なりAggregate/EmbeddedとImportanceを含むサンプルを選択する。実際のTx密度・Importance件数は未確認。500は拡大試験であり新たな本番チャンクの確定ではない。
+
+既存の確定上限・チェーン照合、固定読取投影、索引queryPlanner、5秒maxTimeMS、順次取得、Tx上限1000（1001で検出停止）を維持。ブロック上限501（直前1を含む）。今回も単一バッチで、500件の逐次カーソルの性能とは異なる。既存のEJSON16 MiB診断ガード、外部プロセスtimeoutを維持。上限超過・件数照合失敗で拡大しない。cosignatureCount、maxDocumentsPerBlock、aggregateTypeCountsを追加出力し、Tx密度と構造の確認に使用する。既存の明示範囲モードは最大100件のまま。
+
+実行前に既存同期監視・資源・REST健康を確認し、4節の見送り条件に該当しない場合のみ候補OSユーザーで実行する。
+
+```bash
+git pull --ff-only
+timeout 200s python3 tools/phase0/inspect_block_tx.py \
+    --rest-port 63000 --mongo-port 27018 --range-500
+```
+
+実行後、9節の負荷測定とREST chain/infoを取得する。異常や失敗で停止。2000 Heightへの拡大は結果確認後とする。今回の追加モードは実機未検証。高Tx密度上限、実カーソル、DB内部走査量、計測中ピーク、永続状態の容量/原子性は引き続き未確認。基本設計変更なし。
