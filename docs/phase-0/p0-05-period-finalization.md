@@ -1,6 +1,6 @@
 # P0-05 — 期間境界・ファイナライズ・設定履歴
 
-- 状態: Testnet主要期間境界・確定履歴端点確認済み / 設定履歴等の残課題を保持しP0-06へ移行
+- 状態: Testnet主要期間境界確認済み / Mainnet期間境界調査開始（設定履歴等は残る）
 - 基本設計: [basic-design.md](../basic-design.md) 3-3、3-5、3-8、3-9、4-8、10-1
 - 前段: [P0-04](p0-04-protocol.md) Testnet主要限定実機検証成功
 
@@ -99,3 +99,18 @@ timeout 300s python3 tools/phase0/inspect_period_boundary.py \
 実機の正常データで半開区間の開始含有・終了除外、連続した確定前後ブロックによる空期間証明が成立した。終了境界直後のHeight3911511が模擬上限を超える場合は延期できた。実機の同期遅延や欠損が発生した場合の試験ではない。未来・チェーン開始以前・世代変更・設定変更・DSTなどの詳細条件は本体の合成試験および実機対応条件に残す。
 
 Testnetの主要期間境界調査は完了。設定履歴は独立根拠のない過去範囲に現行値を適用しない。特にepochAdjustmentの世代内適用根拠が確定しない期間は日時変換そのものを保留し、Height指定の設定非依存指標と区別する。設定依存指標の利用可能範囲はP0-08および後続の設定履歴確認で記録する。finalizedBlocksの中間記録の網羅性と確定時刻は未確認。Mainnetの独立検証、直接接続、負荷、実装試験は残る。独立調査であるP0-06へ進む。基本設計は変更しない。
+
+## 7. Mainnet P0-05開始（2026-11-28）
+
+P0-04の両ネットワーク主要調査完了を受け、Mainnetで独立した期間境界検証を行う。コミット `107f728dc283eb78b3d640c5114d224929e852aa` で inspect_period_boundary.py に明示 --network mainnet を追加。確認済みの直接loopbackポート組のみ許容。チェーン同一性の再検証、REST設定のネットワーク名、MongoDB/RESTブロックの数値networkを選択ネットワークと照合する。Testnet既存呼出しのdefaultは維持。週次/任意日時/模擬確定上限の既存条件と固定索引クエリ、各1文書の上限、タイムアウト、Hash/Height/時刻の一致を維持。Mainnetモードは実機未検証。
+
+Testnetと同じ2026-11-15〜22の完了暦週（JST半開区間）を選び、Mainnet固有の現行epochAdjustment=1615853185秒で日時変換を試験する。現在の設定を過去に適用可能と認定するものではない。週全体の文書取得はせず、4境界とfinalizedBlocks最古/最新各1件のみ確認する。境界合格後に、実測最初のブロックのtimestampを使う開始含有/終了除外の特殊境界と、終了直後のHeightを確定上限外とする模擬延期を検討する。設定適用履歴、履歴中間の網羅性、実確定時刻は未確認。
+
+```bash
+git pull --ff-only
+timeout 300s python3 tools/phase0/inspect_period_boundary.py \
+    --network mainnet --rest-port 53000 --mongo-port 27017 \
+    --week-start 2026-11-15
+```
+
+基本設計変更なし。
