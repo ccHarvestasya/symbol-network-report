@@ -1,6 +1,6 @@
 # P0-07 — 差分取得・性能
 
-- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割加算一致・取得後状態確認済み / 500 Height限定測定・取得後状態確認済み / 2000 Height限定測定・取得後状態確認済み / 非空分割試験合格 / 実確定差分検証待ち（負荷再確認条件あり）
+- 状態: Testnet主要調査完了（未測定・後続検証あり） / Mainnet 100 Height限定測定・取得後状態確認済み / 10分・30分範囲取得合格 / 小範囲分割加算一致・取得後状態確認済み / 500 Height限定測定・取得後状態確認済み / 2000 Height限定測定・取得後状態確認済み / 非空分割試験合格 / 実確定境界取得合格 / 空・非空差分検証待ち（負荷再確認条件あり）
 - 基本設計: [basic-design.md](../basic-design.md) 3-6、10-1、11-1、12-2
 - 調査計画: [phase-0-investigation-plan.md](../phase-0-investigation-plan.md) 4-1〜4-3
 - 前段: [P0-06](p0-06-nodewatch.md) 主要API調査完了（制約あり）
@@ -701,3 +701,9 @@ timeout 120s python3 tools/phase0/inspect_chain_identity.py \
 ```
 
 result=pass、networkIdentifier=104、各チェーン照合trueを確認し、実測finalizedHeightとanchorFingerprintを旧境界として使用する。Chain IDはP0-03のMainnet識別値と照合する。識別値は診断比較用であり署名/認証ではない。次の差分モードは旧境界のREST/MongoDB照合とフィンガープリント一致を要求する。実確定上限が同じ場合はempty_delta、blocks=0、rangeQueries=0（点検索は実行）。進行している場合は旧Height+1〜新確定上限の差分のみ取得し、既存プロトコル検証と直前・末尾フィンガープリント一致を確認する。100 Height超はdeferredで範囲検索なし、不一致・逆行は失敗。成功時の新境界のみ次回候補とする。有限の手動試験とし、自動待機/再試行/拡大や永続状態への書込は行わない。最初の実測境界取得後に具体引数を確定する。空・非空差分を観測できた範囲で記録し、未観測条件を成功扱いしない。基本設計変更なし。
+
+## 40. Mainnet 実確定境界取得実測（2026-11-28）
+
+運用者提供結果。明示Mainnet・候補OSユーザーによる直接loopback接続。networkIdentifier=104、実確定Height5992004、epoch4163/point8、Hash長32 bytes、result=pass。generationHashSeedMatch、nemesisBlockMatch、restFinalizedHashMatch、mongoFinalizedBlockMatch、mongoFinalizedRecordMatchの全5条件true。Chain IDはP0-03のMainnet実測値と一致（会話内の提供値で照合）。境界フィンガープリント生成成功。識別値そのものは既存記録方針に従いリポジトリへ保存しない。
+
+実測Height5992004と対応するanchorFingerprintを既存 --live-delta の旧境界に指定する。新確定上限が同じならempty_delta、blocks=0、rangeQueries=0、旧識別値維持を期待する。進行していれば5992005から新確定上限までの1〜100 Heightのみ取得し、直前・末尾の識別値一致と既存のプロトコル検証を要求する。100 Height超はdeferred、自動拡大なし。空差分・非空差分のいずれもまだ未検証。正常な成功結果のみ次の診断チェックポイント候補とし、永続保存はしない。先行CPU上昇の継続有無、分割試験後の負荷確認結果は未提供。39節の同期・健康・資源確認条件を維持。基本設計・調査コード変更なし。
