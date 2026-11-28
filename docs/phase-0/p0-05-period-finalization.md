@@ -1,6 +1,6 @@
 # P0-05 — 期間境界・ファイナライズ・設定履歴
 
-- 状態: Testnet主要期間境界確認済み / Mainnet週次境界合格 / 特殊境界確認待ち（設定履歴等は残る）
+- 状態: 両ネットワーク主要期間境界・特殊境界調査完了（設定履歴等は残る）
 - 基本設計: [basic-design.md](../basic-design.md) 3-3、3-5、3-8、3-9、4-8、10-1
 - 前段: [P0-04](p0-04-protocol.md) Testnet主要限定実機検証成功
 
@@ -154,3 +154,17 @@ timeout 300s python3 tools/phase0/inspect_period_boundary.py \
 ```
 
 期待結果: Aは[178815223031,178815223032) msでHeight5952138の1件、pass。Bは[178815215000,178815223031) ms、連続した前後Height5952137/5952138で空期間、resolvedHeightRange=null、expectedBlockCount=0、pass。Cは終了直後5972235が模擬確定上限を超えるためsimulated=true、result=deferred、reason=boundary not finalized、終了コード1。実際の確定状態を変更しない。Cは実障害・同期遅延の試験ではない。A/B/C確認後、P0-05主要調査完了判定とMainnet P0-07へ進む。基本設計・調査コード変更なし。
+
+## 10. Mainnet P0-05-2 特殊境界実機結果・完了判定（2026-11-28）
+
+運用者提供結果。3ケースとも期待結果に一致した。実確定上限5991964。A/Bはsimulated=false、boundaryRestMatch=true、boundaryAdjacencyMatch=true。
+
+| ケース | 実測結果 | 判定 |
+|---|---|---|
+| A: [178815223031,178815223032) ms | Height5952138〜5952138、期待件数1、result=pass | 合格 |
+| B: [178815215000,178815223031) ms | 前後Height5952137/5952138、resolvedHeightRange=null、期待件数0、result=pass | 合格 |
+| C: 週次・模擬確定上限5972234 | actualFinalizedHeight=5991964、simulated=true、result=deferred、reason=boundary not finalized | 合格（模擬） |
+
+Aの終了直後は5952139、timestamp178815249051 ms。Bは連続した確定ブロックに挟まれる空期間を確認。Cは実確定状態を変更せず終了直後5972235が模擬上限を超える場合の延期を確認した。実際の同期遅延・未確定・欠損を発生させた試験ではない。
+
+Mainnet/TestnetのP0-05主要限定実機調査を完了とする。現行epoch値による日時変換、半開区間、空期間、確定境界、履歴端点の共通処理を維持する。過去設定の適用根拠、epochAdjustmentの世代内履歴、履歴中間の網羅性、実確定時刻、世代境界・チェーン開始以前・未来・DST・異常系は未検証として残す。設定依存指標の扱いは既定方針とP0-08で整理する。P0-06は両ネットワーク主要調査済みのため、Mainnet P0-07へ移行する。基本設計・調査コード変更なし。
