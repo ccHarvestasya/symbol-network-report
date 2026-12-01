@@ -1,6 +1,6 @@
 # STEP 1 — 取得・正規化
 
-- 状態: 策定中（2026-12-02）
+- 状態: 領域設計完了（2026-12-02、詳細設計全体の統合レビュー・凍結前）
 - 正本: [基本設計](../basic-design/basic-design.md) 4、4.1、5.2、5.4、7、8.1、8.2、[統計指標設計](../basic-design/metrics-design.md)、[参照契約設計](../basic-design/reference-contract.md)
 - 参考: [旧実装](../../archive/2026-12-01/src/symbol_network_report/)
 
@@ -13,7 +13,7 @@
 | 1-3 | MongoDBフィールド対応・取得クエリ | 確定 |
 | 1-4 | Alias解決・Receipt・取引固有情報 | 確定 |
 | 1-5 | REST・Nodewatch取得仕様 | 確定 |
-| 1-6 | 型変換・取得品質・異常データ | 未着手 |
+| 1-6 | 型変換・取得品質・異常データ | 確定 |
 
 ## 2. STEP 1-1 取得層の構造と正規化モデル（確定）
 
@@ -433,3 +433,105 @@ Nodewatchは取得元が表明するネットワーク別に保存する。旧Op
 ### 6.9 引継ぎ
 
 1-6でREST/Nodewatchの厳密な型変換、品質理由コード、未知構造の扱いを統一する。STEP 2でM05/M11の算出と母集団、STEP 3で設定履歴・スナップショット・scope別保持、STEP 5で独立実行と予算配分を設計する。新規追加REST /mosaics/{mosaicId}・chain.enableVerifiableReceiptsは公開仕様に基づく設計であり、現行実機の応答は今回未検証。Nodewatchの内部識別・網羅性・元データ鮮度は未確認として扱えるため追加の実機検証を前提としない。基本設計変更・実装・試験は行わない。
+
+## 7. STEP 1-6 型変換・取得品質・異常データ（確定）
+
+2026-12-02: 1-1〜1-5の取得契約を統一する通常の詳細設計判断。基本設計8.1/8.2、参照契約設計3.1、統計指標設計の整数精度・品質規則を優先する。旧mongo_normalization.py、rest_normalization.py、nodewatch_normalization.pyの型変換処理を流用候補とするが、一律例外でチャンク全体を破棄する旧挙動は現行の指標別品質契約に合わせる。
+
+### 7.1 型と変換規則
+
+Python内部では整数をint、バイナリをbytes、真偽値をbool、不明値をNoneとして表す。取得元の接続オブジェクト・BSON ObjectId・未加工JSON/BSONを統計層へ渡さない。boolを整数として受け付けない。整数の演算は任意精度とし、64bit超の集計値を切り捨てない。
+
+| フィールド分類 | 入力と範囲 |
+| --- | --- |
+| height、meta.height、statement.height | BSON long / RESTの厳密整数。1..2^63-1 |
+| Symbol timestamp | BSON long / RESTの厳密整数。0..2^63-1 |
+| timestamp_utc_ms | epoch秒×1000＋Symbol timestamp。非負、対応するUTC暦日時で表現可能な範囲 |
+| difficulty、amount、totalFee、maxFee、mosaicId、namespaceId、duration、delta | 該当するBSON longの符号なし64bit復元。0..2^64-1、項目固有制約を追加 |
+| feeMultiplier、epoch、point、Receipt Source、nonce | 該当するBSON intの符号なし32bit復元。0..2^32-1 |
+| size、meta.index、各文書count | BSON intの非負符号付き範囲。sizeは正 |
+| network、取引version | BSON intでU8範囲。取引versionは正、networkは対象ネットワーク一致 |
+| block/transaction/receipt type | BSON intでU16範囲。未知コードは共通件数の対象に残し得る |
+| flags、action、registrationType等 | 取得フィールドごとの対応版の列挙・範囲 |
+| ハッシュ、seed、公開鍵 | generic binary subtype 0の32バイト、またはREST/Nodewatchの64桁16進 |
+| Address、UnresolvedAddress | generic binary subtype 0の24バイト。意味上の区別は5.4 |
+| ObjectId | PyMongoのObjectIdのみ。取得層内の一時結合に限定 |
+
+BSON int64はPyMongoのInt64、int32は厳密なintとして区別し、元の符号付き幅を検査する。符号なし対象に限り、負の値vを v+2^bits へ変換する。高さ・時刻・件数等にこの変換を適用しない。浮動小数・数値文字列をBSON整数として許容しない。generic binaryのPyMongo bytes表現とsubtype 0のBinary表現を許可し、他subtype・不正長は拒否する。配列/文書は対象構造に従って個別に検査する。
+
+REST U64項目は厳密なJSON整数またはASCII十進数字1〜20桁（対象項目のみ）。U32/列挙はJSON整数。設定の十進文字列は1〜20桁、または1〜3桁＋3桁区切りのアポストロフィ（合計20桁以内）、16進文字列は0x＋1〜16桁、または1〜4桁＋4桁区切りのアポストロフィ（合計16桁以内）。秒表現は十進＋s。項目ごとの上限と符号なし・正値制約を検査する。符号・空白・指数・小数・区切り誤りは暗黙補正しない。boolはJSON boolまたは6.3の明示文字列のみ。Nodewatchの高さ・rolesはJSON整数のみ。既知のNodewatch版文字列・endpointは最大2048文字、制御文字を含まない文字列とする。URIはHTTP(S)、ホストあり、有効なポート、資格情報なしを要求し、アクセスは行わない。
+
+UTCの実行・取得時刻はtimezone-awareな時刻から整数ミリ秒へ変換し、実行時間の測定はmonotonicで行う。秒→ms変換や数値解析にfloatを介さない。精度・丸め・JSON表現の契約はSTEP 2/4で決める。
+
+実アドレスのチェックサム、ネットワーク、Aliasの識別・解決は5.4を適用する。meta.addressesは対象版TransactionMapperのUnresolvedAddressSetに対応する24バイト識別子集合として扱い、既存指標互換のため値を自動解決しない。有効な実アドレスと有効なAlias表現を区別し、無効な値・欠損を正常な空集合に変換しない。監視アドレスとの関連件数は既存のトップレベル集合との一致であり、実入出金とは独立する。重複集合要素は1識別子として扱い診断する。未知の識別子表現は当該集合指標を未確認にする。
+
+### 7.2 共通状態の機械可読名
+
+参照契約設計3.1の5軸を以下の固定語彙で表す。最初の4軸は取得・データ・集計状態、最後の軸は参照層の処理結果であり、取得関数が問い合わせ結果を決めない。
+
+| 軸 | フィールド名 | 値（日本語対応） |
+| --- | --- | --- |
+| 取得 | acquisition | acquired=取得済み、not_acquired=未取得、failed=取得失敗、out_of_retention=保持範囲外 |
+| 完全性 | completeness | complete=完全、partial=部分、gap=欠損、mismatch=検証不一致、not_computable=算出不能、unverified=未確認 |
+| 確定 | finality | finalized=確定、provisional=暫定、revoked=取消（置き換え）、not_applicable=対象外（スナップショット） |
+| 鮮度 | freshness | normal=通常、delayed=遅延、unknown=不明 |
+| 問い合わせ結果 | outcome | success=成功、partial_result=部分結果、no_matches=該当0件、unknown_metric=未定義指標、unsupported_condition=非対応条件、out_of_retention=保持範囲外、not_acquired=未取得、invalid_input=不正入力、temporarily_unavailable=一時的に利用不能、failed=失敗 |
+
+取得対象が複数の範囲・データ種別で異なる状態を持つ場合は個別範囲の状態を保持する。acquiredは取得の成功を表すだけで、完全・確定・最新を保証しない。失敗した操作から受信途中のデータは完全な取得成功としない。独立して完了した操作は別のacquiredとして保持できる。out_of_retentionはSTEP 3/4の実際の保持状態から決定し、元DBの応答失敗を保持範囲外とみなさない。
+
+完全性は指標・対象範囲に依存する。completeは要求された入力と照合が揃った場合、partialは有効部分を提供できるが不足がある場合、gapは必要なデータの欠損、mismatchは要求される照合が矛盾、not_computableは定義上または入力不足により算出不能、unverifiedは値を得ても必要な根拠を確認できない場合。異常の種類と有効部分の有無を理由・coverageで別に保持する。複数条件が重なる場合は、出力の根拠そのものに不一致があるならmismatch、根拠のある有効部分だけを提供できるならpartial、必要入力がなく欠損ならgap、入力はあるが定義上算出不能ならnot_computable、入力の意味・網羅性が未確認ならunverifiedを基本とする。集約時の指標別適用はSTEP 2で具体化する。Nodewatchの網羅性・元鮮度が不明な場合にcompleteを付与しない。
+
+finalizedはF以下という条件だけで付与せず、世代・ハッシュ・対象入力の確認と採用済み確定結果を必要とする。欠損は確定対象範囲の欠損として記録し、値の確定済み状態とは区別する。まだ結果が存在しない内部状態ではfinalityをnullとし、requested_finality/対象境界を別に保持する。取消は旧版の状態遷移であり、新規取得失敗を意味しない。M05/M11スナップショットはnot_applicable。公開結果でのnullと対象範囲の表現はSTEP 4で定める。
+
+### 7.3 理由コードと異常の局所化
+
+理由コードはlower_snake_caseの固定文字列とし、未知コードを正常として扱わない。取得層は自由文を機械判定に使わせず、必要な位置・種別・件数を付したIssueを返す。初期の共通コードは次の通り。詳細コードの追加は互換性を維持し、意味を変更する場合は契約版を更新する。
+
+| 分類 | 初期コード |
+| --- | --- |
+| 接続・取得失敗 | connection_failed, authentication_failed, timeout, http_error, rate_limited, invalid_response, source_missing, unsupported_operation |
+| 取得制約 | index_unavailable, index_incompatible, row_limit_exceeded, byte_limit_exceeded, element_limit_exceeded, budget_exhausted, deferred |
+| 型・構造 | field_missing, field_null, invalid_type, invalid_range, invalid_binary, invalid_address, invalid_structure, duplicate_record, duplicate_index, unsupported_version, unknown_type, unknown_role_bits |
+| チェーン整合性 | identity_evidence_missing, network_mismatch, generation_mismatch, seed_mismatch, finalized_evidence_missing, finalized_hash_mismatch, finalization_regressed, anchor_evidence_missing, block_missing, block_link_mismatch, block_hash_changed, timestamp_order_mismatch |
+| 依存データ | transaction_count_mismatch, aggregate_parent_mismatch, fee_mismatch, statement_count_missing, statement_count_mismatch, receipt_mismatch, resolution_missing, resolution_ambiguous, settings_unverified, settings_mismatch |
+| 観測品質 | coverage_unverified, source_observation_time_unknown, source_freshness_unknown, chain_identity_unverified, scope_missing, invalid_node_height |
+| 鮮度 | collection_delay, source_delay, awaiting_finalization |
+
+Issueはcode、source（mongo/rest/nodewatch）、operation/data_kind、network、generation_id（確認できた場合）、対象高/範囲またはsnapshot/scope、field（固定フィールドパス）、対象識別子（安全な正規化済み根拠がある場合）、affected_count、severity、dispositionを持つ。severityはdiagnostic/warning/error、dispositionはcontinue/defer/discard/stop_network。生値・接続情報・メッセージ内容・秘密情報を含めない。理由の深刻度だけで停止判断しない。コードと対象範囲・照合段階から1-2の規則を適用する。
+
+| 異常 | 処理単位 |
+| --- | --- |
+| optionalフィールドの欠損 | 依存指標のみ。未使用フィールドは品質低下の根拠にしない |
+| 金額・時刻・鍵・Alias等の不正 | 当該値と依存指標。識別可能な他データは継続 |
+| 取引親子・件数・Receipt照合不一致 | 当該ブロックと依存する指標。取得元の矛盾を隠さない |
+| ブロック高/ハッシュ/世代を特定不能 | 当該レコードの採用不可、連続性の欠損を記録 |
+| 暫定ハッシュ変化 | 該当チャンク再取得、旧暫定の取消判断は3.5 |
+| 登録済み世代・保存済み確定ハッシュ不一致 | 該当ネットワークのオンチェーン処理停止 |
+| 確定アンカーの根拠不足・F後退 | 当該実行のオンチェーン処理保留、保存済み確定値維持 |
+| Nodewatchの一部不正行・scope失敗 | 行・フィールド・scope別に品質を付与。他取得元を止めない |
+
+異常値を0に置換しない。欠損と仕様で省略可能な空値を区別する（例: 既知版Transferのmessage省略は5.3に従う）。未知種別・未知versionでも共通構造と意味が確認できる件数は保持可能だが、未知の固有bodyを既知版と同一視しない。未知の追加フィールドは使用しない。未取得・不正な型はnullと理由を返し、フィールドごとに有効性を保持する。
+
+### 7.4 鮮度
+
+データの収集鮮度と元データの鮮度を別々に保持する。基本設計5.5の初期値は暫定45分、確定30分窓終端75分、ノード観測45分。閾値を超えた場合をdelayed、判定根拠がない場合をunknownとする。通常は閾値内と確認できた範囲に限る。最新参照の判定は参照時刻に行い、過去期間の古さそのものを収集障害としない。収集遅延、元データ遅延、確定待ちは独立した理由として複数付与可能。取得日時を元の観測日時として代用しない。新しい正常取得がなければ前回成功時刻を更新しない。鮮度判定に必要な境界・時刻・設定値を統計/参照層に渡す。判定の実行タイミングとAPI表現はSTEP 2/4/5へ引き継ぐ。
+
+### 7.5 統計処理への引継ぎ契約
+
+取得層は各固定操作の型付き結果と品質を返す。実行・対象範囲・データ種別を明示する。以下は内部論理名でありSQLiteテーブル・公開JSON Schemaそのものではない。
+
+| 要素 | 主なフィールド |
+| --- | --- |
+| RunContext | run_id, network_identifier, generation_id, identity_status, settings_version, started_at_ms, H/F/P, H/F hashes, verified_anchor |
+| AcquisitionResult | run_id, source, operation, requested_range/scope, acquisition, requested_finality, started_at_ms, finished_at_ms, source_observed_at_ms, source_freshness, records, coverage, issues |
+| Coverage | data_kind, requested_height_ranges, received_height_ranges, validated_height_ranges, missing_height_ranges, mismatched_height_ranges, expected_count, received_count, valid_count, invalid_count, count_verified, continuity_verified |
+| TypedRecord | generation_id, block identityまたはsnapshot identity, 固有の正規化値、field_issues、source evidence |
+| Issue | 7.3の固定コード・適用対象・件数・処置 |
+
+高さ範囲は両端を含む整数区間の正規化リストとする。未確認のexpected_count等はnull、正常な0件は0。received/validated/集計採用の各範囲を同一視しない。countはdata_kind・対象範囲ごとに意味を明示する。連続性・件数照合が適用外または根拠不足の場合はnullで理由を記録する。Nodewatchは高さ範囲の代わりにsnapshot/scope・行数・有効/不正件数を持つ。field_issuesは必要な欠損・矛盾だけを疎に記録し、全フィールドに同じ品質構造を複製する必要はない。
+
+統計層は型付きレコードとcoverageから指標ごとの必要入力・母数・品質を判定する。取得層が平均・中央値・期間比較・イベント優先度等を算出しない。欠損を飛び越えた範囲の保存と連続カーソルの進捗は分離し、保存・採用改訂・進捗更新の原子性はSTEP 3で定める。公開CLIのoutcome、参照ID、エラー形式はSTEP 4で具体化する。再試行・収集停止・再開はSTEP 5の責務。
+
+### 7.6 STEP 1の完了と残る限定確認
+
+1-1〜1-6の取得・正規化設計を完了とし、STEP 2へ進む。凍結基本設計、旧実装・資料、対象版ソースで設計できる範囲を確定した。追加Statement索引と実機フィールド、追加RESTモザイク/Receipt設定、過去の設定適用根拠、Nodewatchの網羅性・元観測時刻は現行実機では未確認。これらは取得契約・品質として扱い、情報が実際に必要になった時点で資料から判断不能なものだけ限定確認する。実装・試験・旧Phase 0/1の再開は行わない。統計・保存・参照・運用の設計と統合レビューが済むまでは詳細設計全体を凍結しない。
