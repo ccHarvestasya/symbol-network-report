@@ -9,7 +9,7 @@
 | 項目 | 内容 | 対象 | 状態 |
 | --- | --- | --- | --- |
 | 2-1 | 集計基盤・期間境界・合成方式 | 共通 | 確定 |
-| 2-2 | ブロック・Difficulty・取引・手数料 | M01/M02/M03/M09 | 未着手 |
+| 2-2 | ブロック・Difficulty・取引・手数料 | M01/M02/M03/M09 | 確定 |
 | 2-3 | ハーベスト・送金・アカウント・モザイク | M04/M06/M07/M08/M10 | 未着手 |
 | 2-4 | チェーン状態・ノード観測 | M05/M11 | 未着手 |
 | 2-5 | 期間比較・既存日次統計との互換性 | M12 | 未着手 |
@@ -92,3 +92,96 @@ M05/M11の15分窓は観測点の帰属・時系列整理の単位とし、オ�
 ### 2.8 引継ぎ
 
 次は2-2のM01/M02/M03/M09。論理中間値を決めた後、STEP 3で物理スキーマ・永続化単位を設計する。実装・実機検証・試験は行わない。基本設計を変更しない。
+
+## 3. STEP 2-2 ブロック・Difficulty・取引・手数料（確定）
+
+2026-12-02: 凍結済み統計指標設計M01/M02/M03/M09、既存機能整理1/2、取得設計4.2〜4.7・5.3・7を具体化する通常の詳細設計判断。既存日次との互換値は別定義とし、確定条件の違いを明示する。
+
+### 3.1 指標の共通契約
+
+機械可読metric_idは分類名.指標名（lower_snake_case）の固定文字列、初期definition_version=1とする。分類M01〜M12はカタログ上の分類IDとし、値のIDとは区別する。単位は count、byte、ms、s、ratio（0..1）、difficulty_raw、atomic_unit、fee_multiplier（atomic_unit/byte）、height 等、必要に応じ currency_mosaic_id と divisibility を伴う。出力の整数・有理数・集合/分布の公開スキーマはSTEP 4で定める。比率の内部値は分子/分母で保持し、百分率表示は別。整数和は任意精度、平均・偶数個中央値も正確な有理数で扱う。
+
+全指標の入力にはネットワーク、世代、要求期間、確定/暫定条件、定義版、対象範囲・品質を伴わせる。スナップショットを除きブロック時刻で帰属し、2.3の境界を適用する。以下の各表でby_type等の分布は型付きキー・値・有効母数を持つ構造化結果とし、未知の有効コードを既知種別に丸めない。必要なフィールドの欠損だけを依存指標へ伝える。参照フィルターの正式契約はSTEP 4でカタログ化する。
+
+### 3.2 M01 ブロック統計
+
+| metric_id | 単位 | 定義 |
+| --- | --- | --- |
+| block.count | count | 識別・時刻・対象範囲が有効なブロック数 B |
+| block.count_by_type | count map | 有効なblock_typeごとのB。Normal/Importance/Nemesisを分離、未知コードも別キー |
+| block.empty_count | count | 有効なtop_level_count=0のブロック数 E0 |
+| block.empty_ratio | ratio | E0/B（完全値は対象Bすべての空判定を要する） |
+| block.size_total | byte | 有効なblock.sizeの総和 |
+| block.size_mean | byte | サイズ総和/有効サイズ数 |
+| block.size_min | byte | 有効サイズの最小 |
+| block.size_max | byte | 有効サイズの最大 |
+| block.interval_mean | ms | 有効生成間隔の総和/有効間隔数 |
+| block.interval_median | ms | 有効生成間隔の正確な中央値 |
+| block.interval_min | ms | 有効生成間隔の最小 |
+| block.interval_max | ms | 有効生成間隔の最大 |
+| block.interval_distribution | count map | 指定階級ごとの有効生成間隔数 |
+| block.interval_within_period_mean | s | 既存日次互換の期間内間隔。完全かつ連続した対象の(最後の時刻−最初の時刻)/(B−1)/1000 |
+
+全ブロック数と、有効種別数、空判定数、サイズ有効数、間隔有効数は別母数。対象高・時刻の先頭/末尾（実際の高・UTC時刻・block_hash）を共通根拠に持つ。要求期間と実対象範囲を区別し、取得できた最終高を完全な期間の終端と誤認しない。空判定はblockメタデータを根拠とし、取引照合で矛盾が判明した高の空判定を不明とする。取引取得失敗だけで、有効なblockメタデータ由来の空判定を無条件に無効化しないが、未照合の根拠状態を明示する。空率の分母は全対象ブロック数。空判定が欠けたとき、既知の空数を全体の正確な空率としない。有効部分を示す場合は空判定できた対象に限定した部分値と母数を明示する。
+
+生成間隔は h>=2 に対して timestamp(h)-timestamp(h-1)。両ブロックの世代・連続高・previousBlockHash・時刻が有効な場合のみ採用し、対応版の厳密な時刻増加を要求する。0/負の間隔は異常とし、有効値の度数に加えない。Nemesisには前ブロックがなく適用外であり欠損としない。間隔の帰属は後続ブロックhの時刻。期間外の直前高は入力根拠のみで件数に入れない。欠損高をまたいで間隔を作らない。直前高の変更・補完はh+1の窓にも影響する。
+
+互換指標は対象期間の最初と最後のブロック時刻、Bを用いる。B<=1ならnull。期間内の全対象・連続性・時刻順が確認できない場合、端点差を欠損込みの正しい平均として返さない。種別フィルターを適用した飛び飛びのブロック列へこの互換式を使用しない。通常の生成間隔の種別絞り込みは後続ブロック種別で選択し、直前高は全種別から取得する。
+
+分布の正確な中間値はinterval_ms→countの度数。初期表示階級はms単位の半開区間 [0,10000),[10000,30000),[30000,60000),[60000,120000),[120000,300000),[300000,+∞)。階級境界と版を明示する。中央値は度数の累積順位、偶数の場合は中央2値の平均とする。階級値から中央値を推定しない。基礎窓中間値は全体/種別ごとの件数、空判定の有効数・空数、サイズ有効数・総和・min/max、間隔有効数・総和・min/max・値別度数、先頭/末尾の高・時刻・根拠。保持ブロック明細から任意境界を再計算可能とする。
+
+### 3.3 M02 Difficulty
+
+| metric_id | 単位 | 定義 |
+| --- | --- | --- |
+| difficulty.latest | difficulty_raw | 対象期間内の最終高のDifficulty原値 |
+| difficulty.mean | difficulty_raw | 有効Difficulty総和/有効ブロック数 |
+| difficulty.min | difficulty_raw | 有効値の最小 |
+| difficulty.max | difficulty_raw | 有効値の最大 |
+
+ブロックごとの原値はBlockRecordで保持。固定窓推移は同じmetric_idのtimeseriesであり別指標を増設しない。平均はブロック数による算術平均で、時間加重ではない。原値はU64、総和は任意精度。最終高の値が欠損ならlatestはnullとし、以前の有効値を最終高の値として返さない。最終高自体が未確認の場合も部分性を明示する。有効値が0件なら平均・min/max/latestはnull。初期表示の10^12換算は原値と区別し、meanの分子/分母も維持する。基礎窓中間値は有効数・総和・min/max、最後の対象高/値/品質。block_typeによる絞り込みは対象ブロック明細または対応中間値で可能。取引・Receipt不良を独立したDifficulty品質へ波及させない。
+
+### 3.4 M03 トランザクション
+
+T=トップレベル取引件数、E=Embedded件数、V=T+E。Tは単独取引とAggregate親を含む。親と子の区分は取得設計4.3、5.3、件数照合は4.7。Cosignatureは取引ではない。未承認/partial poolを含めない。
+
+| metric_id | 単位 | 定義 |
+| --- | --- | --- |
+| transaction.top_level_count | count | T |
+| transaction.embedded_count | count | E |
+| transaction.total_count | count | V |
+| transaction.count_by_type | count map | type別のtop_level/embedded/total |
+| transaction.aggregate_complete_count | count | top-level type=0x4141の件数 |
+| transaction.aggregate_bonded_count | count | top-level type=0x4241の件数 |
+| transaction.embedded_count_by_parent | count map | Aggregate親ごとの子数。親キーと高・根拠を伴う |
+| transaction.transfer_count | count | type=0x4154のtop-level/embedded/total |
+| transaction.encrypted_format_transfer_count | count | 5.3のencrypted_format=trueのTransfer数、top-level/embedded/total |
+
+親ごとの件数は対象取引の保持明細から計算し、完全な親子照合を要する。取引明細削除後も任意の親ID別件数を返すための無期限親別索引は必須としない。親別結果の過去に保存された改訂は保持規則に従う。親に子が0件という結果は、対応版の妥当性と全入力を確認できる場合のみ採用する。通常/Embedded/合計は一つの型付き区分を持つ構造化結果として返す。単独取引だけの件数はTから確認済みAggregate親等を区別できる場合に導出可能とし、新しい必須指標にはしない。
+
+各ブロックでT=meta.transactionsCount、V=meta.totalTransactionsCountを照合する。範囲外、高・親ハッシュ・内部位置不一致、重複、未知構造等を品質に反映する。type未知でも共通構造・親子関係が確認できれば件数に残す。未知のbodyをTransferとして解釈しない。Transferの暗号化形式は先頭0x01・29バイト以上だけを条件とし、encrypted_format=nullをfalse扱いしない。本文・暗号文は保持しない。
+
+基礎窓中間値はT/Eと有効なtype/placement別件数、Transfer数、暗号化形式true/false/unknown数、対象ブロック・取引数の照合根拠と品質。基本指標の任意境界・親ごと等は取引明細の保持範囲で対応する。取引type/placementは対応中間値で古い15分境界も絞り込み可能。親ハッシュ、個別取引、その他複合条件は必要明細または専用の正確な中間値が存在する場合に限る。監視アドレス/関与アドレスの意味と対応範囲はM07/M08で定める。フィルターで全ブロック件数と取引選択件数を混同しない。
+
+### 3.5 M09 手数料
+
+各ブロックbのBSON meta.totalFeeの原値をF_b、各トップレベル取引tのシリアライズサイズをs_t、所属ブロックのFee Multiplierをm_bとする。実支払計算値 f_t=s_t*m_b（atomic_unit）。
+
+| metric_id | 単位 | 定義 |
+| --- | --- | --- |
+| fee.total | atomic_unit | ブロックmeta.totalFeeの総和 |
+| fee.transaction_paid | atomic_unit | 個別トップレベル取引のf_t（明細） |
+| fee.transaction_paid_total | atomic_unit | 選択した有効トップレベル取引のf_tの総和 |
+| fee.transaction_mean | atomic_unit | 同じ対象集合のf_t総和/トップレベル件数 |
+| fee.multiplier_distribution_all | count map | 有効な全ブロックのm_b→件数 |
+| fee.multiplier_distribution_nonempty | count map | top_level_count>0と判定できるブロックのm_b→件数 |
+
+ブロック手数料総和はブロックメタデータ由来、取引別手数料はsize×multiplier由来。全トップレベル取引の取得が完全であれば各ブロックのΣf_t=F_bを照合する。取引取得失敗だけでブロック原値を無効化しないが、未照合の状態は記録する。照合が不一致の場合は依存結果にmismatch/partialを反映し、両者を勝手に補正・置換しない。Nemesis等の特殊な計算規則により照合の適用根拠が確認できない場合はunverifiedとする。fee.transaction_meanの分母は分子と同じ選択条件の有効なトップレベル取引とし、欠損を含む全体平均と称しない。Embeddedには独立した実支払手数料を配賦しない。Aggregateのsizeは親全体（子と連署を含む）であり、子のsizeや最大手数料maxFeeを加算しない。Fee Multiplier=0は有効な値。ブロック手数料とHarvest Fee Receipt（インフレ配分を含む）は別物。
+
+単位は設定で確認済みのネイティブ通貨の原子単位とし、divisibilityの未確認で原値を捨てない。単一の通貨・単位として比較できない入力を無条件で合算しない。分布は正確な整数値→件数で保持する。任意の表示階級は参照/利用側で度数から合成できる。全ブロック/非空ブロックの母数を別々に保存し、空判定不明な高は非空分布の確定件数に入れない。
+
+基礎窓中間値はblock.total_fee有効数・合計、multiplierの全/非空別度数と対象数・有効数、取引別f_tの有効数・合計（全体およびtop-level type別）、照合品質。fee.totalとmultiplier分布はブロック系（block_typeフィルター可）、取引別手数料と平均は取引系（top-level typeフィルター可）。Embedded指定の実支払指標は対象外/非対応として返し0を捏造しない。ブロック手数料を取引typeで絞り込む代わりにfee.transaction_paid_totalを用いる。明細取得や個別取引条件は実際の保持範囲に制限する。
+
+### 3.6 品質と保存への引継ぎ
+
+各指標は2.7と取得設計7.2の状態を利用する。正常な完全空集合の件数/総量は0、平均・比率・最小/最大・中央値はnull。欠損・未確認の0件は正常な0と区別する。期間境界が未確認の場合は取得済み部分だけの集計であることを示す。数値がnullでも理由と母集団を返す。確定/暫定は2.3に従い、同一高を二重に数えない。正確な中間値と品質・根拠をSTEP 3へ引き継ぐ。個別指標の公開JSONの型・フィルター対応表・参照件数上限はSTEP 4で具体化する。既存の日次指標IDとの対応と比較規則は2-5で決める。次は2-3（M04/M06/M07/M08/M10）。基本設計の変更、実装、実機検証・試験は行わない。
