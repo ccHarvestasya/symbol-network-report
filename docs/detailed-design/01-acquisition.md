@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 1-1 | 取得層の構造・正規化モデル | 確定 |
 | 1-2 | チェーン世代の識別・取得境界 | 確定 |
-| 1-3 | MongoDBフィールド対応・取得クエリ | 未着手 |
+| 1-3 | MongoDBフィールド対応・取得クエリ | 確定 |
 | 1-4 | Alias解決・Receipt・取引固有情報 | 未着手 |
 | 1-5 | REST・Nodewatch取得仕様 | 未着手 |
 | 1-6 | 型変換・取得品質・異常データ | 未着手 |
@@ -130,3 +130,109 @@ ChainObservation/AcquisitionResultには少なくとも run_id、network_identif
 ### 3.7 残る確認事項
 
 具体的なMongoDB索引・フィールドの型、RESTの設定・divisibility取得方法、時間境界クエリ、状態コード、原子的保存単位は後続項目で具体化する。現時点では旧実装と凍結文書で本項目を設計可能であり、実機確認・実装・試験は行わない。
+
+## 4. STEP 1-3 MongoDBフィールド対応・取得クエリ（確定）
+
+2026-12-02: 基本設計4.1、7.1、8.2と統計指標設計M01〜M12を具体化する通常の設計判断。参照資料は旧実装mongo_reads.py、mongo_normalization.py、profile_data/mongodb.json、旧P0-02/04/05の記録。旧P0-02ではMainnet/Testnet双方の主要3コレクションの索引と主要BSON型を確認済み。旧P0-04では件数・手数料・親子対応と対象版ソースの照合を実施済み。既存記録は全履歴・全バージョンの保証ではない。新たな実機検証は行わない。
+
+### 4.1 取得対象と責務
+
+DBはcatapultを対象とする。blocks、transactions、finalizedBlocksは本節で取得契約を具体化する。transactionStatements、addressResolutionStatements、mosaicResolutionStatementsはM04/M06/M07等に必要な取得対象とするが、具体的なフィールド・索引・Receipt Source・解決規則は1-4で定める。現行accounts/mosaics/namespacesの状態、unconfirmedTransactions、partialTransactions、その他のコレクションは定型収集対象外。現在のリンクや残高を過去の取引の根拠にしない。
+
+MongoReaderは固定の読み取りメソッドのみを提供し、MongoClient/Database/Collectionを外部に渡さない。無認証は同一ホストのloopbackへ固定し、認証時は読取専用アカウントを使用する。接続先自動発見・自動切替を行わない。設定値は管理者の設定からのみ受け付ける。固定find、必要な索引メタデータ・接続確認の読み取りだけを許可し、全件走査・書込・索引追加・任意コマンド・任意集約を行わない。
+
+### 4.2 blocksのフィールド対応
+
+BSON longは64bit符号付き、intは32bit符号付き、binはgeneric binary subtype 0を指す。U64/U32は対象フィールドに限って符号なしビット復元し、Python intとする。高さ・時刻は索引の符号付き範囲を超えないこと。詳細な型検証は1-6で定める。
+
+| MongoDBフィールド | BSON | 正規化名・型 | 依存 |
+| --- | --- | --- | --- |
+| block.height | long | height: int (1..2^63-1) | 共通 |
+| block.timestamp | long | timestamp_ms: int (Symbol原時刻、0..2^63-1)、timestamp_utc_ms: int | M01〜M10 |
+| meta.hash | bin32 | block_hash: bytes | 共通 |
+| block.previousBlockHash | bin32 | previous_block_hash: bytes | 連続性 |
+| block.network | int | network_identifier: int | 世代照合 |
+| block.type | int | block_type: int | M01 |
+| block.version | int | version: int | 構造の解釈 |
+| block.size | int | size: int (正の値) | M01 |
+| block.difficulty | long | difficulty: U64 | M02 |
+| block.signerPublicKey | bin32 | signer_public_key: bytes | M04 |
+| block.beneficiaryAddress | bin24 | beneficiary_address: bytes | M04 |
+| block.feeMultiplier | int | fee_multiplier: U32 | M09 |
+| meta.totalFee | long | total_fee: U64 | M09/M04 |
+| meta.transactionsCount | int | top_level_count: int (非負) | M01/M03 |
+| meta.totalTransactionsCount | int | total_transaction_count: int (非負) | M03 |
+
+1-1のブロック時刻はUTCミリ秒を正規化後の時刻とし、取得根拠としてSymbol原時刻も保持可能とする。型の名前は内部契約候補であり、保存列名はSTEP 3で決める。BlockRecordに必要な共通フィールドのprojectionは上表。_idは不要。Normal=0x8143、Importance=0x8243、Nemesis=0x8043。高1とNemesisを対応させ、Nemesisは通常・Importanceとは別分類として扱う。未知種別は高・ハッシュ等が有効なら一般のブロック件数には残し、種別依存指標の品質に反映する。
+
+旧Importance固有のharvestingEligibleAccountsCount、votingEligibleAccountsCount、totalVotingBalance、previousImportanceBlockHashは現在のM01〜M12の必須指標に直接必要でないため初期projection・保存の必須項目としない。meta.generationHashも取得必須としない。generationHashSeedとは別のフィールドである。
+
+### 4.3 transactionsの共通フィールド
+
+| MongoDBフィールド | BSON | 正規化名・型 | 適用 |
+| --- | --- | --- | --- |
+| _id | ObjectId | 一時親子結合キー | 全行（永続IDには使わない） |
+| meta.height | long | height: int | 全行 |
+| meta.index | int | index: int (非負) | 全行 |
+| transaction.type | int | transaction_type: int (0..65535) | 全行 |
+| transaction.version | int | version: int | 全行 |
+| transaction.network | int | network_identifier: int | 全行 |
+| transaction.signerPublicKey | bin32 | signer_public_key: bytes | 全行 |
+| meta.hash | bin32 | transaction_hash: bytes | トップレベル |
+| transaction.size | int | size: int (正の値) | トップレベル |
+| transaction.maxFee | long | max_fee: U64 | トップレベル、実支払と区別 |
+| meta.addresses | array of bin24（既存関与アドレスの意味に従う） | involved_addresses: set[bytes] | トップレベル、M07/M08 |
+| meta.aggregateId | ObjectId | 一時親結合キー | Embedded |
+| meta.aggregateHash | bin32 | aggregate_hash: bytes | Embedded |
+
+トップレベルはmeta.aggregateIdが存在しない行、Embeddedは存在し有効なObjectIdを持つ行。null/不正値をトップレベルとみなさない。Aggregate Complete=0x4141、Bonded=0x4241。親子関係の確認は同一チャンク内で行い、ObjectId・親の種別・高・ハッシュの一致を要求する。トップレベルのmeta.indexと親ごとのEmbedded meta.indexは対象版の0始まり連続性を確認する。トップレベルのキーは(generation_id, block_hash, transaction_hash)、Embeddedは親キーと内部index。ブロック高のみを永続キーとしない。Cosignatureは独立Txではない。連署者はM08の署名鍵集合に含めないため、cosignaturesの内容は初期必須projectionに含めず、Aggregateのsizeは連署を含む保存済みサイズを使用する。
+
+meta.addressesは既存日次集計における関与アドレスの意味を維持する。バイナリ幅・配列型・個々のアドレスの解釈は対応版の資料で1-6までに確認する。不正・欠損の配列は空集合とみなさず、M07/M08に反映する。親の関与アドレスをEmbeddedの実際の送金先に転用しない。必要なTransfer・操作の追加projectionは1-4で定め、原則同一の高さ範囲のfindに統合する。メッセージは形式判定のための一時入力に限り、本文・暗号文は永続化しない。
+
+### 4.4 finalizedBlocks
+
+block.height (long→正のint)、block.finalizationEpoch (int→U32)、block.finalizationPoint (int→U32)、block.hash (bin32→bytes) のみ。RESTの固定Epoch/Pointと一致する1行を取得し、固定F・ハッシュと照合する。Heightは非一意のため、高だけで確定記録を1件と仮定しない。観測時刻はReport側のREST観測時刻を使用し、確定が生じた時刻と同一視しない。
+
+### 4.5 固定読み取りクエリ
+
+L/Uは1-2の固定境界内のチャンク開始・終了高（両端含む）。BSON longで条件を組み立てる。Sは世代別epochで変換済みのSymbol原時刻。各findは必要フィールドだけの固定projection、既存索引へのhint、maxTimeMSを持つ。下表の索引名は旧P0-02記録に基づく。実行時に対応するキー・非partial・非sparse・非hidden等を確認し、必要時のみ固定queryPlannerで計画を確認する。索引不在・不適合は当該操作を利用不能とし、hintを外して再試行しない。実行計画の定期試験フェーズは設けない。
+
+| 操作 | filter | sort | hint | limit |
+| --- | --- | --- | --- | --- |
+| ブロック識別・ハッシュ再照合 | block.height = h または L..U | height昇順（範囲） | block.height_-1 | 2またはU-L+2 |
+| ブロック明細 | block.height in [L,U] | block.height:1 | block.height_-1 | U-L+2 |
+| 取引明細 | meta.height in [L,U] | meta.height:1 | meta.height_-1 | 上限+1 |
+| 時刻境界の直後 | block.timestamp >= S | block.timestamp:1 | block.timestamp_-1 | 1 |
+| 時刻境界の直前 | block.timestamp < S | block.timestamp:-1 | block.timestamp_-1 | 1 |
+| 確定ラウンド | block.finalizationEpoch=E AND block.finalizationPoint=Pnt | なし | block.finalizationEpoch_-1_block.finalizationPoint_-1 | 2 |
+
+range条件は $gte/$lte を使う。hash再照合のprojectionはblock.height、block.network、meta.hashに限定する。期間境界のprojectionはblock.height、block.timestamp、block.network、meta.hash、block.previousBlockHash。確定ラウンドのU32は対応するBSON int32ビット表現に変換し、等値検索を用いる。DB側でmeta.indexを含む複合ソートを要求しない。ブロック内の並び・親子結合はPython側で処理する。
+
+期間[start,end)を確定完全と判定するためには、各時刻境界の前後の隣接高・ハッシュ・時刻を確認する。終端以降の最初のブロックまでF以下で確認できること（終端と同時刻のブロックを含む）。Fの時刻より後の期間を完全扱いしない。開始が世代開始以前なら高1を境界として世代開始前を対象外と明示する。完全な空期間は連続した前後ブロックに挟まれ、その範囲が確認できた場合のみ0件とする。境界候補が固定H/F/Pを超えるときは集計対象に含めず、必要な確定・暫定範囲の境界が不足している場合は完全としない。時刻順序に矛盾があれば時刻境界に依存する集計を未確認とする。旧記録のtimestamp索引は一意であるが、同一時刻の取りこぼしを避ける条件は維持する。
+
+### 4.6 取得上限とエラー
+
+基本設計7.1の500ブロック、並列1、間隔100ms、サーバー側検索10秒、開始5分・強制終了10分、最大3試行、ネットワーク別上限を維持する。旧実装を参考に、取引取得の1チャンク初期上限を20,000行・受信BSON合計32MiB、カーソルbatchSizeを500行とする（通常の詳細設計判断。設定可能）。行上限+1または容量超過を検出したら未完了結果として破棄し、欠損/未処理を記録する。タイムアウト・行数/容量上限時はチャンクの高さ幅を半減して基本設計の最小50ブロックまで縮小する（もともと50未満の端数範囲はその幅を維持）。一回の予算・試行を超えて続けない。最小幅でも完了しなければその範囲を繰り越し、管理状態に明示する。上限変更は保証の弱体化を伴わない範囲の管理設定とする。カーソル完了前の取得分を完全データとして扱わない。Statementの追加上限は1-4で定める。接続・認証・索引・構造・件数不一致・時間/件数/容量超過は区別して記録する。認証失敗・索引不適合等、再試行で解決しない理由を無条件に再試行しない。
+
+### 4.7 チャンク内の照合・指標依存
+
+高さごとにT=トップレベル数、E=Embedded数、V=T+Eとし、対応版でT=meta.transactionsCount、V=meta.totalTransactionsCountを確認する。未知プラグイン等でメタデータの意味が保証できない場合は該当照合を未確認とし、共通構造の有効な件数は品質付きで保持可能とする。実支払手数料は各トップレベルsize×block.feeMultiplierの和をmeta.totalFeeと照合する。maxFeeを実支払としない。ブロック内全取引の取得が不完全なときは件数・手数料の照合を完全としない。符号なし整数の合計・積はPython intで計算する。
+
+| 指標 | 主入力・依存 |
+| --- | --- |
+| M01/M02 | blocks、生成間隔には直前高、空判定には有効なトップレベル件数 |
+| M03 | transactions＋blocks件数、暗号化形式には1-4のTransfer固有項目 |
+| M04 | blocks署名鍵・受益者、Receiptは1-4 |
+| M05 | REST固定境界＋blocks・finalizedBlocks照合 |
+| M06/M07 | transactions、関与アドレス、Transfer固有項目・Alias解決は1-4 |
+| M08 | トップレベル関与アドレス、トップレベル/Embedded署名鍵 |
+| M09 | blocks.total_fee、fee_multiplier、トップレベルsize |
+| M10 | transactions種別・操作固有項目（1-4） |
+| M11 | Nodewatch/REST（1-5）、MongoDB独自ノード集計なし |
+| M12 | 上記指標の保存済み結果・中間データ |
+
+取得不良は高・フィールド・データ種別ごとに識別し、依存しない有効な指標を一律に失敗にしない。個別指標の完全性判定はSTEP 2で定める。既存の確定済みハッシュ・世代の不一致は1-2の停止規則を優先する。
+
+### 4.8 残る事項
+
+1-4でReceipt/解決Statementのフィールド・索引、Transfer・操作固有フィールド、Alias解決の出典、追加取得上限を定める。1-6でBSON型の厳密な変換、meta.addressesの具体的な解釈、未知・欠損の状態コードを定める。旧資料にない部分は既存の対応版ソースから判断し、それでも機能設計に必要な情報が不足する場合のみ限定確認する。旧試験の再開・実装は行わない。
