@@ -134,3 +134,5 @@ mise exec -- uv run --locked --no-sync python tools/phase1/check_isolated_mongo.
 2026-11-29追記: [実機試験準備書10節](p1-06-live-preparation.md#10-運用者確認と管理者承認2026-11-29)にD1/D5の運用者確認とD2/D6/D9の管理者承認を記録した。現在は試験専用有効化コミットとTestnet T1の準備段階。世代登録・有効化、collect、Mainnet試験は後続判定まで保留する。上記の未承認・未実施記述は当時の経過として扱う。
 
 2026-11-29追記2: 62fa597で試験専用にMongoDB・Symbol RESTプロファイルを有効化した（NodeWatchは無効のまま、通常試験640件合格）。Testnetの設定・証拠の作成とT1の手順は[準備書11節](p1-06-live-preparation.md#11-試験専用の有効化とtestnet-t1の手順2026-11-29)。T1は未実施、D12は未承認。4〜5節の手順は要約であり、T1は準備書11節に従い、5節の2以降へ進まない。
+
+2026-12-01追記: 管理者がTestnetの登録・有効化（inspect合格が条件）と20 Height×2回の取得を承認した。実行は[準備書13節](p1-06-live-preparation.md#13-軽量化したtestnet試験2026-12-01承認)に従い、4〜5節と追記2の「5節の2以降へ進まない」に優先する。実機は未実施、Mainnetは未承認。
