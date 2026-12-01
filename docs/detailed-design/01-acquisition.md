@@ -12,7 +12,7 @@
 | 1-2 | チェーン世代の識別・取得境界 | 確定 |
 | 1-3 | MongoDBフィールド対応・取得クエリ | 確定 |
 | 1-4 | Alias解決・Receipt・取引固有情報 | 確定 |
-| 1-5 | REST・Nodewatch取得仕様 | 未着手 |
+| 1-5 | REST・Nodewatch取得仕様 | 確定 |
 | 1-6 | 型変換・取得品質・異常データ | 未着手 |
 
 ## 2. STEP 1-1 取得層の構造と正規化モデル（確定）
@@ -331,3 +331,105 @@ OperationRecordは取引識別子・高・ブロックハッシュ・type/versio
 ### 5.7 後続への引継ぎ
 
 1-5でenableVerifiableReceipts、世代別通貨設定等の取得元と適用根拠を具体化する。1-6で型・未知版・欠損の品質コードを定める。STEP 2では正のTransfer件数・自己送金・報酬総額・変更イベント等の依存関係と集計品質、STEP 3では根拠の保持形式を決める。旧実装の試験・実機検証・新規実装は行わない。
+
+## 6. STEP 1-5 REST・Nodewatch取得仕様（確定）
+
+2026-12-02: 基本設計4、5.2、5.5、7.1、7.2およびM05/M11を具体化する通常の詳細設計判断。旧http_reads.py、rest_normalization.py、nodewatch_normalization.py、profile_data/symbol-rest.json、profile_data/nodewatch.json、旧P0-03/06の記録を参照。追加の実機検証は行わない。旧Nodewatchプロファイルのruntime_enabled=false等の旧工程状態は現行設計の採否を拘束しない。
+
+### 6.1 HTTP共通取得契約
+
+RESTはネットワーク別の管理者設定の固定origin、Nodewatchは6.5の固定originを利用する。GETのみ、固定パスと固定パラメータを使用し、URL・任意クエリを参照CLIから受け付けない。接続先の自動切替・リダイレクト・環境変数によるプロキシ経由・Nodewatchが返したendpointへのアクセスを行わない。TLS使用時は証明書検証を必須とする。httpx.Client相当の接続再利用、同時接続1を採用する。
+
+基本設計7.1に従い接続5秒・読取15秒、初回含め最大3試行、実行全体の開始停止・強制終了予算を維持する。追加の通常設計値として1応答の受信上限16MiB、応答全体の期限30秒（残り実行予算との小さい方）、Nodewatch各一覧の行上限20,000行を設定可能な初期値とする。受信はストリームで上限を検査し、超過時は正常な部分一覧として採用しない。Accept: application/json、Accept-Encoding: identityを使用する。想定外の圧縮、HTTP 200以外、JSONの不正な型・構造、重複キー、非有限数を区別して拒否する。raw responseをログ・永続データに残さない。取得開始/完了UTC時刻、HTTPステータス、必要な取得メタデータ、理由コードのみ保持する。経過時間・予算はmonotonic clockで判定する。
+
+408/425/429/500/502/503/504、接続・一時的な読取失敗は予算内の再試行対象。Retry-After（秒またはHTTP-date）が有効なら待機の下限とし、実行予算に収まらなければ次回へ繰越す。認証失敗、非対応エンドポイント、恒常的な構造不正は無条件に再試行しない。404は対象欠損と操作の非対応を文脈で区別する。ネットワーク単位の失敗とNodewatch各scopeの失敗を隔離し、全データの一括失敗にしない。診断は接続先・資格情報・生応答を露出しない。状態コード・再試行の間隔詳細は1-6/STEP 5で定める。
+
+### 6.2 Symbol RESTの固定操作
+
+旧記録の対応REST 2.5.2/Catapult 1.0.3.11を初期フィールド契約の根拠とする。バージョンの観測と解釈可能性を記録し、未知版であることだけを理由に独立した既知共通項目を一律破棄しない。ただし意味が保証できない固有項目は未確認とする。REST版の確認不能は独立した診断値とし、世代・ハッシュの照合を省略しない。
+
+| 固定GET | 正規化フィールド | 取得タイミング |
+| --- | --- | --- |
+| /chain/info | height、latestFinalizedBlock.height/hash/finalizationEpoch/finalizationPoint | 各収集開始（H/F固定）、必要な終了時再確認 |
+| /node/info | networkIdentifier、networkGenerationHashSeed、version | 各収集開始・終了時の世代照合 |
+| /network/properties | 6.3の項目 | 各収集開始の世代・設定照合、必要な終了時再確認 |
+| /blocks/{height} | block.height/network/timestamp/previousBlockHash、meta.hash | 3.2/3.4で要求する高1・H・F・保存済みアンカー等 |
+| /mosaics/{mosaicId} | mosaic.id/divisibility/startHeight（適用根拠）、必要時duration | 世代登録・通貨設定変化・根拠不足時 |
+| /node/health | status.apiNode/db | 各収集開始、診断用 |
+| /node/server | serverInfo.restVersion | 各収集開始、診断用 |
+
+高は正の1..2^63-1の整数または厳密な10進整数文字列、timestampは0..2^63-1のSymbol epoch ms、epoch/point/versionはU32のJSON整数、networkIdentifierはU8、ハッシュ/seedは64桁16進→bytes32。REST versionは文字列、Catapult versionはU32の4バイトを上位から十進のドット区切りに変換する。healthはup/downをboolへ変換し未知値はnullとする。block要求高と返却高・networkの一致を確認する。H/Fの時刻は同一高のハッシュと組にし、観測時刻を付す。RESTのHのブロックはchain/info取得と同時点の原子的スナップショットとはみなさない。Fの時刻は3.2の照合結果と結び付ける。RESTのchain/infoやhealthが正常でもMongoDBの整合性を保証しない。取得した値からネットワーク全体の最新高やノード稼働を断定しない。
+
+/network/fees/transaction、ノードピア一覧、個々のアカウント・全モザイク一覧等は初期定型取得に含めない。手数料はMongoDBから算出し、原因調査等は利用側に委ねる。
+
+### 6.3 世代別設定
+
+[ネットワークプロパティ](https://docs.symbol.dev/guides/network/configuring-network-properties.html)、[Mosaic情報](https://docs.symboltest.net/en/devbook/mosaics/get-mosaic-info/) と旧REST設定の取得記録を根拠とする。
+
+| フィールド | 正規化値 |
+| --- | --- |
+| network.identifier | mainnet/testnetを登録ネットワークと照合 |
+| network.generationHashSeed | 32バイト、node/infoと登録seedに照合 |
+| network.epochAdjustment | 秒単位の非負整数 |
+| chain.currencyMosaicId | U64の非ゼロ実MosaicId |
+| chain.enableVerifiableReceipts | bool、文字列true/falseを厳密解釈（明示的なJSON boolも許可） |
+| chain.blockGenerationTargetTime | 秒単位の正整数、補助的な設定値 |
+
+設定文字列は対応版の秒接尾辞s、十進/16進と正しいアポストロフィ桁区切りを項目ごとに解釈する。空欄、float、未知単位・表現を0に補正しない。ネットワーク識別情報の欠損・矛盾は3.2の世代照合失敗として処理する。その他の設定項目が不明な場合は依存処理だけに品質を反映する。epochAdjustmentは同じnemesis/seedで確認した世代の起点情報として扱う。変更・不一致を通常の設定更新として無断採用しない。
+
+divisibilityは /mosaics/{mosaicId} のmosaic.idが設定currencyMosaicIdに一致すること、mosaic.divisibilityが対応プロトコル範囲内（0..6）、mosaic.startHeightが有効な場合はその根拠を確認する。IDは16桁の大文字16進をパスに使用し、ユーザー入力URLは使用しない。取得できない場合は過去に確認済みの同じ世代・同じ通貨の定義または管理者が登録した適用根拠を利用できる。未確認の6桁固定値で代用しない。現在のMosaic定義は当該定義の開始高・有効期間の根拠がある範囲のみ適用し、別世代・別の定義期間には流用しない。根拠が不足しても原子単位の整数値は保持し、表示換算を未確認にする。currencyMosaicId自体が未確認ならXYM識別依存指標も未確認とする。
+
+世代登録時に設定値・出典・確認時刻・適用開始高/終了高（未確認ならnull）を記録する。同一設定内容・適用根拠であれば版を増やさない。通貨・Receipt設定等の過去への適用は世代の設定資料・管理者登録の根拠による。取得時点の値だけで過去の適用境界を推測しない。enableVerifiableReceiptsは検証設定の根拠であり、trueだけでStatementの存在・完全性を保証しない。5.2のcount照合・5.5の生成規則と合わせて判定する。設定履歴の保存形式はSTEP 3で決める。
+
+### 6.4 チェーン状態の観測（M05）
+
+各実行でchain/infoの応答完了時刻を観測基準とし、H/F/epoch/point/hash、対応するH/Fの時刻、各照合結果を別フィールドとして保持する。H-F、H時刻-F時刻、観測UTC時刻-F時刻の計算入力を区別する。観測から観測へのFの差と停滞の観測時間を得られるようにする。欠測を補間せず、停滞の正確な開始/終了時刻を断定しない。集計方法はSTEP 2で決める。
+
+保存済み確定ハッシュ不一致・世代不一致による停止中も、取得できるchain/info等を観測として保持する。登録世代との対応が確認できない観測を当該世代の確認済み確定アンカーや統計に昇格しない。M05のオンチェーン確定軸は対象外（snapshot）とし、観測中のFが示す確定性とスナップショットの品質を区別する。
+
+### 6.5 Nodewatchの固定操作（M11）
+
+根拠は旧P0-06の公式OpenAPI 3.0.3 / info.version 1.0.0の取得記録（SHA-256 1d4f07516b49ed13ae951358b82a0c56515420fc6b4f051c1d105936c1dbbfb4）と旧実装。[公開OpenAPI](https://nodewatch.symbol.tools/static/openapi/openapi.yaml) は参考。実稼働APIへの新たなアクセスはしない。
+
+| ネットワーク | origin |
+| --- | --- |
+| Mainnet | https://nodewatch.symbol.tools |
+| Testnet | https://nodewatch.symbol.tools/testnet |
+
+各originから GET /api/symbol/nodes/api と GET /api/symbol/nodes/peer を順次呼び出す。共通queryは only_ssl=false、limit=0、order省略。limit=0は提供元契約の全件要求であり、ネットワーク全体の網羅性を保証しない。ページングは初期対応しない。/api/symbol/height と /api/symbol/nodes/count の提供元集計値は定型収集対象外。個別ノードへのアクセス・DNSによる重複判定・現在値による過去観測補完を行わない。
+
+Nodewatch収集周期は独立の設定で初期30分とする。各scopeの取得開始/完了時刻を保存し、同一収集グループIDで関連付ける。二つのHTTP応答を同一瞬間の原子的観測とみなさない。片方が失敗した場合、成功したscopeの観測だけ保存し、結合結果は部分または利用不能とする。前回成功したscopeを今回の観測へ混ぜない。空の正常応答は当該scopeの観測行数0であり、全ノード数0ではない。
+
+### 6.6 Nodewatchフィールド
+
+| 取得フィールド | 正規化値・用途 |
+| --- | --- |
+| mainPublicKey | bytes32またはnull、診断用の鍵集合 |
+| nodePublicKey | bytes32またはnull、診断用の鍵集合 |
+| endpoint | HTTP(S) URI文字列またはnull、観測レコードの区別に利用。接続先に使用しない |
+| version | 版文字列またはnull |
+| roles | U32 bitmaskまたはnull。Peer=1/API=2/Voting=4 |
+| height | 正の整数またはnull |
+| finalizedHeight | 正の整数かつheight以下（両方が有効な場合）、またはnull |
+| restVersion | 版文字列またはnull |
+| isHealthy/isSslEnabled | boolまたはnull |
+| finalizedEpoch/finalizedPoint/finalizedHash | 初期定型指標では必須取得・正規化しない |
+| name/balance/geoLocation等 | 初期指標の保持対象外 |
+
+不正値・欠損値は理由付きnullとし、0やfalseで代用しない。未知rolesビットを保持し、既知ビットの機能分類と未知ビットを区別する。各指標の対象行数・有効数・異常数を保持し、あるフィールドが不正な行の他の有効なフィールドまで破棄しない。文字列は上限付きで受け付け、データとして扱う。endpointの資格情報を含む形式・空欄は不正または欠損とする。実機旧記録で観測された空endpointや鍵の共有は、それ自体をノードの異常とみなさない。
+
+### 6.7 観測レコードと重複排除
+
+取得した各scopeの生のJSONオブジェクトについて、一時的に全フィールドの構造・型・値を比較する（オブジェクトキー順は無視、配列順は維持）。同一収集グループ・同一ネットワーク内で完全一致するレコードのみ重複として集計から除く。canonical digestを照合候補に利用可能だが、正規化後のnull等への縮退・公開鍵一致だけを同一性判定に使わない。異なるscopeでも完全同一なら結合件数で1件とし、両scopeの由来・件数は保存する。異なる観測時点のレコードを重複排除しない。非オブジェクト等の不正行は異常件数として保持し、正常レコードに混ぜない。正規化後の同じ値に縮退する異なる生レコードも別行として管理する。生JSONの永続化は不要で、必要な正規化フィールド・レコード識別子・scope・重複件数・品質のみ保持する。
+
+mainPublicKey/nodePublicKeyの一意数、キー欠損数は観測レコード数とは別の診断値。役割は組合せ別とビット別を区別し、ビット別合計は母数を超え得る。Votingロールを投票参加実績と同一視しない。API-onlyのscope名とrolesのAPIビットは異なる概念。物理ノード数・全ネットワークのノード数は提供しない。収集グループの結合値は2取得時点の範囲の観測であることを明示する。
+
+### 6.8 鮮度・世代対応
+
+Nodewatchは取得元が表明するネットワーク別に保存する。旧OpenAPI/実応答には世代識別情報や個別観測時刻がないため、チェーン世代との対応は原則未確認、source_observed_at=null、source_freshness=unknownとする。現在有効な世代を暗黙に付与しない。将来、明示された根拠が得られた場合だけ世代・観測時刻を確認できる設計とする。
+
+収集側の鮮度と元データ鮮度を別管理する。各scopeの最終取得成功時刻から45分超（基本設計初期値）で収集遅延。両scope結合の鮮度は必要なscopeの成功時刻/欠損を用い、片側の成功だけで全体を新鮮としない。HTTP Date/Last-Modified/Ageがある場合は取得メタデータとして記録できるが個別ノードの最終観測時刻とはみなさない。元データの鮮度・網羅性を確認できない限り全体品質は完全としない。取得成功、観測対象の完全性、鮮度、確定軸（snapshot）を分離し、取得不能時に古い値を最新値として返さない。
+
+### 6.9 引継ぎ
+
+1-6でREST/Nodewatchの厳密な型変換、品質理由コード、未知構造の扱いを統一する。STEP 2でM05/M11の算出と母集団、STEP 3で設定履歴・スナップショット・scope別保持、STEP 5で独立実行と予算配分を設計する。新規追加REST /mosaics/{mosaicId}・chain.enableVerifiableReceiptsは公開仕様に基づく設計であり、現行実機の応答は今回未検証。Nodewatchの内部識別・網羅性・元データ鮮度は未確認として扱えるため追加の実機検証を前提としない。基本設計変更・実装・試験は行わない。
