@@ -185,3 +185,21 @@ T=トップレベル取引件数、E=Embedded件数、V=T+E。Tは単独取引�
 ### 3.6 品質と保存への引継ぎ
 
 各指標は2.7と取得設計7.2の状態を利用する。正常な完全空集合の件数/総量は0、平均・比率・最小/最大・中央値はnull。欠損・未確認の0件は正常な0と区別する。期間境界が未確認の場合は取得済み部分だけの集計であることを示す。数値がnullでも理由と母集団を返す。確定/暫定は2.3に従い、同一高を二重に数えない。正確な中間値と品質・根拠をSTEP 3へ引き継ぐ。個別指標の公開JSONの型・フィルター対応表・参照件数上限はSTEP 4で具体化する。既存の日次指標IDとの対応と比較規則は2-5で決める。次は2-3（M04/M06/M07/M08/M10）。基本設計の変更、実装、実機検証・試験は行わない。
+
+### 3.7 M03 ブロック取引数容量使用率（ユーザー指示による追補・確定）
+
+2026-12-02、基本設計8.5に基づき追加。既存指標の意味・定義版は変更しない。新規指標はdefinition_version=1。旧P0-04の調査に加え、対応版の [BlockUtils.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/BlockUtils.cpp)、[NotificationPublisher.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/NotificationPublisher.cpp)、[MaxTransactionsValidator.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/coresystem/src/validators/MaxTransactionsValidator.cpp) を確認。DeepCountは登録済みプラグインに対して1+embeddedCountを加算し、BlockNotification.NumTransactionsに設定され、MaxTransactionsValidatorで上限と比較される。Nemesisは例外。対応版のNormal/Importanceで件数照合およびプラグインの意味が確認できた場合、D_b=T_b+E_b=meta.totalTransactionsCountとする。Cosignatureは除外する。適用設定C_b=chain.maxTransactionsPerBlock（正のU32）は取得設計6.3/7.7の世代・適用高根拠に従う。現在値を過去に無条件で適用しない。
+
+| metric_id | 単位 | 定義 |
+| --- | --- | --- |
+| transaction.capacity_used | count | 有効対象ブロックのD_b合計 |
+| transaction.capacity_available | count | 同じ対象ブロックのC_b合計（総容量、空き容量ではない） |
+| transaction.capacity_utilization | ratio | ΣD_b/ΣC_b（期間の容量加重使用率） |
+| transaction.capacity_utilization_min | ratio | min(D_b/C_b) |
+| transaction.capacity_utilization_max | ratio | max(D_b/C_b) |
+| transaction.capacity_full_block_count | count | D_b=C_bのブロック数 |
+| transaction.capacity_full_block_ratio | ratio | 容量到達ブロック数/有効対象ブロック数 |
+
+個別ブロックのD_b/C_bは保持するブロック根拠から参照可能とし、時系列は同じ指標の期間・粒度指定で提供する。空ブロックも通常/Importanceで入力が完全ならD_b=0として母数に含める。対象上限が一定なら期間使用率はブロック別使用率の算術平均と一致するが、上限変更をまたぐ場合は容量加重とする。最大/最小は有理数の比較で正確に選択する。Nemesisは適用外で欠損扱いにしない。未知ブロック/取引種別・版でDeepCountが不明な場合、上限未確認、件数不一致、D_b>C_bは容量計数を採用しない。上限超過は検証不一致（capacity_limit_mismatch）として記録し100%に丸めない。基本件数に利用可能な値は保持し、容量指標の不良を他の独立指標へ波及させない。利用可能部分の比率を期間全体の完全な値として返さず、対象数・有効数・欠損数・適用外数と理由を示す。完全な空対象では加算値・満杯数0、比率・min/maxはnull。
+
+基礎窓の中間値は同じ有効ブロック集合のΣD_b・ΣC_b、最小/最大使用率と根拠、対象/有効/欠損/適用外/満杯件数、設定版・品質。容量を計算できない高の上限だけを分母に混ぜない。無期限のブロック明細にD_b、C_b（または適用設定参照）、検証品質を保持し、取引明細削除後も任意境界で計算可能とする。block_typeによる対応フィルターを許容し、取引種別・アドレス絞り込みで全ブロック容量の使用率の意味を変えない。確定/暫定条件は2.3を適用。容量使用率は取引件数制限に対する混雑の参考指標であり、バイト数・ネットワーク帯域・未承認プール・処理遅延を直接表さない。異常判断や混雑度の評価は利用側に委ねる。任意の混雑閾値や追加の未承認プール観測を初期範囲に導入しない。STEP 3/4で保存項目・参照カタログを反映する。基本設計変更の記録以外の凍結内容は維持し、実装・試験・実機再調査は行わない。

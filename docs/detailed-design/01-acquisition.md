@@ -374,6 +374,7 @@ RESTはネットワーク別の管理者設定の固定origin、Nodewatchは6.5�
 | chain.currencyMosaicId | U64の非ゼロ実MosaicId |
 | chain.enableVerifiableReceipts | bool、文字列true/falseを厳密解釈（明示的なJSON boolも許可） |
 | chain.blockGenerationTargetTime | 秒単位の正整数、補助的な設定値 |
+| chain.maxTransactionsPerBlock | U32の正整数。適用高・設定版とともに保存。M03容量使用率用（2026-12-02追加） |
 
 設定文字列は対応版の秒接尾辞s、十進/16進と正しいアポストロフィ桁区切りを項目ごとに解釈する。空欄、float、未知単位・表現を0に補正しない。ネットワーク識別情報の欠損・矛盾は3.2の世代照合失敗として処理する。その他の設定項目が不明な場合は依存処理だけに品質を反映する。epochAdjustmentは同じnemesis/seedで確認した世代の起点情報として扱う。変更・不一致を通常の設定更新として無断採用しない。
 
@@ -535,3 +536,7 @@ Issueはcode、source（mongo/rest/nodewatch）、operation/data_kind、network�
 ### 7.6 STEP 1の完了と残る限定確認
 
 1-1〜1-6の取得・正規化設計を完了とし、STEP 2へ進む。凍結基本設計、旧実装・資料、対象版ソースで設計できる範囲を確定した。追加Statement索引と実機フィールド、追加RESTモザイク/Receipt設定、過去の設定適用根拠、Nodewatchの網羅性・元観測時刻は現行実機では未確認。これらは取得契約・品質として扱い、情報が実際に必要になった時点で資料から判断不能なものだけ限定確認する。実装・試験・旧Phase 0/1の再開は行わない。統計・保存・参照・運用の設計と統合レビューが済むまでは詳細設計全体を凍結しない。
+
+### 7.7 容量使用率追加に伴う取得契約の追補（2026-12-02）
+
+ユーザー指示（基本設計8.5）によりChainSettingsにmax_transactions_per_blockを追加する。/network/propertiesのchain.maxTransactionsPerBlockを6.3/7.1の十進設定文字列規則で正のU32へ正規化し、設定版・適用高の根拠とともに保持する。旧P0-03記録の2026-11-28時点では両ネットワーク6,000だが固定値としない。現在取得した値だけで過去の適用範囲を断定せず、世代設定資料・確認済み設定履歴等から適用範囲を特定する。適用根拠不足なら容量指標のみsettings_unverifiedとする。BlockRecordのtype、meta.totalTransactionsCount、取引の親子・件数照合は既存取得を利用する。対象版プラグインのDeepCountが確認できない場合は容量用の計数を未確認とする。追加のMongoDB問い合わせ・実機検証は不要。通常の取得で設定を確認する。保持中のブロック明細には検証済み容量計数、適用上限・設定版・品質（または同等の再現可能な根拠）を残し、取引明細削除後も容量指標を再計算できるようSTEP 3に引き継ぐ。
