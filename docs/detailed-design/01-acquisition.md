@@ -11,7 +11,7 @@
 | 1-1 | 取得層の構造・正規化モデル | 確定 |
 | 1-2 | チェーン世代の識別・取得境界 | 確定 |
 | 1-3 | MongoDBフィールド対応・取得クエリ | 確定 |
-| 1-4 | Alias解決・Receipt・取引固有情報 | 未着手 |
+| 1-4 | Alias解決・Receipt・取引固有情報 | 確定 |
 | 1-5 | REST・Nodewatch取得仕様 | 未着手 |
 | 1-6 | 型変換・取得品質・異常データ | 未着手 |
 
@@ -236,3 +236,98 @@ range条件は $gte/$lte を使う。hash再照合のprojectionはblock.height�
 ### 4.8 残る事項
 
 1-4でReceipt/解決Statementのフィールド・索引、Transfer・操作固有フィールド、Alias解決の出典、追加取得上限を定める。1-6でBSON型の厳密な変換、meta.addressesの具体的な解釈、未知・欠損の状態コードを定める。旧資料にない部分は既存の対応版ソースから判断し、それでも機能設計に必要な情報が不足する場合のみ限定確認する。旧試験の再開・実装は行わない。
+
+## 5. STEP 1-4 Alias解決・Receipt・取引固有情報（確定）
+
+2026-12-02: 統計指標設計M03/M04/M06/M07/M08/M10に必要な範囲を通常の詳細設計判断として確定する。取得元の現行状態に依存せず、ブロックに帰属する取引・Statementを根拠とする。旧Importance固有フィールドを定期収集しない方針は、Finalization停滞時にAI側が直接調査する責務分離についてのユーザー了承を維持する。
+
+### 5.1 根拠資料と適用範囲
+
+[Symbol Receipt仕様](https://docs.symbol.dev/concepts/receipt.html)、[ReceiptからのAlias解決](https://docs.symboltest.net/ja/devbook/namespaces/resolve-namespace-from-receipt/) および既存の対象版 client/catapult/v1.0.3.11 の次のソースを確認した。
+
+- [Statement mapper](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/TransactionStatementMapper.cpp)、[Resolution mapper](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/ResolutionStatementMapper.cpp)、[Block mapper](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/BlockMapper.cpp)
+- [MongoDB索引定義](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/scripts/mongo/mongoDbPrepare.js)、[Receipt mapper factory](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/MongoReceiptPluginFactory.cpp)、[HarvestFeeObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/coresystem/src/observers/HarvestFeeObserver.cpp)
+- [Transfer mapper](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/plugins/transfer/src/TransferMapper.cpp)、[Transaction mapper](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/TransactionMapper.cpp)、同版mosaic/namespace各mapper、[ResolutionStatement](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/ResolutionStatement.cpp)
+
+旧資料でStatementコレクションの存在は確認済みだが、下記追加索引・フィールドの実機での存在・全履歴の対応は今回未検証。対応版ソースから固定クエリを設計できるため事前実機検証は行わない。実行時に索引・型・件数を照合し、差異は品質に反映する。未知版を既知版と推定して解釈しない。
+
+### 5.2 Statementの一括取得
+
+4.2のblocks projectionにmeta.statementsCount（BSON int、非負、OptionalStatementの存在に依存）を追加する。4.5の固定読取に以下を追加する。各findはstatement.heightのBSON long範囲 $gte L / $lte U、sort statement.height:1、固定projection、maxTimeMS=10秒とする。_idは不要。下記のキー順を持つ既存索引をhintし、索引名はメタデータから対応キーを選択する（名前だけで互換としない）。すべての高さに対して3種類を取得し、件数の独立した根拠を確保する。対象外のReceiptの内容や未使用Aliasの値は永続化しない。取引ごとの追加問い合わせは行わない。
+
+| コレクション | 既存索引キー（対応版の定義） | projection |
+| --- | --- | --- |
+| transactionStatements | statement.height:1, statement.source.primaryId:1, statement.source.secondaryId:1 | statement.height、statement.source、statement.receipts.version/type/mosaicId/amount/targetAddress |
+| addressResolutionStatements | statement.height:1, statement.unresolved:1 | statement.height、statement.unresolved、statement.resolutionEntries.source/resolved |
+| mosaicResolutionStatements | statement.height:1, statement.unresolved:1 | 同上 |
+
+statement.source.primaryId/secondaryIdはBSON int→U32。statement.receiptsとresolutionEntriesは配列であり、行数は配列要素数ではなくStatement文書数。Address系unresolved/resolvedはbin24、Mosaic系はBSON long→U64。Transaction Statementの一意キーは高＋source、Resolution Statementは高＋種類＋unresolved。受領データはそのチャンクのblock_hashと対応付ける。3種の文書総数を高ごとにmeta.statementsCountと照合し、重複・範囲外・不正source・配列構造を検査する。カウントは元DB内の整合性確認であり暗号学的検証ではない。対象版でblock mapperが出力しない場合や件数不一致時は完全性未確認・欠損等を明示し、空の検索結果を無条件に0とみなさない。全3種の正常終了と有効なcountが一致した場合に、存在しないStatement/Receiptを不存在と判定できる。既知の正の値は部分的な根拠として扱い得るが、総額・完全な件数・0件等には品質条件を適用する。ブロックハッシュ前後照合は3.4に従う。
+
+取得上限（設定可能な初期値）は3種類合計20,000文書、Receipt/Resolution entry合計100,000要素、BSON合計32MiB（取引側とは別の予算）、カーソルbatchSize 500。超過時は4.6の縮小・繰越規則を使用し、3種類の完全性を偽らない。共通データや直接解決可能な値等は独立に保持可能。実行時間の共通予算は拡張しない。
+
+### 5.3 Transferの取得と正規化（M03/M06/M07）
+
+Transfer type=0x4154。対応版の通常・Embeddedとも以下の共通bodyフィールドを4.3の固定projectionに追加する。
+
+| フィールド | BSON | 意味 |
+| --- | --- | --- |
+| transaction.recipientAddress | bin24 | UnresolvedAddress |
+| transaction.mosaics[].id | long | UnresolvedMosaicId (U64) |
+| transaction.mosaics[].amount | long | Amount (U64) |
+| transaction.message | bin | 一時的な形式判定入力（永続化禁止） |
+
+mosaicsは配列で空が正常。要素のid/amountの欠損や不正を空配列と同一視しない。messageは対応版TransferMapperで0バイトなら省略されるため、既知版のTransferでは欠如を空メッセージとして扱う。存在する場合はgeneric binaryを要求する。先頭0x01かつ長さ29バイト以上の場合のみencrypted_format=true。false/trueと不明(null)を区別する。本文・暗号文・生データ・メッセージ内容のハッシュ等は保存・出力・ログに残さない。形式判定後に破棄する。暗号化の真正性・復号可否を意味しない。
+
+TransferRecordは世代、ブロック高・ハッシュ、親取引ハッシュ・親index・内部index（通常はnull）、取引種別版、署名公開鍵、送金元アドレス、未解決宛先、解決済み宛先またはnull、各mosaicの未解決ID・解決済みIDまたはnull・amount・解決根拠、encrypted_format、フィールド品質を持つ。署名鍵から送金元アドレスをSymbolのアドレス生成規則で導出する（SHA3-256→RIPEMD-160、ネットワークバイト、SHA3-256の先頭3バイトのチェックサム）。Aggregateの送金元に親署名鍵を使わない。既知ネットワークの有効な鍵・アドレスを対象とする。
+
+### 5.4 Aliasの解決
+
+直接指定の実アドレスはネットワークバイト・24バイト長・チェックサムを検証し、直接指定のMosaicIdはU64の最上位ビットが0の値として解釈する。Address aliasはネットワークバイトOR 1、続く8バイトのlittle-endian NamespaceId（最上位ビット1）、残り15バイトのゼロによる表現を対応版として扱う。Mosaic aliasは最上位ビット1。未解決値を実アドレス・実MosaicIdとして扱わない。
+
+Receipt SourceのprimaryId/secondaryIdは辞書順で比較する。取引のmeta.indexは0始まりであり、Receipt Sourceは通常 (top_index+1,0)、Embedded (parent_index+1,embedded_index+1)。ブロック起因の(0,0)とは区別する。
+
+1. 同一世代・同一block_hash・同一高さ・同一種類・同一unresolvedのResolution Statementを特定。
+2. resolutionEntriesのsourceが対象取引source以下の候補から最大sourceを選ぶ。後続のsourceを選ばない。sourceの順序・構造・解決値の型を検証する。
+3. 選んだresolvedが有効な実アドレスまたは実MosaicIdであることを確認。選択根拠としてunresolved、resolved、対象source、採用source、ブロック高・ハッシュを保持する。
+4. Statementなし、先行候補なし、同じsourceに異なる解決値がある等の曖昧なケース、型不正は未解決とし、現在のNamespaceリンク、他ブロックの解決、固定のsymbol.xym IDで代用しない。
+
+同じブロックでもAliasの付替えがあり得るため、高さだけで決定しない。解決値を無条件に次のブロックへキャッシュしない。sourceの同値で同一resolvedを繰り返す異常は診断し、異なるresolvedなら選択不能。正式な理由コードは1-6で決める。
+
+M06のXYM送金は世代・適用設定におけるcurrency_mosaic_idに一致する正のamountだけをTransferごとに合計し、1件として数える。複数モザイクが解決後に同一ネイティブIDになる場合も取引単位で合算する。宛先が未解決でも通貨・額が確認できれば総送金額には反映可能。M07の入金先/出金元・自己送金の判定は各方向に必要な根拠を要求する。モザイク未解決でXYMか不明な値を非XYM/0にしない。判定不能が残る場合は依存指標に部分性を伝える。手数料・Receipt・Aggregate親を送金量に加えない。
+
+meta.addressesは対象版TransactionMapperでUnresolvedAddressSetを出力していることを確認した。4.3のinvolved_addressesは生の24バイト識別子集合を保持する既存互換指標であり、解決済み実アドレス集合への置換を行わない。M07の関連トップレベル取引件数と実入出金は別の意味。M08も関与識別子数を実人数と解釈しない。
+
+### 5.5 ハーベスト・インフレReceipt（M04）
+
+対象版のReceipt version=1。type=0x2143 (Harvest_Fee)、0x5143 (Inflation) を解釈する。version/typeはBSON int、mosaicId/amountはlong→U64、Harvest_FeeのtargetAddressはbin24。sourceと配列内位置を記録し、通常はブロック起因(0,0)を期待する。ReceiptRecordの識別は世代＋block_hash＋source＋receipt_index（配列の0始まり）とする。受取先・金額が同じ別Receiptを重複と見なさない。その他のtypeは対象外として数・構造の検査に必要な情報だけ扱い、ロック返却、レンタル料等を報酬に加えない。
+
+HarvestFeeObserverでは、手数料と当該高のインフレ発行額を合算した後、ハーベスター、受益者、ネットワークへ配分し、実際の入金先へのHarvest_Fee Receiptを生成する。そのためHarvest_Feeを純粋な取引手数料として扱わない。転送先のアカウント処理もあるため、ReceiptのtargetAddressから受取主体の役割を決めつけない。
+
+- 手数料 F = block.meta.totalFee（最小単位）。
+- 新規発行額 I = ネイティブ通貨のInflation Receipt合計。3種Statementの取得完了・件数照合・対応版の生成規則を確認でき、Inflation ReceiptがなければI=0。Receipt無効・count欠損・未知版・不完全時はnull。
+- 報酬総額 R = ネイティブ通貨のHarvest_Fee Receiptの合計。宛先ごとの合計を配分として保持。
+- 通常・Importanceの対応版で有効なStatementを取得し、R=F+I を照合する。欠損・不一致・非ネイティブReceipt・未知の関連版は依存指標に反映。Nemesisは特殊処理としてこの式の必須照合対象外とし、通常の発行量変更イベントの比較基準にはしない。
+- Receiptの配分を手数料分/インフレ分へ按分して事実としない。F、I、実受取総額を別に保持する。受取主体の役割が別根拠で確認できないときは宛先別総額のみ。
+- インフレ額が確認できた連続高を比較し、変更高・前後値・差を記録。欠損をまたいだ場合は変更範囲のみを示し、高を確定しない。
+
+根拠保存は必要なReceiptの正規化情報・照合状態とし、全ReceiptやMerkle treeの全面複製はしない。完全性判定はSTEP 2で具体化する。
+
+### 5.6 モザイク・Namespace操作（M10）
+
+通常/Embeddedの共通フィールドに以下の取引種別固有projectionを加える。ID・duration・deltaはlong→U64、nonceはint→U32、その他列挙・flags・divisibilityはint（対象版の範囲）、addressはbin24、nameはbin（既知版のプロトコル制約に従う）。共通projection上は他種別に同名フィールドがあっても、対象種別版の場合のみ解釈する。
+
+| 種別 | type | transaction以下のフィールド |
+| --- | --- | --- |
+| Mosaic Definition | 0x414D | id, nonce, flags, divisibility, duration |
+| Mosaic Supply Change | 0x424D | mosaicId, action, delta |
+| Namespace Registration | 0x414E | registrationType, id, name, duration（root）/parentId（child） |
+| Address Alias | 0x424E | namespaceId, aliasAction, address |
+| Mosaic Alias | 0x434E | namespaceId, aliasAction, mosaicId |
+
+Supply Changeのaction=0減少/1増加。mosaicIdがAliasなら5.4で解決し、deltaは符号なし原値と方向を分ける。Namespace registrationType=0 root/1 child、aliasAction=0 unlink/1 link。Rootの新規登録・更新は同じ取引種別であり、過去の存在・有効期間等の根拠なしに区別しない。初期収集期間内の最初の観測を新規と断定しない。既知の取引から新規/更新を判断できる根拠がある場合のみ区別し、その他はroot登録操作（新規/更新不明）とする。初期範囲では全Namespace状態の再構築はしない。Child登録は種別に従って記録し、現行リンクを参照しない。名前はプロトコルに従って検証し、任意命令ではなくデータとして扱う。
+
+OperationRecordは取引識別子・高・ブロックハッシュ・type/version・操作分類・対象ID・必要な固有値・解決根拠・品質を持つ。異なる名前や現在状態の推測を加えず、構造化観測事実を生成できる情報だけ残す。未知種別/版は共通件数の対象になり得るが固有意味の解釈は保留する。
+
+### 5.7 後続への引継ぎ
+
+1-5でenableVerifiableReceipts、世代別通貨設定等の取得元と適用根拠を具体化する。1-6で型・未知版・欠損の品質コードを定める。STEP 2では正のTransfer件数・自己送金・報酬総額・変更イベント等の依存関係と集計品質、STEP 3では根拠の保持形式を決める。旧実装の試験・実機検証・新規実装は行わない。
