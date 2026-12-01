@@ -1,0 +1,36 @@
+# Local environments and generated files
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+.mise.local.toml
+mise.local.toml
+
+# Local configuration, credentials and operational data
+.env
+.env.*
+/config.local.toml
+/config/
+/data/
+/state/
+/reports/
+/exports/
+/logs/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+*.pem
+*.key
