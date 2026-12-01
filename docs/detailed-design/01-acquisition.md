@@ -83,7 +83,7 @@ ChainIdentityは network_identifier、nemesis_block_hash、generation_hash_seed�
 
 ネットワーク単位に以下を行う。
 
-1. 有効な登録世代・接続設定を読み、REST /node/info と /network/properties からネットワーク識別子とseedを確認する。REST /blocks/1 とMongoDB blocksの高1からnetworkとmeta.hashを照合し、登録済み世代と比較する。利用可能な独立seedの根拠があればそれとも比較する。
+1. 有効な登録世代・接続設定を読み、REST /node/info からネットワーク識別子とseedを毎回確認し、登録済み世代・保存済み確認済み設定と照合する。/network/properties は6.3.1の再確認条件に該当する場合のみ取得し、取得時はその識別子・seedも照合する。REST /blocks/1 とMongoDB blocksの高1からnetworkとmeta.hashを照合し、登録済み世代と比較する。利用可能な独立seedの根拠があればそれとも比較する。
 2. REST /chain/info の1応答から最新高H、確定高F、Epoch/Point、確定ハッシュを固定し、観測時刻を記録する。1 <= F <= Hを要求する。高・ハッシュ等の型は1-6に従う。REST /blocks/H でHのハッシュ・時刻を取得する（取得不能時は欠損として記録し、確定範囲の独立処理を妨げない）。観測時刻はchain/info取得完了時とし、後続の照合時刻とは区別する。
 3. 固定したFについてREST /blocks/F、MongoDB blocksのF、MongoDB finalizedBlocksの固定Epoch/Pointの記録を照合する。network・高・ハッシュ、確定記録のEpoch/Pointが一致すること。根拠欠損は取得保留であり不一致と区別する。F=1ならnemesisと一致すること。
 4. 保存済みの最新確認済み確定アンカー（高、ハッシュ）を同じ高のREST/MongoDBと照合する。前回確認済みFを下回る場合はその回のオンチェーン収集を保留し、既存データを未確定に戻さない。保存済み確定ハッシュの不一致が確認された場合は基本設計7.2の停止に従う。
@@ -352,11 +352,11 @@ RESTはネットワーク別の管理者設定の固定origin、Nodewatchは6.5�
 | --- | --- | --- |
 | /chain/info | height、latestFinalizedBlock.height/hash/finalizationEpoch/finalizationPoint | 各収集開始（H/F固定）、必要な終了時再確認 |
 | /node/info | networkIdentifier、networkGenerationHashSeed、version | 各収集開始・終了時の世代照合 |
-| /network/properties | 6.3の項目 | 各収集開始の世代・設定照合、必要な終了時再確認 |
+| /network/properties | 6.3の項目 | 24時間ごと（最終確認成功から）、初回・変更等の6.3.1の条件成立時 |
 | /blocks/{height} | block.height/network/timestamp/previousBlockHash、meta.hash | 3.2/3.4で要求する高1・H・F・保存済みアンカー等 |
 | /mosaics/{mosaicId} | mosaic.id/divisibility/startHeight（適用根拠）、必要時duration | 世代登録・通貨設定変化・根拠不足時 |
 | /node/health | status.apiNode/db | 各収集開始、診断用 |
-| /node/server | serverInfo.restVersion | 各収集開始、診断用 |
+| /node/server | serverInfo.restVersion | 24時間ごと、初回・変更等の6.3.1の条件成立時、診断用 |
 
 高は正の1..2^63-1の整数または厳密な10進整数文字列、timestampは0..2^63-1のSymbol epoch ms、epoch/point/versionはU32のJSON整数、networkIdentifierはU8、ハッシュ/seedは64桁16進→bytes32。REST versionは文字列、Catapult versionはU32の4バイトを上位から十進のドット区切りに変換する。healthはup/downをboolへ変換し未知値はnullとする。block要求高と返却高・networkの一致を確認する。H/Fの時刻は同一高のハッシュと組にし、観測時刻を付す。RESTのHのブロックはchain/info取得と同時点の原子的スナップショットとはみなさない。Fの時刻は3.2の照合結果と結び付ける。RESTのchain/infoやhealthが正常でもMongoDBの整合性を保証しない。取得した値からネットワーク全体の最新高やノード稼働を断定しない。
 
@@ -381,6 +381,26 @@ RESTはネットワーク別の管理者設定の固定origin、Nodewatchは6.5�
 divisibilityは /mosaics/{mosaicId} のmosaic.idが設定currencyMosaicIdに一致すること、mosaic.divisibilityが対応プロトコル範囲内（0..6）、mosaic.startHeightが有効な場合はその根拠を確認する。IDは16桁の大文字16進をパスに使用し、ユーザー入力URLは使用しない。取得できない場合は過去に確認済みの同じ世代・同じ通貨の定義または管理者が登録した適用根拠を利用できる。未確認の6桁固定値で代用しない。現在のMosaic定義は当該定義の開始高・有効期間の根拠がある範囲のみ適用し、別世代・別の定義期間には流用しない。根拠が不足しても原子単位の整数値は保持し、表示換算を未確認にする。currencyMosaicId自体が未確認ならXYM識別依存指標も未確認とする。
 
 世代登録時に設定値・出典・確認時刻・適用開始高/終了高（未確認ならnull）を記録する。同一設定内容・適用根拠であれば版を増やさない。通貨・Receipt設定等の過去への適用は世代の設定資料・管理者登録の根拠による。取得時点の値だけで過去の適用境界を推測しない。enableVerifiableReceiptsは検証設定の根拠であり、trueだけでStatementの存在・完全性を保証しない。5.2のcount照合・5.5の生成規則と合わせて判定する。設定履歴の保存形式はSTEP 3で決める。
+
+### 6.3.1 設定確認の周期と保存済み設定の利用（2026-12-02ユーザー承認）
+
+ネットワークプロパティはチェーン状態の観測とは別周期で取得する。/network/properties と /node/server はネットワークごとに最終確認成功から24時間経過した最初の収集実行で再取得する（設定可能な初期値）。専用常駐処理・別timerは追加せず、既存の収集実行で期限と変更条件を判定する。/chain/info、/node/info、/node/health、必要な /blocks/{height} は6.2および3.2/3.4のとおり。/node/info の識別子・seed・Catapult version、nemesis・確定アンカー等の照合は毎回維持する。設定確認周期の変更で世代照合の保証を弱めない。
+
+次の条件では24時間を待たず設定を再取得する。
+
+- 初回起動（当該世代・接続設定に確認済み設定がない場合）、世代登録時。
+- /node/info でCatapult versionの変更を検出した場合。
+- 管理者の接続先設定変更、明示的な設定再取得要求。
+- 保存済み設定と取得結果の矛盾、適用根拠の不足が発見された場合（原因が設定再取得で確認可能なとき）。
+- /node/server の定期確認でREST版変更を検出した場合も、必要な設定・取得契約を再確認する。
+
+/mosaics/{mosaicId} は初回の通貨定義確認、通貨設定変更時、根拠不足時に限る。通常の収集ごとに取得しない。
+
+SQLiteに世代別の確認済み設定、設定版、適用範囲と根拠、最終確認成功時刻、最終試行時刻と結果を保持する。接続設定・観測された版との関連を記録する。通常の収集では当該世代に対応する保存済み設定を利用する。同一の正規化設定内容・適用根拠であれば設定版を増やさず、確認成功時刻だけ更新する。現在の観測値を過去の適用範囲に無条件で遡及しない。
+
+再取得失敗時は成功時刻を更新せず、次回の収集実行で再確認対象とする。予算内の再試行は6.1に従い、同一実行内で際限なく再取得しない。同一世代の照合が正常で、保存済み設定の適用根拠が有効かつ矛盾がない範囲は利用を継続できる。最終確認時刻・再取得失敗を設定品質として明示する。24時間は再確認の周期であり、確認済み過去設定の有効期限ではない。初回取得不能・世代/接続先/版の変更等で既存設定の適用根拠を確認できない場合、または設定矛盾がある場合は、未確認の範囲の依存指標を保留する。依存しない指標・観測は継続する。世代/確定ハッシュの不一致は従来の停止規則を優先する。実行中に版変更・設定矛盾を検出した場合はその実行に固定した設定を黙って変更せず、影響範囲を記録して再確認する。
+
+変更値は新設定版の候補として保存し、適用高の根拠がない範囲を推定で確定しない。過去の採用結果は無断で上書きせず、必要に応じて再集計候補とする。設定再取得に成功しても、過去の適用根拠が確認できない指標を完全に昇格させない。設定履歴の物理スキーマはSTEP 3、期限・明示再取得・再試行の運用はSTEP 5へ引き継ぐ。
 
 ### 6.4 チェーン状態の観測（M05）
 
@@ -539,4 +559,4 @@ Issueはcode、source（mongo/rest/nodewatch）、operation/data_kind、network�
 
 ### 7.7 容量使用率追加に伴う取得契約の追補（2026-12-02）
 
-ユーザー指示（基本設計8.5）によりChainSettingsにmax_transactions_per_blockを追加する。/network/propertiesのchain.maxTransactionsPerBlockを6.3/7.1の十進設定文字列規則で正のU32へ正規化し、設定版・適用高の根拠とともに保持する。旧P0-03記録の2026-11-28時点では両ネットワーク6,000だが固定値としない。現在取得した値だけで過去の適用範囲を断定せず、世代設定資料・確認済み設定履歴等から適用範囲を特定する。適用根拠不足なら容量指標のみsettings_unverifiedとする。BlockRecordのtype、meta.totalTransactionsCount、取引の親子・件数照合は既存取得を利用する。対象版プラグインのDeepCountが確認できない場合は容量用の計数を未確認とする。追加のMongoDB問い合わせ・実機検証は不要。通常の取得で設定を確認する。保持中のブロック明細には検証済み容量計数、適用上限・設定版・品質（または同等の再現可能な根拠）を残し、取引明細削除後も容量指標を再計算できるようSTEP 3に引き継ぐ。
+ユーザー指示（基本設計8.5）によりChainSettingsにmax_transactions_per_blockを追加する。/network/propertiesのchain.maxTransactionsPerBlockを6.3/7.1の十進設定文字列規則で正のU32へ正規化し、設定版・適用高の根拠とともに保持する。旧P0-03記録の2026-11-28時点では両ネットワーク6,000だが固定値としない。現在取得した値だけで過去の適用範囲を断定せず、世代設定資料・確認済み設定履歴等から適用範囲を特定する。適用根拠不足なら容量指標のみsettings_unverifiedとする。BlockRecordのtype、meta.totalTransactionsCount、取引の親子・件数照合は既存取得を利用する。対象版プラグインのDeepCountが確認できない場合は容量用の計数を未確認とする。追加のMongoDB問い合わせ・実機検証は不要。6.3.1の独立した設定再確認周期で設定を確認する。保持中のブロック明細には検証済み容量計数、適用上限・設定版・品質（または同等の再現可能な根拠）を残し、取引明細削除後も容量指標を再計算できるようSTEP 3に引き継ぐ。
