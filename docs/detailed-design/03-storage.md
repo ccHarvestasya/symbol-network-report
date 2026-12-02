@@ -9,7 +9,7 @@
 | 項目 | 内容 | 状態 |
 | --- | --- | --- |
 | 3-1 | DB全体構成・型・接続方式 | 確定 |
-| 3-2 | チェーン世代・設定・ブロック・取引明細 | 未着手 |
+| 3-2 | チェーン世代・設定・ブロック・取引明細 | 確定 |
 | 3-3 | 中間集計・統計結果・改訂管理 | 未着手 |
 | 3-4 | 観測履歴・観測事実・抽出条件 | 未着手 |
 | 3-5 | 原子更新・カーソル・索引・障害時処理 | 未着手 |
@@ -88,3 +88,50 @@ DBの識別はPRAGMA application_id（Report専用の固定値0x534E5250）、PR
 ### 2.6 次工程
 
 3-2で世代・設定・ブロック・取引明細の具体テーブルを決める。3-3以降で採用改訂、索引、トランザクション、保持・バックアップを具体化する。単一DB、U64/任意精度整数のTEXT、WAL/FULL、STRICT、busy_timeout等は今回の通常設計判断。現行実機のSQLiteバージョン、実データ量・I/O性能の新規測定は行っていない。設計上の必要条件を記述し、個別の不足が生じた時点だけ確認する。基本設計の変更、実装、試験は行わない。
+
+## 3. STEP 3-2 チェーン世代・設定・ブロック・取引明細（確定）
+
+取得設計3〜7、統計設計3/4/7、基本設計6.2を具体化する。以下は物理テーブル設計の列・キー契約でありDDL実装ではない。I=INTEGER、T=TEXT、B=BLOB、J=型検証済み版付きJSONを格納するTEXT。PK/FK/UQは主キー/外部キー/一意制約。特記しない識別列・版・時刻・状態はNOT NULL。観測値は取得設計の欠損許容に従いNULL可とし、理由をquality_json(J)に保持する。run_idは3-5で定義する永続実行境界への参照。全世代横断の内部整数IDは公開識別子にしない。
+
+### 3.1 ネットワークと設定
+
+| テーブル | 列・キー |
+| --- | --- |
+| networks | network_identifier I PK (0x68/0x98), active_generation_id B nullable, enabled I, collection_state T, stop_reason T nullable, updated_at_ms I |
+| chain_generations | generation_id B PK, network_identifier I FK, nemesis_hash B, generation_hash_seed B, registered_at_ms I, registration_run_id T, registration_reason T, UQ(network_identifier,nemesis_hash), UQ(network_identifier,generation_id) |
+| chain_settings | generation_id B FK, settings_version I, epoch_adjustment_seconds I, currency_mosaic_id T, currency_divisibility I, currency_start_height I, currency_duration T, enable_verifiable_receipts I, block_generation_target_seconds I, max_transactions_per_block I, protocol_version T, effective_from_height I, effective_to_height_exclusive I, observed_at_ms I, evidence_json J, quality_json J, PK(generation_id,settings_version) |
+| settings_checks | check_id I PK, network_identifier I FK, generation_id B nullable, settings_version I nullable, run_id T, operation T, attempted_at_ms I, finished_at_ms I nullable, acquisition T, identity_status T, evidence_json J, quality_json J |
+
+active_generation_idは同一networkの登録世代のみ。設定チェックの世代・設定版は複合FKで照合する。登録世代は不変、世代切替は現行ポインタ変更のみ。設定値・適用根拠の変更は新settings_version。適用高不明はNULLとし現在設定を過去へ自動適用しない。適用範囲の後日判明も旧根拠を破壊せず新設定版で記録する。24時間周期の再確認は同値なら設定版を増やさずsettings_checksへ記録する。最終成功と最終試行を区別する。設定チェックの失敗で既知の設定を消さない。容量使用率の上限値は取得設計6.3/7.7に従う。設定根拠には確認済み対象高・ハッシュ・取得操作・適用可否を含め、認証情報・接続URLは保存しない。設定版、チェック履歴、登録履歴は無期限保持。
+
+### 3.2 ブロックと採用ポインタ
+
+| テーブル | 列・キー |
+| --- | --- |
+| blocks | block_id I PK, generation_id B FK, height I, block_hash B, first_seen_at_ms I, UQ(generation_id,height,block_hash), UQ(generation_id,height,block_id) |
+| block_revisions | block_revision_id I PK, block_id I FK, revision I, run_id T, settings_version I nullable, finality T, adopted_at_ms I, timestamp_ms I, timestamp_utc_ms I, previous_block_hash B, block_type I, version I, size I, difficulty T, signer_public_key B, beneficiary_address B, fee_multiplier I, total_fee T, top_level_count I, total_transaction_count I, statements_count I, inflation_amount T, harvest_payout_total T, capacity_limit I, capacity_used I, quality_json J, evidence_json J, content_digest B, UQ(block_id,revision), UQ(block_id,block_revision_id) |
+| block_heads | generation_id B, height I, finality T (finalized/provisional), block_id I, block_revision_id I, PK(generation_id,height,finality), FK(generation_id,height,block_id), FK(block_id,block_revision_id) |
+| block_rewards | block_revision_id I FK, primary_id I, secondary_id I, receipt_index I, receipt_type I, receipt_version I, mosaic_id T, amount T, target_address B nullable, quality_json J, PK(block_revision_id,primary_id,secondary_id,receipt_index) |
+
+block_revisionsの設定版は所属blockの世代に限定する（保存処理で照合）。finalityは改訂の状態、headは現在採用先。取消改訂はheadから外し履歴に残す。確定と暫定が同じ高さで重複集計されないよう確定採用と暫定head解除を同一トランザクションで行う。確定hash矛盾は停止し管理者承認まで置換しない。設定版・容量・Receiptの品質は独立し、不明を0としない。block_rewardsはHarvest_Fee/Inflationの必要な正規化Receiptのみを保持し、その他のReceipt本文を複製しない。報酬の合計と実受取先を保持し、手数料/インフレの受取先別按分を推定しない。確定ブロックと改訂・報酬は無期限、置換済み暫定明細は120日保証。時刻・設定の訂正による窓移動は3-3/3-5で扱う。
+
+### 3.3 取引明細
+
+| テーブル | 列・キー |
+| --- | --- |
+| transactions | transaction_id I PK, block_revision_id I FK, parent_index I, embedded_index I (-1=top-level、0以上=embedded), parent_hash B, transaction_type I, version I, signer_public_key B, size I nullable, max_fee T nullable, actual_fee T nullable, addresses_known I nullable, quality_json J, UQ(block_revision_id,parent_index,embedded_index) |
+| transaction_addresses | transaction_id I FK, involved_address B, PK(transaction_id,involved_address) |
+| transfers | transaction_id I PK/FK, sender_address B, unresolved_recipient B, resolved_recipient B, xym_amount T, encrypted_form I, mosaic_resolution_json J, address_resolution_json J, quality_json J |
+| transaction_operations | transaction_id I PK/FK, operation_kind T, mosaic_id T nullable, namespace_id T nullable, operation_json J, quality_json J |
+
+parent_indexは取得設計のtop-level index。embedded_index=-1は内部保存専用で公開時null。親行の存在、同一block_revision、親hash一致、Aggregate種別、連続indexを保存時に照合する。トップレベルhashは同一block_revision内で部分一意制約を付す。内部取引のhashを捏造しない。size/max_fee/actual_feeはtop-levelのみ、actual_fee=size×fee_multiplier。addresses_knownは関与集合の確認済み空と欠損を区別する。関与アドレスはmeta.addressesの未解決識別子集合を保持し、送金方向はtransfersの実アドレスを使用する。
+
+transfersのxym_amountは正確に確認された通貨額のみ、未知ならNULL。mosaic_resolution_jsonは通貨判定に必要な元ID・数量・解決ID・選択したReceiptSource・品質を保持する。非通貨mosaicの全明細の恒久保存は要求しないが、通貨判定不能の根拠は残す。address_resolution_jsonは元/解決先・選択source・根拠高/hashを保持する。生Statement全体は保存しない。encrypted_formは取得設計5.3に従い本文・暗号文・そのhashを保存しない。operation_jsonは取得設計5.6の固定種別ごとの列相当の型付きpayload（定義、供給変更、Namespace登録、Alias操作）に限定する。名称は観測データとして扱う。未知取引は共通フィールドのみ。Mongo ObjectId・cosignature・不要なpayloadは永続化しない。
+
+取引明細はblock_revisionに属する。新しいブロック改訂で明細内容が変わらない場合も、初期は必要な明細が揃う改訂単位で保存する。明細が保持範囲外である場合は再取得なしに空集合を作らず、明細coverageと既存中間値の入力版を保持する。ブロック改訂の採用時に必要な明細・中間値・事実を同時に整合させる。取引明細は120暦日＋当日保証、置換暫定は120日保証。期限後の削除は管理操作のみ。削除対象の子明細のみ明示的に削除し、無期限の統計/事実/根拠は連鎖削除しない。永続根拠には世代・高・hash・親hash/index・改訂等の安定論理キーを保存し、削除可能なtransaction_idへの必須FKを設けない。
+
+### 3.4 索引と品質の引継ぎ
+
+初期の検索キーはblocks(generation_id,height)、block_revisions(block_id,revision)、block_headsのPK、block_revisions(timestamp_utc_ms)、transactions(block_revision_id,transaction_type)、transaction_addresses(involved_address,transaction_id)、transfers(sender_address,transaction_id)、transfers(resolved_recipient,transaction_id)、settings_checks(network_identifier,operation,attempted_at_ms)。実際の固定クエリと複合索引の最終整理は3-5。数値TEXTの辞書順による範囲比較は禁止。品質は疎なフィールド理由と照合根拠、対象範囲coverageを分離し、欠損した取引集合を空としない。content_digestは正規化された値・意味のある品質・入力根拠の同一性判定用で、run_idや取得時刻だけでは新改訂を作らない。正準符号化と採用原子性は3-3/3-5で確定する。
+
+今回のテーブル分割、内部代理キー、内部embedded_index=-1、必要な解決根拠のみの保存は通常の詳細設計判断。改訂単位の明細複製には容量増加の可能性があり、保持管理で扱う。基本設計変更、実装、実機検証、試験は行わない。次は3-3。
