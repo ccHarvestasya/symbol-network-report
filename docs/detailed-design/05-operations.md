@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 5-1 | 実行構成・定期実行 | 確定 |
 | 5-2 | 収集処理順序・実行予算 | 確定 |
-| 5-3 | 設定ファイル・ディレクトリ構成 | 未着手 |
+| 5-3 | 設定ファイル・ディレクトリ構成 | 確定 |
 | 5-4 | 管理CLI・管理操作 | 未着手 |
 | 5-5 | 障害復旧・ログ・運用監視 | 未着手 |
 | 5-6 | 導入・更新・運用契約の確定 | 未着手 |
@@ -77,3 +77,55 @@ timerはOnCalendar=*-*-* *:*:00 UTC、AccuracySec=1s、RandomizedDelaySec=0、Pe
 バックアップは独立writer排他、初期内部期限25分、systemd TimeoutStartSec=30min。SQLite backup APIの小分割と期限確認、検証完了前に公開しない。収集予定との競合時は新規収集を重ねず、次回slotへ委ね、欠測を明示する。バックアップ失敗は旧成功世代を維持し30分以上間隔で再試行する。バックアップ先の容量不足時は既存成功世代を先に削除しない。ログ整理は日次の有限処理、静的出力は参照設計の10秒/要求等に従い残予算内のみ実施。管理refetch/reaggregate等の期限・範囲は5-4で規定する。通常収集と同じ検証・採用経路を使う。
 
 公平配分、終了目標540秒、負荷サンプリング、バックアップ期限は通常の詳細設計判断。実測による性能保証はなく、特に大容量DBのバックアップが期限を超える場合は管理設定で調整する。基本設計変更、実装、実機検証、試験は行わない。次は5-3。
+
+## 3. STEP 5-3 設定ファイル・ディレクトリ構成（確定）
+
+### 3.1 配置
+
+Linuxユーザー単位の固定配置を初期標準とする。HOMEはOSユーザー情報から解決し、参照要求や任意環境変数で変更しない。
+
+| 用途 | 初期配置 |
+| --- | --- |
+| コード | ~/symbol-network-report/ |
+| Python環境 | ~/symbol-network-report/.venv/ |
+| 運用設定 | ~/.config/symbol-network-report/config.toml |
+| 認証情報 | ~/.config/symbol-network-report/secrets.toml |
+| 正本DB | ~/.local/share/symbol-network-report/report.sqlite3 |
+| バックアップ | ~/.local/share/symbol-network-report/backups/ |
+| 静的出力 | ~/.local/share/symbol-network-report/exports/ |
+| 管理・復元状態 | ~/.local/state/symbol-network-report/ |
+| 排他ファイル | ~/.local/state/symbol-network-report/locks/ |
+| systemd user unit | ~/.config/systemd/user/ |
+
+設定・状態・データのディレクトリ0700、ファイル0600、umask077。ロックは安定inodeを使用し稼働中に削除しない。DB/WAL/SHMはローカルFS同一ディレクトリ。バックアップ先は管理設定で別媒体へ変更可能。静的出力先も管理設定で変更可能だが参照要求では指定不可。ログはjournalを基本とし90日保持のReport固有ログの扱いは5-5で定める。コードの配置変更は導入時の固定unit/launcher設定で行う。参照CLIは固定DB位置と非秘密の参照上限のみ読み、secrets.tomlを読まない。旧archiveは実行対象外。
+
+### 3.2 設定契約
+
+TOML、UTF-8、config_version=1、tomllibで解析。未知キー・型不一致・範囲外・重複・非有限値を拒否し、暗黙の型変換や環境変数展開をしない。設定例はリポジトリのconfig/config.example.tomlとsecrets.example.tomlに置く（実ファイル作成は実装工程）。実資格情報はGit管理外。初期設定項目は以下。各既定値は取得・保存・参照・運用詳細設計の確定値を正本とする。
+
+| セクション | 主な項目 |
+| --- | --- |
+| networks.mainnet / networks.testnet | chain_enabled, nodewatch_enabled, chain_period_minutes, chain_phase_minutes, nodewatch_period_minutes, nodewatch_phase_minutes, rest_origin, mongo_host, mongo_port, mongo_database, mongo_auth_mode |
+| collection | provisional_height_limit, finalized_height_limit, repair_height_limit, chunk_size, min_chunk_size, chunk_interval_ms, acquisition_deadline_seconds, finish_target_seconds, hard_deadline_seconds |
+| transport | mongo_max_time_ms, http_connect_timeout_seconds, http_read_timeout_seconds, http_total_timeout_seconds, max_attempts |
+| load | min_available_memory_mib, max_iowait_percent, max_source_block_age_seconds, history_min_free_percent, write_min_free_percent |
+| history | initial_history_days, transaction_guarantee_days, superseded_provisional_days |
+| backup | enabled, directory, daily_time_jst, retain_successful, retry_interval_minutes, deadline_seconds |
+| reference | max_request_bytes, max_response_bytes, max_metrics, default_page_size, max_page_size, max_period_days, max_detail_days, max_windows, max_input_elements, max_change_scan, deadline_seconds, max_readers |
+| export | enabled, directory, profiles |
+| logging | level, retention_days |
+| maintenance | purge_enabled |
+
+初期は両networkの収集を無効とし、接続設定と世代登録を確認した管理者が有効化する。NodewatchのURLは取得設計の固定値であり任意URL設定を設けない。REST originは管理者指定のHTTP(S) originのみ、資格情報・query・fragment・任意path不可。MongoDBは固定host/port/database（初期catapult）とauth_mode=none/password。認証なしは同一ホスト限定、認証ありは読み取り専用ユーザー。secrets.tomlはnetwork別username/password/auth_sourceのみ、認証なしの場合不要。TLS等の接続保護は取得契約に従い検証を無効化しない。認証情報をURI/argv/ログ/公開結果に展開しない。設定例に実接続先や実秘密を入れない。秘密ファイルの所有者・権限を検査し不適合なら当該接続を拒否する。
+
+### 3.3 既定値・制約
+
+周期30分、位相23、最小15分、設定再確認24h。取得2000/4000/2000、チャンク500/50、間隔100ms、期限300/540/600秒、並列1。通信10s Mongo、HTTP5/15/30s、3試行。負荷4096MiB/10%/600秒/10%/5%。初期履歴120 JST暦日＋当日、取引保証120暦日＋当日、旧暫定120日、ログ90日。バックアップ有効、03:10 JST、7成功世代、再試行30分、内部1500秒。静的出力・purge無効。参照上限は04-reference.md 5.2。認証なし・接続先未指定を自動的な接続許可としない。
+
+調整可能な予算は正整数かつ関連制約（min_chunk<=chunk、取得期限<終了目標<強制期限、書込停止閾値<=過去補完閾値、既定ページ<=最大ページ、位相<周期）を検証する。初期契約の安全上限を超える値は設計変更なしに許可しない。systemd期限と内部期限は整合させる。保持保証の短縮、並列取得増加、確定判定緩和、任意SQL、ソース書込、固定H-5変更は通常設定にしない。履歴保証を延長しても既に削除した明細の復元を保証しない。管理設定の変更だけで自動削除しない。
+
+### 3.4 設定と管理状態
+
+TOMLは接続・予定・上限の希望設定。DBは登録世代、停止理由、監視条件/版、適用済みスケジュール版、管理者による有効/無効状態、設定適用履歴の正本。初回の管理初期化で有効状態を無効として登録し、実効収集はTOMLの許可とDB管理状態の双方が有効な場合のみ。TOMLの変更で管理停止や世代不一致停止を解除しない。監視アドレス・高額送金閾値は管理CLIで版付き登録し、TOMLに二重管理しない。設定変更は管理者が一時ファイルから原子的に置換し、次回writer起動で全体検証後に適用する。run中は固定設定。非秘密設定の正準digestと適用時刻、変更理由、影響系列を保存し、資格情報そのものやそのdigestを履歴に残さない。接続変更時は世代/anchor再確認、観測系列の切替、必要な設定再取得を行う。周期変更時はschedule_versionsを更新。構造不正の設定は収集開始を拒否し、旧設定への暗黙fallbackをしない。個別接続不備は独立系列に局所化する。参照は収集設定不備に依存せず固定DBと検証済み参照設定（不正なら安全な既定上限以下）で継続する。復元後はDB管理状態と現在のTOMLの差を確認して明示再開する。
+
+通常の詳細設計判断としてTOML、ユーザー単位固定配置、秘密分離、初期収集無効、DB管理状態との二重許可を採用。実設定・schema・unitの作成は実装工程。基本設計変更、実装、実機検証、試験は行わない。次は5-4。
