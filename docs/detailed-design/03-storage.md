@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 3-1 | DB全体構成・型・接続方式 | 確定 |
 | 3-2 | チェーン世代・設定・ブロック・取引明細 | 確定 |
-| 3-3 | 中間集計・統計結果・改訂管理 | 未着手 |
+| 3-3 | 中間集計・統計結果・改訂管理 | 確定 |
 | 3-4 | 観測履歴・観測事実・抽出条件 | 未着手 |
 | 3-5 | 原子更新・カーソル・索引・障害時処理 | 未着手 |
 | 3-6 | 保持管理・バックアップ・復元 | 未着手 |
@@ -135,3 +135,58 @@ transfersのxym_amountは正確に確認された通貨額のみ、未知ならN
 初期の検索キーはblocks(generation_id,height)、block_revisions(block_id,revision)、block_headsのPK、block_revisions(timestamp_utc_ms)、transactions(block_revision_id,transaction_type)、transaction_addresses(involved_address,transaction_id)、transfers(sender_address,transaction_id)、transfers(resolved_recipient,transaction_id)、settings_checks(network_identifier,operation,attempted_at_ms)。実際の固定クエリと複合索引の最終整理は3-5。数値TEXTの辞書順による範囲比較は禁止。品質は疎なフィールド理由と照合根拠、対象範囲coverageを分離し、欠損した取引集合を空としない。content_digestは正規化された値・意味のある品質・入力根拠の同一性判定用で、run_idや取得時刻だけでは新改訂を作らない。正準符号化と採用原子性は3-3/3-5で確定する。
 
 今回のテーブル分割、内部代理キー、内部embedded_index=-1、必要な解決根拠のみの保存は通常の詳細設計判断。改訂単位の明細複製には容量増加の可能性があり、保持管理で扱う。基本設計変更、実装、実機検証、試験は行わない。次は3-3。
+
+## 4. STEP 3-3 中間集計・統計結果・改訂管理（確定）
+
+統計設計2〜4/6/7を保存契約へ具体化する。型略記は3節に従う。15分基礎窓はUTCの900000ms整列、半開区間。確定と暫定を独立させ、暫定混合結果は固定H/F/Pに適合する場合のみ採用する。
+
+### 4.1 テーブル契約
+
+| テーブル | 列・キー |
+| --- | --- |
+| metric_definitions | metric_id T, definition_version I, definition_digest B, unit_kind T, value_kind T, composition_kind T, contract_json J, PK(metric_id,definition_version) |
+| accumulator_definitions | accumulator_id T, definition_version I, codec_version I, contract_json J, PK(accumulator_id,definition_version) |
+| aggregate_series | series_id I PK, generation_id B FK, kind T (base/metric/comparison), definition_key T, definition_version I, finality T, dimensions_json J, series_key B UQ |
+| aggregate_periods | period_id I PK, series_id I FK, start_ms I, end_ms I, period_kind T, comparison_key_json J, period_key B UQ |
+| aggregate_revisions | aggregate_revision_id I PK, period_id I FK, revision I, run_id T, adopted_at_ms I, state T (adopted/revoked), acquisition T, completeness T, value_json J nullable, coverage_json J, evidence_json J, input_digest B, content_digest B, UQ(period_id,revision), UQ(period_id,aggregate_revision_id) |
+| aggregate_heads | period_id I PK/FK, aggregate_revision_id I, FK(period_id,aggregate_revision_id) |
+| aggregate_inputs | aggregate_revision_id I FK, input_index I, input_kind T, stable_key_json J, input_revision I nullable, input_digest B nullable, range_json J, PK(aggregate_revision_id,input_index) |
+| aggregate_members | aggregate_revision_id I FK, member_kind T, member_key B, PK(aggregate_revision_id,member_kind,member_key) |
+| aggregate_bins | aggregate_revision_id I FK, bin_kind T, bin_key T, count T, PK(aggregate_revision_id,bin_kind,bin_key) |
+| aggregate_keyed_values | aggregate_revision_id I FK, value_kind T, member_key B, value T, PK(aggregate_revision_id,value_kind,member_key) |
+
+seriesのdefinition_keyはkindに応じaccumulator_idまたはmetric_id、comparisonでは元metric_idと比較契約版をdimensionsに含む。定義表への対応は保存処理で検証。dimensionsはカタログで許可された正規化条件（block_type、placement、transaction_type、通貨ID、条件ID/版、対象アドレス等）のみ。全体と区分別を別系列とし、未指定と未知を区別。比較期間・基準日・比較方式はperiod_keyに含める。baseは15分整列のみ、比較以外のcomparison_key_jsonは固定空オブジェクト。period_kindはbase15m/fixed30m/day/week/month/custom等を区別するが、同じ意味の範囲を重複合成しない。定型保存は既存設計の対象に限定し、任意参照の結果をキャッシュ書込みしない。全表STRICT、外部キーと一意性を適用する。論理キーのdigest一致時は正準キーも照合する。
+
+### 4.2 基礎窓の保存内容
+
+| 中間値グループ | scalar payload / 子表 |
+| --- | --- |
+| M01 | 件数、空判定母数、サイズ・間隔のsum/count/min/max、先頭末尾と直前根拠、間隔の正確な値別度数 |
+| M02 | Difficulty sum/count/min/max、最終対象高と値・品質 |
+| M03 | T/E、type/placement別件数、Transfer暗号形式true/false/unknown、容量の同一母集団ΣD/ΣC、min/max比率、満杯数・母数 |
+| M04 | 鍵別件数、F/I/R別sum/count、宛先別報酬額、先頭末尾の発行額・高 |
+| M06 | placement別正送金件数、額有効数、sum/maxと取引根拠、不明数 |
+| M07 | 条件版・対象別related件数、対応type別件数、方向/placement別count/sum、自己送金数、各母数 |
+| M08 | 関与識別子集合、top-level/embedded署名鍵集合、対象・有効・欠損数 |
+| M09 | 手数料sum/count、top-level type別実支払sum/count、全/非空別multiplier度数と母数 |
+| M10 | 操作分類/placement別件数、分類不明数・欠損数 |
+
+各グループの必要な区分は統計設計の対応表に限定する。任意の組合せを事前展開しない。M05/M11は観測表（3-4）、M12は日次/期間値から計算し、基礎窓に比較値を加算保存しない。scalar payloadは版付き固定スキーマ、整数は正準十進文字列、有理数は分子分母、欠損null。集合はaggregate_membersに元のbytes24/32を格納し完全一致で和集合を求める。初期は辞書圧縮・近似集合を導入しない。度数はaggregate_binsの正準値別件数、鍵別件数/報酬額はaggregate_keyed_valuesに保存。集計はPythonの正確な数値演算で行いTEXTのSQL数値集計をしない。分布の表示階級だけでは中央値を復元できないため正確な値別度数を保持する。最大値等の根拠は安定論理キーで保持する。
+
+### 4.3 入力根拠と合成
+
+coverage_jsonは要求時刻範囲、対象/採用高の非重複区間、期待/取得/有効/欠損/不正/適用外数（母集団別）、境界根拠、確定/暫定内訳、理由を保持する。入力区間は高さの半開区間を原則とし、最大高+1がINTEGER範囲外になる場合はJSONの正準十進で表現する。aggregate_inputsは明細の安定キーと採用改訂、または中間窓/統計の論理キーと改訂を記録する。連続する明細は高範囲と順序付き入力manifest digestでまとめられるが、採用入力の特定に必要な高/hash/改訂対応を無期限の確定根拠として保持する。取引集合はblock_revision単位の内容digest・coverageで識別し、取引明細削除後も根拠を失わない。欠損/未評価区間もmanifestに含む。削除可能な明細への必須FKを設けない。根拠は再現可能性の保証と区別し、旧動的入力が失われれば再現不能と返す。
+
+確定窓と暫定窓の同一高を二重計上しない。F/Pが窓を横切る場合は対象高を正確に分離した入力または明細で再計算する。任意期間は整列窓と端数明細の非重複合成。古い取引明細がなく対応する中間値がない条件/端数は非対応または保持範囲外。ブロック系は無期限明細から再計算可能。集合・度数・鍵別件数を正確に合成し、平均やHHIの平均、ユニーク数の加算をしない。M12の日次平均は別定義。通貨/定義/条件/世代が不適合なら混ぜない。
+
+### 4.4 改訂と同一性
+
+正準符号化は版付きUTF-8 JSON、固定順序の型付きキー配列、オブジェクトキー順序固定（Unicodeコードポイント順）、余分な空白なし、bytesは小文字hex、整数は正準十進文字列、bool/nullはJSON型、浮動小数禁止。集合/度数/鍵別値は型別キーの決定的順序で列挙し、SHA-256の入力に含める。文字列は意味を変えるUnicode正規化を行わない。digestは領域識別子とcodec版を含め、異なる種別のキーと区別する。公開reference_id形式はSTEP 4。content_digestは値・品質・意味のある入力根拠を含み、run_id/取得時刻/動的鮮度だけの変化を除外する。digest一致時は保持された正準内容と照合し、衝突を正常な同一性と扱わない。
+
+採用済み改訂は不変。候補を検証し、同一内容なら改訂を増やさず、正常な補完/訂正のみ新改訂とheadを原子的に採用する。失敗候補は実行/品質履歴へ記録しheadを置換しない。確定履歴訂正は管理者承認。暫定取消は取消改訂とhead解除、確定再取得は独立した確定系列への採用。確定採用後に暫定混合系列を使う場合は現在境界に合わせ再計算する。旧参照の値を変更しない。明細修正で旧/新窓、隣接間隔、条件別中間値、依存する保存統計/比較を再計算対象にする。非可逆な集合等を推測で差し引かない。未再計算の依存結果を現行の正常値として公開しない。3-5で原子更新または明示的な再計算待ち管理を具体化する。
+
+### 4.5 保持と索引
+
+確定基礎窓・確定統計・採用改訂・必要根拠は無期限。置換済み暫定の値・中間子表は120日保証、事実/取消履歴の無期限保持とは区別する。保持期限後の削除は管理操作のみ。子表は所属改訂と一体で保持し、削除可能な明細や暫定入力の削除で確定統計を連鎖削除しない。初期索引はaggregate_series(generation_id,kind,definition_key,definition_version,finality)、aggregate_periods(series_id,start_ms,end_ms)、aggregate_revisions(period_id,revision)、aggregate_inputsのPK、各子表PK。依存範囲検索の索引・再計算待ち管理は3-5。動的参照は一貫したread transactionで行い書込まない。正確な集合と旧改訂の保持による容量増加は残余リスク。実測を前提とせず、必要になれば保持規則を変えず物理圧縮を検討する。
+
+通常の詳細設計判断として共通系列/改訂表、正確な集合・度数の子表、正準digest方式を採用。基本設計変更、DDL実装、実機検証、試験は行わない。次は3-4。
