@@ -1,6 +1,6 @@
 # STEP 3 — 保存
 
-- 状態: 完了（2026-12-02）
+- 状態: 確定・凍結（2026-12-02）
 - 正本: [基本設計](../basic-design/basic-design.md) 6/7.2〜7.5/8、[統計指標設計](../basic-design/metrics-design.md)、[参照契約設計](../basic-design/reference-contract.md)
 - 前工程: [取得・正規化](01-acquisition.md)、[統計](02-statistics.md)
 

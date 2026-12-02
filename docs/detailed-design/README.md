@@ -1,6 +1,6 @@
 # Symbol Network Report — 詳細設計
 
-- 状態: 策定中（2026-12-02着手）
+- 状態: 確定・凍結（2026-12-02）
 - 基本設計の凍結コミット: `4645daf08e6024f8f7dfc0a9c4e935b9de3b0f69`
 - 正本: [要件定義](../requirements.md)、[基本設計](../basic-design/basic-design.md)、[統計指標設計](../basic-design/metrics-design.md)、[参照契約設計](../basic-design/reference-contract.md)
 
@@ -15,7 +15,7 @@
 | 3 | 保存 | [03-storage.md](03-storage.md) | 完了（3-1〜3-6確定） |
 | 4 | 参照 | [04-reference.md](04-reference.md) | 完了（4-1〜4-6確定） |
 | 5 | 実行・運用 | [05-operations.md](05-operations.md) | 完了（5-1〜5-6確定） |
-| 6 | 統合レビュー・凍結 | [06-integration-review.md](06-integration-review.md) | 策定中（6-1〜6-4完了） |
+| 6 | 統合レビュー・凍結 | [06-integration-review.md](06-integration-review.md) | 完了（6-1〜6-5確定） |
 
 各領域の文書は着手時に作成する。統合レビューでは要件・基本設計との整合性、領域間の型・依存関係・品質・保存・参照契約を照合する。
 
@@ -93,3 +93,5 @@
 - 2026-12-02: STEP 6-3完了。参照・管理・運用の契約6件を補正・明確化。
 
 - 2026-12-02: STEP 6-4完了。必要な契約を維持し、汎用化・事前展開・専用基盤を実装対象外と明確化。
+
+- 2026-12-02: STEP 6-5完了。全詳細設計を凍結。実装計画へ引き継ぐ。凍結後の変更は理由・影響・関連契約を記録し、重要変更はユーザー承認を得る。

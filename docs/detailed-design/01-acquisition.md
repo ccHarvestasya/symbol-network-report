@@ -1,6 +1,6 @@
 # STEP 1 — 取得・正規化
 
-- 状態: 領域設計完了（2026-12-02、詳細設計全体の統合レビュー・凍結前）
+- 状態: 確定・凍結（2026-12-02）
 - 正本: [基本設計](../basic-design/basic-design.md) 4、4.1、5.2、5.4、7、8.1、8.2、[統計指標設計](../basic-design/metrics-design.md)、[参照契約設計](../basic-design/reference-contract.md)
 - 参考: [旧実装](../../archive/2026-12-01/src/symbol_network_report/)
 

@@ -1,6 +1,6 @@
 # 実行・運用詳細設計
 
-- 状態: 完了（2026-12-02）
+- 状態: 確定・凍結（2026-12-02）
 - 正本: [基本設計](../basic-design/basic-design.md)
 - 依存: [取得](01-acquisition.md)、[統計](02-statistics.md)、[保存](03-storage.md)、[参照](04-reference.md)
 
