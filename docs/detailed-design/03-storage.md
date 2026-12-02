@@ -11,7 +11,7 @@
 | 3-1 | DB全体構成・型・接続方式 | 確定 |
 | 3-2 | チェーン世代・設定・ブロック・取引明細 | 確定 |
 | 3-3 | 中間集計・統計結果・改訂管理 | 確定 |
-| 3-4 | 観測履歴・観測事実・抽出条件 | 未着手 |
+| 3-4 | 観測履歴・観測事実・抽出条件 | 確定 |
 | 3-5 | 原子更新・カーソル・索引・障害時処理 | 未着手 |
 | 3-6 | 保持管理・バックアップ・復元 | 未着手 |
 
@@ -190,3 +190,54 @@ coverage_jsonは要求時刻範囲、対象/採用高の非重複区間、期待
 確定基礎窓・確定統計・採用改訂・必要根拠は無期限。置換済み暫定の値・中間子表は120日保証、事実/取消履歴の無期限保持とは区別する。保持期限後の削除は管理操作のみ。子表は所属改訂と一体で保持し、削除可能な明細や暫定入力の削除で確定統計を連鎖削除しない。初期索引はaggregate_series(generation_id,kind,definition_key,definition_version,finality)、aggregate_periods(series_id,start_ms,end_ms)、aggregate_revisions(period_id,revision)、aggregate_inputsのPK、各子表PK。依存範囲検索の索引・再計算待ち管理は3-5。動的参照は一貫したread transactionで行い書込まない。正確な集合と旧改訂の保持による容量増加は残余リスク。実測を前提とせず、必要になれば保持規則を変えず物理圧縮を検討する。
 
 通常の詳細設計判断として共通系列/改訂表、正確な集合・度数の子表、正準digest方式を採用。基本設計変更、DDL実装、実機検証、試験は行わない。次は3-4。
+
+## 5. STEP 3-4 観測履歴・観測事実・抽出条件（確定）
+
+統計設計5/7、取得設計6/7の保存契約。型略記は3節に従う。観測は取得時点の記録でありfinality=not_applicable。事実の確定状態とは区別する。以下の履歴は無期限保持し、実行ログの削除と連動させない。
+
+### 5.1 チェーン観測
+
+| テーブル | 列・キー |
+| --- | --- |
+| chain_observations | observation_id I PK, network_identifier I FK, generation_id B nullable, run_id T, source_series_id T, scheduled_slot_ms I nullable, attempted_at_ms I, observed_at_ms I nullable, finished_at_ms I, acquisition T, identity_status T, height I nullable, finalized_height I nullable, finalization_epoch I nullable, finalization_point I nullable, reported_finalized_hash B nullable, latest_hash B nullable, latest_timestamp_ms I nullable, finalized_timestamp_ms I nullable, verified_anchor_height I nullable, verified_anchor_hash B nullable, settings_version I nullable, evidence_json J, quality_json J |
+| chain_observation_metrics | observation_id I FK, definition_version I, previous_observation_id I nullable FK, stagnation_start_observation_id I nullable FK, height_gap I nullable, time_gap_ms I nullable, finalized_block_age_ms I nullable, finalized_height_delta I nullable, stagnation_duration_ms I nullable, coverage_json J, quality_json J, PK(observation_id,definition_version) |
+
+source_series_idは接続設定の変更を識別する非秘密の安定ID。URLや資格情報を含めない。世代未確認時はgeneration_idをNULLとし、報告値と検証済みアンカーを区別する。設定版は同一世代のものだけ参照する。失敗試行も保存し、観測時刻・数値を捏造しない。予定slotの欠測はSTEP 5の予定記録と照合する。停滞は連続成功観測のみ、端点差は欠測を明示して算出可能。前回点と開始点の系列・時刻・世代整合を検証する。観測入力は不変、定義変更時の派生値は別定義版。既存定義で誤り訂正が必要な場合は旧値を保持する改訂を追加する（5.4の共通観測改訂方式）。
+
+### 5.2 Nodewatch
+
+| テーブル | 列・キー |
+| --- | --- |
+| node_observation_groups | group_id I PK, network_identifier I FK, generation_id B nullable, run_id T, scheduled_slot_ms I nullable, started_at_ms I, finished_at_ms I, identity_status T, source_observed_at_ms I nullable, source_freshness T, quality_json J |
+| node_scope_attempts | group_id I FK, scope T (api/peer), started_at_ms I, finished_at_ms I, acquisition T, raw_row_count I nullable, invalid_row_count I nullable, duplicate_row_count I nullable, request_profile_version I, quality_json J, PK(group_id,scope) |
+| node_observation_records | record_id I PK, group_id I FK, raw_equality_digest B, collision_ordinal I, main_public_key B nullable, node_public_key B nullable, endpoint T nullable, version T nullable, rest_version T nullable, roles I nullable, height I nullable, finalized_height I nullable, is_healthy I nullable, is_ssl_enabled I nullable, quality_json J, UQ(group_id,raw_equality_digest,collision_ordinal), UQ(group_id,record_id) |
+| node_record_scopes | group_id I, record_id I, scope T, occurrence_count I, PK(group_id,record_id,scope), FK(group_id,record_id), FK(group_id,scope) |
+| node_observation_metrics | group_id I FK, scope T (api/peer/combined), definition_version I, observed_at_ms I nullable, value_json J nullable, coverage_json J, quality_json J, PK(group_id,scope,definition_version) |
+
+取得中に全raw JSONオブジェクトの厳密同一性を確認してから正規化する。digestは候補識別のみで衝突時は別ordinalとし、正規化後の同値や鍵共有で統合しない。生JSONは永続化しない。scope対応と出現回数によりraw件数・重複数・結合件数を説明可能にする。成功scopeの有効オブジェクトのみレコード化し、失敗を空集合にしない。scope内の再試行は最終採用応答だけを集計し、個別試行の結果は取得履歴へ記録する。combinedは同一groupのみ、片側失敗は部分、両側失敗はnull。scope観測時刻は成功応答完了、combinedはgroup完了。元観測時刻・網羅性・世代は根拠なしに補完しない。roles未知ビットを保持し、健康/SSL/版/鍵欠損と不正の内訳を保持する。endpointは取得設計の検証済み必要情報のみ、個別ノードへの接続は行わない。value_jsonは統計設計5.3の固定型、件数・マップは正確な整数。raw件数の照合はscope別、combinedはscope間の重複を含む根拠を別記する。
+
+### 5.3 条件と観測事実
+
+| テーブル | 列・キー |
+| --- | --- |
+| extraction_conditions | generation_id B FK, condition_id T, kind T, created_at_ms I, PK(generation_id,condition_id) |
+| condition_versions | generation_id B, condition_id T, condition_version I, condition_json J, registered_at_ms I, effective_from_ms I, effective_from_height I nullable, reason T, PK(generation_id,condition_id,condition_version), FK(generation_id,condition_id) |
+| condition_changes | change_id I PK, generation_id B, condition_id T, condition_version I, changed_at_ms I, action T, label T nullable, reason T, FK(generation_id,condition_id,condition_version) |
+| condition_heads | generation_id B, condition_id T, condition_version I, enabled I, label T nullable, PK(generation_id,condition_id), FK(generation_id,condition_id,condition_version) |
+| condition_evaluations | evaluation_id I PK, generation_id B, condition_id T, condition_version I, run_id T, evaluation_kind T (normal/retroactive), requested_range_json J, evaluated_range_json J, coverage_json J, input_manifest_json J, finality T, evaluated_at_ms I, FK(generation_id,condition_id,condition_version) |
+| events | event_id B PK, generation_id B, condition_id T, condition_version I, event_type T, definition_version I, identity_key_json J, height I, block_hash B, parent_hash B nullable, parent_index I nullable, embedded_index I nullable, target_address B nullable, FK(generation_id,condition_id,condition_version) |
+| event_revisions | event_id B FK, revision I, run_id T, adopted_at_ms I, finality T, event_timestamp_ms I nullable, payload_json J, quality_json J, evidence_json J, reason T nullable, content_digest B, PK(event_id,revision) |
+| event_heads | event_id B PK, revision I, FK(event_id,revision) |
+| event_relations | event_id B, revision I, related_event_id B, related_revision I, relation_kind T, evidence_json J, PK(event_id,revision,related_event_id,related_revision,relation_kind), FK(event_id,revision), FK(related_event_id,related_revision) |
+
+条件の意味変更は新version、ラベル・有効化/無効化は変更履歴とheadで管理する。適用終了点は変更履歴から復元し、過去の条件値を上書きしない。固定抽出にも固定条件ID/版を登録する。条件値は正の原子単位閾値と通貨ID、実アドレス等の型付き固定スキーマ。初期個別条件は未設定。実行開始時の有効条件集合を実行境界に記録する。遡及評価は当時の有効期間と別に保存し、評価履歴から現行coverageを再構成できるよう、重複区間は最新の採用済み根拠を選び、件数を単純加算しない。現行coverageの物理索引/分割は3-5。未評価・判定不能・正常0件を区別する。
+
+event_idは統計設計7.2と4.4の正準符号化に従う32bytes SHA-256。範囲インフレ変更の両端はidentity_key_jsonと根拠に保持し、heightは後側の根拠高であって正確な発生高ではない。親/内部位置と対象アドレスを安定キーに含める。取引明細への必須FKは設けない。事実改訂のpayloadは統計設計7.1の固定型。event_headsは取消を含む最新採用改訂を指し、通常参照では取消を除外する。旧参照は不変。取消理由・根拠を保存し、置換や範囲変更の関連は確認できるものだけ登録する。確定再取得は独立検証、確定矛盾は管理者承認まで停止。条件変更だけで旧事実を取消さない。事実と評価coverage、対応する統計の更新は3-5で整合させる。
+
+### 5.4 観測の訂正・参照と索引
+
+観測時点の取得内容を後日の値で置換しない。派生値の同一定義内訂正には observation_metric_corrections（kind T, observation_key_json J, definition_version I, revision I, value_json J, coverage_json J, quality_json J, reason T, adopted_at_ms I, run_id T, correction_key B PK）を使用し、元の派生値をrevision=1、訂正を2以上とする。論理キー/改訂の一意性と対象観測の存在を保存処理で検証する。最新採用訂正を参照し、過去改訂を維持する。観測値そのものの誤りは品質訂正として元値を残す。後続停滞系列への影響を再評価し、未修復の結果を正常値として返さない。参照ID・ページングはSTEP 4。
+
+初期索引: chain_observations(network_identifier,source_series_id,observed_at_ms,observation_id)、同(network_identifier,attempted_at_ms)、node_observation_groups(network_identifier,finished_at_ms,group_id)、node_record_scopes(group_id,scope,record_id)、events(generation_id,event_type,height,event_id)、events(generation_id,condition_id,condition_version,height)、event_revisions(adopted_at_ms,event_id,revision)、condition_evaluations(generation_id,condition_id,condition_version,evaluated_at_ms)。時刻範囲のイベント参照用索引と変更順の安定ページングは3-5/STEP 4で整理する。観測点を時系列で保持し、日次のノード数加算・欠測補間は行わない。最新試行と最後の利用可能値を区別する。人格別既読・通知・重要度の表は作らない。
+
+今回のテーブル分割、観測訂正履歴、条件変更履歴は通常の詳細設計判断。Nodewatchの元データ網羅性・鮮度は未確認のまま扱う。基本設計変更、実装、実機検証、試験は行わない。次は3-5。
