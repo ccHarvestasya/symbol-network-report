@@ -9,7 +9,7 @@
 | 4-1 | CLI構成・操作体系 | 確定 |
 | 4-2 | 指標カタログ・検索条件・対応範囲 | 確定 |
 | 4-3 | 入出力JSON Schema・数値型・品質情報 | 確定 |
-| 4-4 | 参照ID・改訂・ページング・変更履歴 | 未着手 |
+| 4-4 | 参照ID・改訂・ページング・変更履歴 | 確定 |
 | 4-5 | エラー処理・処理上限・アクセス制御 | 未着手 |
 | 4-6 | 静的出力・外部連携・参照契約の確定 | 未着手 |
 
@@ -148,3 +148,29 @@ dataの操作別必須構造: list_networks={networks:[]}; list_metrics={metrics
 qualityは acquisition(acquired/not_acquired/failed/out_of_retention), completeness(complete/partial/gap/mismatch/not_computable/unverified), finality(finalized/provisional/revoked/not_applicable、採用なしnull), requested_finality, freshness(normal/delayed/unknown), source_freshness, reasons（取得設計7.3のコード配列）を持つ。鮮度判定時刻はevaluated_at、収集時刻・元観測時刻・最終成功時刻を区別し不明null。outcomeは呼出の軸でありqualityに混ぜない。結果単位で必要ならoutcomeも付与する。coverageはrequested_period、対象/採用/欠損/未確認/保持範囲外の区間、母集団別expected/valid/missing/invalid/not_applicable件数（不明null）、確定/暫定内訳、lower_boundフラグを持つ。区間は時刻または高さの半開区間で型を明示し、重複計上しない。evidenceはsource_kind、run_idまたは入力manifest識別、設定版、条件版、H/F/Pと確認hash、入力改訂/範囲の要約を持つ。取得根拠のない項目はnull。巨大な入力一覧は応答上限に従い要約し、根拠省略を明示する。完全空集合の件数/総量は"0"、未取得や未定義値はnull。部分値を完全値として返さない。動的鮮度は採用改訂を変更しない。
 
 通常の詳細設計判断として正準整数文字列、既約有理数、UTC日時、共通応答形式を採用。実際のschema作成・検証は実装工程、基本設計変更・実機検証・試験は行わない。次は4-4。
+
+## 4. STEP 4-4 参照ID・改訂・ページング・変更履歴（確定）
+
+### 4.1 不変参照
+
+保存設計4.4の正準符号化を使用する。公開IDは snr1.<kind>.<payload>.<digest> とする。kindは aggregate/event/chain/node/dynamic/comparison の固定値、payloadは正準JSONのbase64url（paddingなし）、digestは領域識別子・codec版・kind・payloadの正準内容をSHA-256した64桁小文字hex。payloadは安定論理キー、定義版、採用改訂番号（動的はnull）、入力digest、内容digestを含む。論理キーは世代・指標・期間・確定区分・正規化条件、事実ではevent_id、観測ではnetworkと不変観測識別子。観測識別子は収集runのUUIDとscope/観測種別を用い、内部連番単独に依存しない。動的は正規化された単一結果要求と入力manifest digestを含む。比較は方式・両期間・比較契約版を含む。複数結果には行ごとにIDを付け、応答全体のIDを必須にしない。内容digestは値・静的品質・coverage・意味のある根拠を含み、評価時刻・動的鮮度・ページ位置を除く。欠損区間も入力manifestに含む。採用なしはIDなし。IDは認証・署名ではない。
+
+get-referenceは形式・長さ・digest・正準性を検証し、固定検索で論理キーと改訂を解決し、保存内容と入力digestを照合する。保存済み旧改訂は現行headに置換せず返す。動的結果は保持された現行入力で同一manifestと内容を再現できる場合に限り返す（旧入力の探索や全改訂組合せ探索は初期非対応）。再現不能はtemporarily_unavailableではなくout_of_retention（削除確認時）またはnot_acquired（復元等で当該改訂不存在）、理由reference_unavailable/input_revision_unavailableを付す。形式不正はinvalid_input。旧定義を再計算する実装がなければunsupported_condition。保存済み旧結果は定義版を付して返す。現在の鮮度・取消状態は別欄で示し、当時の値・確定状態を改変しない。復元で同じ改訂番号に異なる内容が採用されてもdigest不一致により別IDとなる。参照時に永続化しない。ハッシュ衝突が確認された場合は失敗とし別内容を同一視しない。
+
+### 4.2 通常ページング
+
+offsetではなく安定キーによるkeyset方式。timeseriesは窓開始/実観測時刻、metric_id、世代系列、安定結果キーの昇順。events currentは根拠時刻（範囲事実は後端時刻、正確な発生時刻とはしない）、event_id昇順。明細は高さ、block hash、親index、内部index（親を先にする固定順）、metric_id。statusはnetwork、generation、data_kind、scope、区間開始、安定キー。各順序は完全順序とする。page={limit,returned,has_more,next_cursor}、件数は制御値整数、総件数は必須にしない。limit+1で継続判定し、上限で切った結果を全件と表示しない。
+
+cursorは版付き正準JSONのbase64urlとSHA-256検査値、操作、正規化要求digest（page除外）、DB incarnation、対象データ版、最終キーを含む。不透明として扱い、任意SQLやパスに展開しない。検査値は認証ではない。通常ページは同一read transaction内のglobal data_revisionを固定し、次回に異なる場合はtemporarily_unavailable/cursor_staleで先頭から再取得を要求する。参照間でDB接続やsnapshotを保持しない。データ版は参照可能な内容/状態の変更と同一writer transactionで増加し、ログのみの変更では増加させない。鮮度は各呼出時点で評価し、ページ間で異なり得る。カーソルの要求不一致・形式不正はinvalid_input。復元incarnation不一致はcursor_reset_required。頻繁な更新で通常ページを完走できない場合は期間を縮小する。初期は長寿命snapshotやサーバー側セッションを設けない。
+
+### 4.3 観測事実の差分
+
+events mode=changesは採用改訂の追加順に返し、発生時刻順や壁時計順を使用しない。新規・訂正・確定化・取消をすべて含める。保存側event_revisionsに一意のchange_seq（正の単調増加INTEGER）を追加し、採用と同一transactionで割り当てる。同一入力再試行では増加しない。変更種別はcreated/corrected/finalized/revoked、複合変更は取消・確定化を優先し理由を付す。各改訂のreference_idとevent_id、revision、前改訂参照（存在時）、関係を返す。フィルターは不変のnetwork/generation/event_type/condition_id/versionのみ、finalityと発生期間はchangesで禁止し取消を取りこぼさない。初回は保存済み履歴の先頭から開始する。page.cursorに前回の走査済みchange_seqを指定し、同じ条件で継続する。各呼出で上限seqを固定し、対象外改訂も含め走査済み位置を進める（未走査の一致行を越えない）。has_more=falseでも継続cursorを返し、次回の新規改訂取得に利用できる。通常ページのglobal data_revisionによる失効は適用しない。変更履歴は無期限保持。seqは公開時に十進文字列。利用側は処理成功後にcursorを保存し、reference_idで冪等処理する。Reportに人格別既読を持たせない。
+
+統計訂正はlatest/aggregate/timeseriesのreference_id・revision比較とget-referenceで追跡する。初期は全統計の変更フィードを追加しない。statusで再計算待ち・停止を確認できる。必要になった場合に独立した契約拡張とする。
+
+### 4.4 復元と保存側引継ぎ
+
+単一DBにreference_state（singleton, incarnation UUID, data_revision INTEGER, last_change_seq INTEGER）を追加。初期化時にincarnationを生成し、復元時は保守ゲート内で新UUIDに置換してから参照を再開する。復元候補の検証失敗で旧DBへ戻す場合も、公開済み状態を巻き戻した可能性があれば新incarnationとする。参照IDにはincarnationを含めず同一根拠の再参照を維持する。cursorには必須。復元後の旧cursorはtemporarily_unavailable/cursor_reset_required、利用側は条件を維持して履歴先頭から再同期し、保存済みreference_idで重複排除、失われた旧参照は明示的に未確認扱いとする。復元前に通知済みの事実が復元後に存在しないことだけで取消を生成しない。変更履歴の索引はevent_revisions(change_seq)一意、通常ページは保存設計6.4の索引を利用し、必要な安定キーの追加は実装時に固定クエリと照合する。seq/data_revisionの上限到達時は書込停止し暗黙に巻き戻さない。
+
+通常の詳細設計判断として内容digest付き参照ID、keyset、更新時の通常cursor失効、事実のみの差分feed、復元incarnationを採用。通常ページは更新頻度によって再取得が必要となり、旧動的結果は再現できない場合がある。基本設計変更、実装、実機検証、試験は行わない。次は4-5。

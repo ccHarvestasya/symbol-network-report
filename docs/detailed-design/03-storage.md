@@ -333,3 +333,7 @@ verifyは指定された管理対象バックアップのmanifest、サイズ、
 DB/WAL/バックアップ/退避先のファイルシステム別に空き容量を確認する。基本設計の10%未満で履歴補完停止、5%未満で書込停止を維持し、容量不足を理由に明細を自動削除しない。バックアップ先不足時はバックアップ失敗として記録し、既存の検証済み世代を先に消さない。日次バックアップは同一媒体障害を防がず、別媒体の設定が必要。復元時のデータ損失は最終成功バックアップ以後に及び、日次周期は24時間以内の復旧点を保証しない。復元に必要な容量・時間は実データ量に依存する。初期は増分バックアップ、外部ストレージサービス、独自圧縮を必須にしない。スケジュール・CLI管理操作・保守ゲート実装の詳細はSTEP 5。
 
 STEP 3完了。通常の詳細設計判断としてSQLite Backup API、manifest、検証後ローテーション、保守ゲートと退避復元を採用。基本設計変更、DDL実装、実機検証、試験は行わない。STEP 4で参照契約・索引・復元後の参照ID/変更カーソルを照合する。
+
+## 8. STEP 4-4からの保存契約補足
+
+[参照詳細設計4](04-reference.md)に従いreference_state（singleton, incarnation UUID, data_revision INTEGER, last_change_seq INTEGER）とevent_revisions.change_seq（一意、正整数）を追加する。参照可能な状態変更とdata_revision、事実採用とchange_seqは同一transactionで更新する。復元時は保守ゲート内でincarnationを更新する。公開参照IDはincarnationに依存しない。観測識別子はrun UUIDと観測種別/scopeを使用する。DDLは実装工程。
