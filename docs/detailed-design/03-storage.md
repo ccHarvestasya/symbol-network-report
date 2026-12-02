@@ -161,7 +161,7 @@ seriesのdefinition_keyはkindに応じaccumulator_idまたはmetric_id、compar
 
 | 中間値グループ | scalar payload / 子表 |
 | --- | --- |
-| M01 | 件数、空判定母数、サイズ・間隔のsum/count/min/max、先頭末尾と直前根拠、間隔の正確な値別度数 |
+| M01 | block_type別件数、空ブロック件数、空判定母数、サイズ・間隔のsum/count/min/max、先頭末尾と直前根拠、間隔の正確な値別度数 |
 | M02 | Difficulty sum/count/min/max、最終対象高と値・品質 |
 | M03 | T/E、type/placement別件数、Transfer暗号形式true/false/unknown、容量の同一母集団ΣD/ΣC、min/max比率、満杯数・母数 |
 | M04 | 鍵別件数、F/I/R別sum/count、宛先別報酬額、先頭末尾の発行額・高 |
@@ -256,7 +256,9 @@ event_idは統計設計7.2と4.4の正準符号化に従う32bytes SHA-256。範
 | coverage_intervals | coverage_id I PK, generation_id B FK, data_kind T, finality T, scope_key B, start_height I, end_height I, acquisition T, completeness T, evidence_json J, run_id T FK |
 | collection_cursors | generation_id B FK, data_kind T, scope_key B, origin_height I, contiguous_height I nullable, anchor_hash B nullable, updated_run_id T FK, PK(generation_id,data_kind,scope_key) |
 | pending_recomputations | pending_id I PK, generation_id B FK, target_kind T, target_key B, target_json J, cause_run_id T FK, reason T, created_at_ms I, UQ(generation_id,target_kind,target_key) |
-| management_history | action_id I PK, action T, network_identifier I nullable, generation_id B nullable, started_at_ms I, finished_at_ms I nullable, state T, reason T, impact_json J |
+| schedule_versions | network_identifier I FK, kind T (chain/nodewatch), schedule_version I, effective_from_ms I, effective_to_ms I nullable, period_minutes I, phase_minutes I, enabled I, PK(network_identifier,kind,schedule_version) |
+| run_schedule_slots | run_id T FK, network_identifier I, kind T, schedule_version I, slot_ms I, attempt_state T, PK(network_identifier,kind,schedule_version,slot_ms), FK(network_identifier,kind,schedule_version) |
+| management_history | action_id T PK (UUID), action T, network_identifier I nullable, generation_id B nullable, started_at_ms I, finished_at_ms I nullable, state T, reason T, impact_json J |
 
 実行境界は初回照合で固定し、H/F/Pや条件を途中で差し替えない。境界の終了時再確認は別attemptとして記録する。run_id参照は永続実行境界へFKを設ける。実行境界と採用根拠は無期限、詳細な再試行診断は90日保持の運用ログと区別し、採用根拠に必要な情報は無期限保持する。範囲は両端含む正の高さで保存し、外部の半開区間表現へ変換する際は任意精度を使用する。
 
@@ -308,11 +310,11 @@ busyは残予算内のbusy_timeoutで打ち切る。制約違反・型不整合�
 
 ### 7.1 保持と削除
 
-確定ブロック・報酬・設定・世代・確定中間値/統計/改訂・観測・事実/取消・条件/評価・採用根拠/実行境界は無期限。取引明細はJST当日と直前120暦日を保証する。削除判定は管理操作開始時のJST日付Dを固定し、D-120日の00:00より厳密に前の確認済みUTC換算時刻のみ対象とする。時刻不明・設定不明は削除対象外。置換済み暫定の明細/中間値は置換・取消採用時刻から120×24時間を保証し、取引明細の暦日保証も該当する場合は両方を満たすまで削除しない。現行暫定head・再確認待ちの必要入力は対象外。ログは90日（設定可）、バックアップは7世代（設定可）のみ自動整理可能。実行根拠をログと一緒に削除しない。
+確定ブロック・報酬・設定・世代・確定中間値/統計/改訂・観測・事実/取消・条件/評価・採用根拠/実行境界は無期限。取引明細はJST当日と直前120暦日を保証する。削除判定は管理操作開始時のJST日付Dを固定し、D-120日の00:00より厳密に前の確認済みUTC換算時刻のみ対象とする。時刻不明・設定不明は削除対象外。置換済み暫定の明細/中間値は置換・取消採用時刻から120×24時間を保証し、取引明細の暦日保証も該当する場合は両方を満たすまで削除しない。現行暫定head・再確認待ちの必要入力は対象外。確定block_head自体は無期限保護するが、その配下の取引明細は保証期限経過後、必要な確定中間値・事実・根拠が揃いpendingがない場合に限り削除可能。ログは90日（設定可）、バックアップは7世代（設定可）のみ自動整理可能。実行根拠をログと一緒に削除しない。
 
 purgeは初期無効。明示有効化、対象世代/範囲/種別、理由、削除候補件数、影響する参照粒度・条件、保護対象と未解決pendingを提示し、管理者の実行承認を必要とする。計画時の採用版・境界を実行時に再照合し、変更時は再計画する。削除前に検証済み整合バックアップを確保する。確定中間値・観測事実・必要根拠が欠落している範囲、再計算に必要な入力、無期限保持対象への必須参照がある範囲は削除しない。チャンク単位で子明細を削除し保持状態と管理履歴を同時コミットする。途中停止時は完了範囲を明示し再実行可能とする。取得済みcoverage・カーソルを削除で巻き戻さない。
 
-retention_intervals（generation_id B, data_kind T, finality T, start_height I, end_height I, availability T, action_id I FK, updated_at_ms I, evidence_json J）を非重複区間として保持し、必要なら改訂/論理キー別の削除記録を追加する。availabilityは保持中/明示削除済みを区別し、未取得は取得coverageから判定する。再取得で明細が戻った場合は保持状態を更新し削除履歴はmanagement_historyに残す。古い期間の参照は保存済み中間値の対応境界/条件に限定し、削除済み入力の動的旧参照は利用不能とする。SQLiteの空きページは再利用する。通常purgeでVACUUMを強制せず、物理縮小は別の明示保守として空き容量・停止時間・バックアップを確認する。
+retention_intervals（generation_id B, data_kind T, finality T, start_height I, end_height I, availability T, action_id T FK, updated_at_ms I, evidence_json J）を非重複区間として保持し、必要なら改訂/論理キー別の削除記録を追加する。availabilityは保持中/明示削除済みを区別し、未取得は取得coverageから判定する。再取得で明細が戻った場合は保持状態を更新し削除履歴はmanagement_historyに残す。古い期間の参照は保存済み中間値の対応境界/条件に限定し、削除済み入力の動的旧参照は利用不能とする。SQLiteの空きページは再利用する。通常purgeでVACUUMを強制せず、物理縮小は別の明示保守として空き容量・停止時間・バックアップを確認する。
 
 ### 7.2 日次バックアップ
 
@@ -337,3 +339,12 @@ STEP 3完了。通常の詳細設計判断としてSQLite Backup API、manifest�
 ## 8. STEP 4-4からの保存契約補足
 
 [参照詳細設計4](04-reference.md)に従いreference_state（singleton, incarnation UUID, data_revision INTEGER, last_change_seq INTEGER）とevent_revisions.change_seq（一意、正整数）を追加する。参照可能な状態変更とdata_revision、事実採用とchange_seqは同一transactionで更新する。復元時は保守ゲート内でincarnationを更新する。公開参照IDはincarnationに依存しない。観測識別子はrun UUIDと観測種別/scopeを使用する。DDLは実装工程。
+
+## 9. STEP 6-2 領域間契約の補足
+
+- 取得層の高さ範囲は両端含む。管理CLIの半開区間は入力時に変換し、上端+1の計算はPython intで行う。時間窓はUTC半開区間。境界を混同しない。
+- Transferの正送金件数は正確な額が未確定でも既知の正の通貨量で成立する場合がある。transfersに xym_positive_status (I nullable, 1=正が確定、0=非正が確定、NULL=未確認) と xym_known_lower_bound (T nullable) を追加し、正確なxym_amountとは独立保存する。下限を正確な総額・最大額として使用しない。通貨設定版・解決根拠は既存列に保持する。
+- 基礎窓の中間値は統計設計の許可区分ごとに必要な母数・有効数・欠損数を保存する。M08の関与集合は対応するtransaction_type別、署名鍵集合は対応するplacement/type別にも保持する。M01/M02/M03容量/M04/M09のblock_type対応指標は必要な区分別中間値または無期限ブロック明細から正確に計算する。任意組合せを事前展開しない。M06/M07/M10の明細限定フィルターは保持外で保証しない。
+- schedule_versionsの有効期間は半開区間、同一network/kindで重複禁止。run_schedule_slotsは予定試行の一意性を担い、手動観測はslotなし。観測表のslotはrun_id/network/kindと合わせて予定版を特定する。未試行slotは予定履歴から導出し、架空の観測行を作らない。予定版・試行履歴は無期限保持。
+- management_history.action_idはUUID文字列に統一し、retention_intervals等の参照列も同型。内部代理キーを公開IDと混同しない。
+- 確定採用時に暫定統計の依存範囲を同時に無効化または再計算する。固定Pが後退した場合も現行暫定集計から対象外高さを除き、履歴の取消とは区別する。古いheadを現行正常値として返さない。
