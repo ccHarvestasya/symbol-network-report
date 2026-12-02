@@ -10,7 +10,7 @@
 | 4-2 | 指標カタログ・検索条件・対応範囲 | 確定 |
 | 4-3 | 入出力JSON Schema・数値型・品質情報 | 確定 |
 | 4-4 | 参照ID・改訂・ページング・変更履歴 | 確定 |
-| 4-5 | エラー処理・処理上限・アクセス制御 | 未着手 |
+| 4-5 | エラー処理・処理上限・アクセス制御 | 確定 |
 | 4-6 | 静的出力・外部連携・参照契約の確定 | 未着手 |
 
 ## 1. STEP 4-1 CLI構成・操作体系
@@ -174,3 +174,55 @@ events mode=changesは採用改訂の追加順に返し、発生時刻順や壁�
 単一DBにreference_state（singleton, incarnation UUID, data_revision INTEGER, last_change_seq INTEGER）を追加。初期化時にincarnationを生成し、復元時は保守ゲート内で新UUIDに置換してから参照を再開する。復元候補の検証失敗で旧DBへ戻す場合も、公開済み状態を巻き戻した可能性があれば新incarnationとする。参照IDにはincarnationを含めず同一根拠の再参照を維持する。cursorには必須。復元後の旧cursorはtemporarily_unavailable/cursor_reset_required、利用側は条件を維持して履歴先頭から再同期し、保存済みreference_idで重複排除、失われた旧参照は明示的に未確認扱いとする。復元前に通知済みの事実が復元後に存在しないことだけで取消を生成しない。変更履歴の索引はevent_revisions(change_seq)一意、通常ページは保存設計6.4の索引を利用し、必要な安定キーの追加は実装時に固定クエリと照合する。seq/data_revisionの上限到達時は書込停止し暗黙に巻き戻さない。
 
 通常の詳細設計判断として内容digest付き参照ID、keyset、更新時の通常cursor失効、事実のみの差分feed、復元incarnationを採用。通常ページは更新頻度によって再取得が必要となり、旧動的結果は再現できない場合がある。基本設計変更、実装、実機検証、試験は行わない。次は4-5。
+
+## 5. STEP 4-5 エラー処理・処理上限・アクセス制御（確定）
+
+### 5.1 終了コード
+
+stdoutは通常操作につき単一JSON文書、stderrは安全な診断のみ。終了コードは次の固定対応とし、呼出側はJSONのoutcomeと併用する。
+
+| exit | outcome |
+| --- | --- |
+| 0 | success / partial_result / no_matches |
+| 2 | invalid_input / unknown_metric / unsupported_condition |
+| 3 | out_of_retention / not_acquired |
+| 4 | temporarily_unavailable |
+| 5 | failed |
+
+部分結果は利用可能な部分がある場合のみ。全体が予算超過で計算未完了ならtemporarily_unavailableとし、途中の総和を完成値として返さない。複数指標の定義/条件検証は処理前に行い、不正要求全体を拒否する。取得状態の違いによる部分結果は行別outcomeと不足範囲を付す。全行利用不能で理由が異なる場合は failed > temporarily_unavailable > not_acquired > out_of_retention の順で代表outcomeを選び全理由を残す。正常空集合はno_matches、定義されたゼロ値はsuccess。未定義比率はnullと品質理由。外部kill、起動失敗、stdout破損、契約不一致はアダプター側の実行失敗であり正常空結果としない。--help/--versionは通常JSON契約の例外。
+
+### 5.2 初期上限
+
+以下は初期運用値であり性能保証ではない。管理設定で安全側に調整可能、要求側は引き上げ不可。カタログ/statusに適用上限を公開する。既存の取得側予算とは独立。
+
+| 項目 | 初期上限 |
+| --- | --- |
+| JSON要求 | UTF-8 64 KiB、深さ32 |
+| 指標数 | 1要求8 |
+| 参照ID/カーソル | 各16 KiB |
+| 通常ページ | 既定100、最大500行 |
+| 非ページ集計結果 | 最大8指標（内部構造も出力制限対象） |
+| aggregate/compareの各期間 | 366日 |
+| timeseries/events current/statusの明示期間 | 366日 |
+| 取引明細に依存する任意条件/端数処理 | 明細走査対象期間31日（保持済み中間値だけの範囲は除く） |
+| 時系列の要求窓数 | 10000（ページ単位の返却は上記） |
+| 明細/集合等の内部処理 | 1要求100万入力要素、SQL走査は時間予算も適用 |
+| JSON応答 | UTF-8 4 MiB |
+| 参照処理 | 10秒、SQLite busy待機最大1秒かつ残予算以内 |
+| 同時参照 | 2プロセス |
+
+日次互換比較は既定の120日入力を許容し、中間値を優先する。期間制限はUTC経過時間で判定し、日次互換の暦日定義は変更しない。events changesは期間上限でなくchange_seq走査を1要求最大10000改訂に制限し、対象外行も走査予算に数える。status/list系の期間なしは概要のみ、詳細区間はページ化。全履歴の暗黙展開は禁止。明細処理期間は実際に明細が必要な部分の合計で判定し、明細走査を分割して制限を回避しない。集合の合成は厳密な値を維持し、上限時に近似へ切り替えない。大きな分布や根拠の内部構造も予算に含める。根拠は仕様で許容された要約と省略フラグのみ、値そのものを黙って切らない。
+
+### 5.3 予算超過・再試行
+
+要求の構造/型/期間/粒度/件数上限はDBアクセス前に可能な限り検証する。超過はinvalid_input（request_limit_exceeded）と適用上限を返す。実データ量で初めて判明する処理/応答超過はtemporarily_unavailable（query_budget_exceeded/response_limit_exceeded）と期間短縮等の機械可読な対処候補を返す。ページ型は完成行のみを出力し、応答上限前に区切って最後の走査済みキーを返す。単一行が収まらない場合は明示失敗し、飛ばさない。変更フィードの走査上限到達はhas_moreと継続cursorを返す。時間切れで安全な継続位置を確定できない場合は元cursorを維持する。予算は単調時計で測定し、SQLite progress handlerとPythonループの定期確認で中断、接続を閉じる。JSONは上限付きバッファで完成後に出力する。外部アダプターは15秒程度のプロセス期限とstdout/stderr上限を設定し、異常終了を検知する。厳密なOS資源隔離を保証するものではない。
+
+理由コードの追加: request_limit_exceeded, query_budget_exceeded, response_limit_exceeded, reader_busy, maintenance_active, database_unavailable, cursor_stale, cursor_reset_required, reference_unavailable, input_revision_unavailable, contract_version_unsupported。既存取得理由とは名前衝突を避ける。issuesにretryableとaction（retry/restart_pagination/resync_changes/narrow_request/check_catalog/check_status/contact_admin/none）を付与可能。busy/保守は時間を置いて再試行、cursor_staleは先頭、resetは差分再同期、予算超過は同一要求の無限再試行を避ける。Reportは参照要求を自動再試行・外部調査へ転送しない。
+
+### 5.4 アクセス境界
+
+参照CLIは固定操作、許可リスト、型検証、パラメータ束縛SQLのみ。ユーザー入力をSQL識別子やシェルに連結しない。mode=ro、query_only、拡張ロード無効、固定DBパス、外部通信なし。管理入口は別console script、アダプターの許可リストに登録しない。環境変数や入力でDB/設定/接続先を任意指定させない。参照側には元DB資格情報を読み込ませない。設定・DB・バックアップ・ロックは所有者限定。参照プロセスは保守共有ゲートと2枠の非待機OSロックを取得し、満杯はreader_busy、保守中はmaintenance_active。終了時にOSがロックを解放する方式とし、収集writerの排他とは分離する。ロックファイルの存在だけで稼働判定しない。直接SQLite操作や任意シェルを持つ同一OSユーザーに対する強制隔離ではない。必要なら利用側で別権限・サンドボックスを設けるが初期必須としない。
+
+出力・診断には認証情報、接続先設定、ファイルパス、例外trace、メッセージ本文/暗号文を含めない。観測由来文字列はデータとして扱い、命令実行しない。入力原文をエラーに反射しない。Nodewatchの公開観測項目と内部接続先設定は区別する。利用側のツール予算・呼出頻度・直接調査権限は利用側責務。
+
+通常の詳細設計判断として終了コード、有限予算、2並列、固定SQL/読み取り専用境界を採用。上限は実測未実施の初期値であり、実装後の通常運用で必要に応じ調整する。基本設計変更、実装、実機検証、試験は行わない。次は4-6。
