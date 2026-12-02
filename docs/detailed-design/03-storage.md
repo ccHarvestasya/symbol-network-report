@@ -12,7 +12,7 @@
 | 3-2 | チェーン世代・設定・ブロック・取引明細 | 確定 |
 | 3-3 | 中間集計・統計結果・改訂管理 | 確定 |
 | 3-4 | 観測履歴・観測事実・抽出条件 | 確定 |
-| 3-5 | 原子更新・カーソル・索引・障害時処理 | 未着手 |
+| 3-5 | 原子更新・カーソル・索引・障害時処理 | 確定 |
 | 3-6 | 保持管理・バックアップ・復元 | 未着手 |
 
 個別項目でテーブル、列、主キー/外部キー、一意性、必要索引、保存単位を具体化する。参照契約はSTEP 4、実行設定と管理操作はSTEP 5とする。SQL実装・試験は開始しない。
@@ -241,3 +241,63 @@ event_idは統計設計7.2と4.4の正準符号化に従う32bytes SHA-256。範
 初期索引: chain_observations(network_identifier,source_series_id,observed_at_ms,observation_id)、同(network_identifier,attempted_at_ms)、node_observation_groups(network_identifier,finished_at_ms,group_id)、node_record_scopes(group_id,scope,record_id)、events(generation_id,event_type,height,event_id)、events(generation_id,condition_id,condition_version,height)、event_revisions(adopted_at_ms,event_id,revision)、condition_evaluations(generation_id,condition_id,condition_version,evaluated_at_ms)。時刻範囲のイベント参照用索引と変更順の安定ページングは3-5/STEP 4で整理する。観測点を時系列で保持し、日次のノード数加算・欠測補間は行わない。最新試行と最後の利用可能値を区別する。人格別既読・通知・重要度の表は作らない。
 
 今回のテーブル分割、観測訂正履歴、条件変更履歴は通常の詳細設計判断。Nodewatchの元データ網羅性・鮮度は未確認のまま扱う。基本設計変更、実装、実機検証、試験は行わない。次は3-5。
+
+## 6. STEP 3-5 原子更新・カーソル・索引・障害時処理（確定）
+
+取得設計3.4/3.5/7、統計設計2/7、保存設計2〜5に従う。型略記は3節に従う。単一writerを維持し、収集全体を単一トランザクションにしない。
+
+### 6.1 実行境界と進捗
+
+| テーブル | 列・キー |
+| --- | --- |
+| collection_runs | run_id T PK, trigger_kind T, scheduled_slot_ms I nullable, started_at_ms I, finished_at_ms I nullable, state T, reason T nullable, config_digest B |
+| run_network_boundaries | run_id T FK, network_identifier I FK, generation_id B nullable, settings_version I nullable, height I nullable, finalized_height I nullable, provisional_ceiling I nullable, height_hash B nullable, finalized_hash B nullable, epoch I nullable, point I nullable, observed_at_ms I nullable, conditions_json J, evidence_json J, quality_json J, PK(run_id,network_identifier) |
+| acquisition_attempts | attempt_id I PK, run_id T FK, network_identifier I FK, generation_id B nullable, operation T, scope T nullable, start_height I nullable, end_height I nullable, started_at_ms I, finished_at_ms I nullable, acquisition T, issue_json J, evidence_json J |
+| coverage_intervals | coverage_id I PK, generation_id B FK, data_kind T, finality T, scope_key B, start_height I, end_height I, acquisition T, completeness T, evidence_json J, run_id T FK |
+| collection_cursors | generation_id B FK, data_kind T, scope_key B, origin_height I, contiguous_height I nullable, anchor_hash B nullable, updated_run_id T FK, PK(generation_id,data_kind,scope_key) |
+| pending_recomputations | pending_id I PK, generation_id B FK, target_kind T, target_key B, target_json J, cause_run_id T FK, reason T, created_at_ms I, UQ(generation_id,target_kind,target_key) |
+| management_history | action_id I PK, action T, network_identifier I nullable, generation_id B nullable, started_at_ms I, finished_at_ms I nullable, state T, reason T, impact_json J |
+
+実行境界は初回照合で固定し、H/F/Pや条件を途中で差し替えない。境界の終了時再確認は別attemptとして記録する。run_id参照は永続実行境界へFKを設ける。実行境界と採用根拠は無期限、詳細な再試行診断は90日保持の運用ログと区別し、採用根拠に必要な情報は無期限保持する。範囲は両端含む正の高さで保存し、外部の半開区間表現へ変換する際は任意精度を使用する。
+
+coverage_intervalsは現行の非重複区間を世代・データ種別・確定区分・scope_key別に保持する。scope_keyは固定の正準条件（必要なら指標/条件版）を識別し、異なる条件を混ぜない。重複更新時は旧区間を分割して置換し、隣接区間は品質・根拠を損なわない場合だけ結合する。履歴根拠は採用改訂・実行境界・評価履歴に残す。欠損・未確認・取得失敗と正常な空集合を区別する。既存正常値に対する失敗試行は現行coverageを劣化させず試行履歴へ記録する。ただし矛盾や取消が確認された場合は現行利用可否を更新する。
+
+カーソルは確定系の連続処理済み範囲を示し、指標別の完全性や全履歴取得済みを保証しない。origin_heightは初期収集対象の開始高であり、Genesisまで取得済みとはみなさない。ブロック/取引/Receipt等の必要なcoverageを独立管理し、各カーソルは対応する確認済み連続区間のみ進める。未確認接続・欠損を越えて進めない。後方の履歴補完は別範囲として扱い、originの拡張は連続性確認後に行う。暫定は固定P以内の現行採用範囲と再確認対象を管理し、単調増加カーソルを正本にしない。明細削除は取得済み履歴を消さず保持可否を別管理する。
+
+### 6.2 コミット単位
+
+1. OS排他ロックを取得し、実行開始と固定境界を短いトランザクションで保存する。
+2. 取得元通信、正規化、検証、候補計算をDB書込トランザクション外で行う。取得設計のコミット前hash照合を行う。
+3. BEGIN IMMEDIATE後に世代、採用head、固定条件、対象入力版が候補と一致することを確認する。
+4. 有効な明細改訂、head、取消、影響する基礎窓、事実、条件評価、coverage、カーソルを同一トランザクションで更新する。独立した有効指標は品質を明示して採用できる。
+5. 依存する定型統計/比較を同時に更新できない場合は、その対象をpending_recomputationsに同時登録する。基礎窓の再計算も予算内に完了しない場合は同様に無効化し、旧headを現行正常値として利用させない。
+6. COMMIT成功後のみ処理済みと扱う。失敗時はROLLBACKし、別の短いトランザクションで可能な範囲の失敗履歴を記録する。
+
+観測グループは独立したコミット単位。Nodewatch片側失敗もscope結果とcombinedを一体保存する。世代停止状態・根拠は原子的に保存し、既存確定値を無断変更しない。確定採用と対応暫定head解除、暫定置換と旧事実取消を分離コミットしない。同一入力の再実行では改訂を増やさない。実行終了時の照合失敗で以前の正常コミットを一括削除しない。
+
+### 6.3 再計算待ちと参照整合性
+
+pendingは耐久性のある内部作業記録であり外部ジョブ基盤を追加しない。対象は旧/新時刻窓、隣接ブロック間隔、条件評価、依存する保存統計、M12の影響期間、観測派生値。入力変更時に影響範囲を漏れなく登録し、重複対象は統合する。対象キーと正準内容を照合する。依存対象を列挙し切れない場合は保守的な系列/範囲単位で登録し、その範囲を現行正常値として扱わない。再計算は現行採用入力から行い、結果採用とpending解除を同一トランザクションで実行する。失敗時はpendingを維持する。参照CLIは同一read transaction内でpendingとheadを確認し、未修復値を現行完全値として返さない。安全な現行入力から動的再計算可能な場合のみその値を返し、そうでなければ一時利用不能または部分結果とする。旧改訂の明示参照は旧根拠として可能。参照から修復書込みや元DB取得を開始しない。
+
+### 6.4 索引
+
+既定のPK/UQを重複作成しない。3.4/4.5/5.4の索引に加え、以下を初期候補とする。固定クエリとの最終照合はSTEP 4で行う。
+
+| 対象 | 複合索引 |
+| --- | --- |
+| ブロック | blocks(generation_id,height,block_id)、block_revisions(timestamp_utc_ms,block_id,block_revision_id) |
+| coverage | coverage_intervals(generation_id,data_kind,finality,scope_key,start_height,end_height) |
+| 実行 | collection_runs(started_at_ms,run_id)、acquisition_attempts(run_id,network_identifier,operation,started_at_ms) |
+| 再計算 | pending_recomputations(generation_id,target_kind,created_at_ms,pending_id) |
+| 事実 | event_revisions(event_timestamp_ms,event_id,revision)、event_revisions(adopted_at_ms,event_id,revision) |
+| 取引 | transactions(block_revision_id,transaction_type,parent_index,embedded_index) |
+
+外部キーの子側検索に必要な索引を確保する。期間・世代・種別で先に範囲を限定する。任意SQL、TEXT数値の辞書順比較、全件走査を前提とする検索は提供しない。索引追加は固定参照契約に必要なものに限定する。実機計画測定は今回行わない。
+
+### 6.5 異常終了と容量不足
+
+起動時にOSロックを取得してから未終了runを確認し、前プロセスが終了していることを前提にinterruptedとして記録する。コミット済みcoverage/head/pendingから再開し、runの終了フラグだけで取得済みと判断しない。COMMIT結果が不明な場合は接続を閉じ、再接続後に採用状態を照合する。未コミットのカーソルを進めない。WAL回復はSQLiteに任せ、WAL/SHMを手動削除しない。
+
+busyは残予算内のbusy_timeoutで打ち切る。制約違反・型不整合は候補を拒否し、既存headを維持する。SQLITE_FULL/IOERR/CORRUPT等は書込みを中止し、安全な参照が可能な場合のみ既存値を提供する。DB障害時に同じDBへ失敗記録を書けない場合は安全な外部運用ログへ記録する。破損DBを自動初期化しない。空き容量はDB/WAL/バックアップの所在ファイルシステムを考慮し、基本設計の10%未満で履歴補完停止、5%未満で書込停止を適用する。WAL増大時は長時間readerと容量を確認し、強制checkpointで通常収集を無期限に待たせない。復元は3-6、再開操作・時間予算はSTEP 5。
+
+通常の詳細設計判断として範囲coverage、独立カーソル、耐久pending、チャンク原子更新を採用する。広範囲訂正では再計算が複数実行にまたがり、一時的に参照不能となり得る。基本設計変更、実装、実機検証、試験は行わない。次は3-6。
