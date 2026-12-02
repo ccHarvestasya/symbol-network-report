@@ -97,7 +97,8 @@ DBの識別はPRAGMA application_id（Report専用の固定値0x534E5250）、PR
 
 | テーブル | 列・キー |
 | --- | --- |
-| networks | network_identifier I PK (0x68/0x98), active_generation_id B nullable, enabled I, collection_state T, stop_reason T nullable, updated_at_ms I |
+| networks | network_identifier I PK (0x68/0x98), active_generation_id B nullable, updated_at_ms I |
+| network_series_state | network_identifier I FK, kind T (chain/nodewatch), admin_enabled I, collection_state T, stop_reason T nullable, updated_at_ms I, PK(network_identifier,kind) |
 | chain_generations | generation_id B PK, network_identifier I FK, nemesis_hash B, generation_hash_seed B, registered_at_ms I, registration_run_id T, registration_reason T, UQ(network_identifier,nemesis_hash), UQ(network_identifier,generation_id) |
 | chain_settings | generation_id B FK, settings_version I, epoch_adjustment_seconds I, currency_mosaic_id T, currency_divisibility I, currency_start_height I, currency_duration T, enable_verifiable_receipts I, block_generation_target_seconds I, max_transactions_per_block I, protocol_version T, effective_from_height I, effective_to_height_exclusive I, observed_at_ms I, evidence_json J, quality_json J, PK(generation_id,settings_version) |
 | settings_checks | check_id I PK, network_identifier I FK, generation_id B nullable, settings_version I nullable, run_id T, operation T, attempted_at_ms I, finished_at_ms I nullable, acquisition T, identity_status T, evidence_json J, quality_json J |
@@ -348,3 +349,7 @@ STEP 3完了。通常の詳細設計判断としてSQLite Backup API、manifest�
 - schedule_versionsの有効期間は半開区間、同一network/kindで重複禁止。run_schedule_slotsは予定試行の一意性を担い、手動観測はslotなし。観測表のslotはrun_id/network/kindと合わせて予定版を特定する。未試行slotは予定履歴から導出し、架空の観測行を作らない。予定版・試行履歴は無期限保持。
 - management_history.action_idはUUID文字列に統一し、retention_intervals等の参照列も同型。内部代理キーを公開IDと混同しない。
 - 確定採用時に暫定統計の依存範囲を同時に無効化または再計算する。固定Pが後退した場合も現行暫定集計から対象外高さを除き、履歴の取消とは区別する。古いheadを現行正常値として返さない。
+
+## 10. STEP 6-3 管理・参照状態の補足
+
+network_series_stateを系列別管理許可・停止の正本とする。全体書込停止は外部障害マーカーまたはDBの共通状態で管理し、Nodewatchをchain停止に連動させない。設定適用履歴は非秘密digest、適用時刻、影響系列、理由、action_idをmanagement_historyに記録する。refresh-settingsの未完了要求はnetwork別の管理状態に要求action_idと要求時刻を保存し、成功した設定確認と同じtransactionで解除する。失敗・再起動で消さない。管理履歴impact_jsonは正規化対象・変更前後・未処理範囲・結果を含む固定版付き構造。バックアップ試行はmanagement_historyに予定JST日、試行時刻、結果、backup_id（成功時）を記録し、ロック競合でDBに書けない試行は所有者限定state記録で再試行間隔を管理する。ログだけを再試行判定の正本にしない。
