@@ -1,6 +1,6 @@
 # Symbol Network Report — 実装計画
 
-- 状態: 策定中（STEP 1確定、STEP 2以降未確定）
+- 状態: 策定中（STEP 1〜2確定、STEP 3以降未確定）
 - 詳細設計の凍結状態を含む基準コミット: `db4a0b4874d6146fdcd76c32f216e73835e06331`
 - 正本: [要件定義](../requirements.md)、[基本設計](../basic-design/basic-design.md)、[詳細設計](../detailed-design/README.md)、[統合レビュー](../detailed-design/06-integration-review.md)
 
@@ -9,8 +9,8 @@
 | STEP | 項目 | 状態 |
 | --- | --- | --- |
 | 1 | 実装方式・フェーズ構成 | 確定（C案） |
-| 2 | 技術構成・ディレクトリ・旧実装再利用 | 次工程 |
-| 3 | フェーズ別タスク・依存関係 | 未着手 |
+| 2 | 技術構成・ディレクトリ・旧実装再利用 | 確定（C案） |
+| 3 | フェーズ別タスク・依存関係 | 次工程 |
 | 4 | 試験方針・フェーズ別完了条件 | 未着手 |
 | 5 | Git・CI・作業指示・レビュー | 未着手 |
 | 6 | 統合レビュー・凍結 | 未着手 |
@@ -32,6 +32,62 @@
 
 フェーズは主担当の区分。後続機能に必要な共通契約・内部参照・保存・試験を前段で整備し、公開CLI完成をPhase 06まで待つことを理由に機能結合を先送りしない。具体的タスクと依存順はSTEP 3、完了条件はSTEP 4で確定する。旧Phase 0/1の続きではない。
 
+## STEP 2 技術構成・ディレクトリ・旧実装再利用（確定）
+
+2026-12-03、ユーザー承認によりC案（新構成に必要な旧コードだけを移植）を採用。
+
+| 項目 | 採用技術 |
+| --- | --- |
+| 実行環境 | Ubuntu、非root、独立venv |
+| 言語・環境管理 | Python、uv |
+| 保存 | SQLite 3.37以上 |
+| 取得 | PyMongo、HTTPX |
+| 公開契約検証 | jsonschema |
+| CLI・設定 | argparse、TOML |
+| 定期実行 | systemd user timer |
+| 試験・静的解析 | pytest、Ruff |
+
+具体的なPython・uv・依存ライブラリ版はPhase 01で確定し、pyproject.tomlとuv.lockで管理する。旧版を無条件に継承しない。SQLiteの実行時要件を守る。
+
+```text
+src/symbol_network_report/
+  core/          # 共通型・設定・品質
+  acquisition/   # 取得・正規化
+  storage/       # DDL・保存・DB操作
+  statistics/    # 統計・期間集計
+  reference/     # 参照・公開契約
+  operations/    # 収集・管理・運用
+tests/
+  unit/
+  integration/
+  acceptance/
+  fixtures/
+schemas/         # 公開JSON Schema
+examples/        # 設定例・利用例
+systemd/         # service・timer
+scripts/         # 導入・更新補助
+docs/            # 要件・設計・計画・手順
+archive/         # 凍結済み旧資料
+pyproject.toml
+uv.lock
+README.md
+AGENTS.md
+```
+
+CLI入口・配布時のSchema/DDLリソース配置はPhase 01で具体化する。正本を重複管理しない。共通型は上位機能に依存させず、統計計算は取得通信やDB接続から分離し、収集・管理側で結合する。
+
+| 旧実装の機能 | 方針 |
+| --- | --- |
+| MongoDB・REST・Nodewatch読み取り | 優先再利用候補 |
+| 正規化・世代識別 | 新しい型・世代契約に照合して移植 |
+| 期間計算・数値変換 | 必要部分を再利用 |
+| 統計処理 | 新設計に合わせ再構成 |
+| DBスキーマ・保存、CLI・収集制御 | 原則新規実装 |
+| 旧試験コード | 有用なケースのみ現行契約に合わせ移植 |
+| 旧実機検証スクリプト・旧Phase試験 | 使用・再開しない |
+
+旧コードの再利用可否は実装時に関数・契約単位で判定する。archiveを編集せず、現行コードからarchiveをimportしない。旧DB移行や旧設計の検証条件を新規の必須工程に追加しない。移植したコードは現行仕様で試験する。
+
 ## 共通方針
 
 - 凍結要件・設計を正本とし、旧実装は必要部分だけ再利用する。archiveは変更しない。
@@ -44,3 +100,4 @@
 ## 決定記録
 
 - 2026-12-02: STEP 1 C案と8フェーズ構成をユーザー承認。計画文書を `docs/implementation-plan/` に分離。STEP 2へ進む。要件・基本設計・詳細設計の変更なし。
+- 2026-12-03: STEP 2 C案、技術構成、ディレクトリ構成、旧実装再利用方針をユーザー承認。STEP 3へ進む。要件・基本設計・詳細設計の変更なし。
