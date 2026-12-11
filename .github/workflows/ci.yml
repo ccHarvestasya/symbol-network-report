@@ -1,0 +1,35 @@
+# 通常CI（実装計画 STEP 5）。Self-hosted Runnerを標準とし、実機ノード接続・秘密を必要としない。
+# 信頼済み作業だけで動かすため、フォークからのPRでは実行しない。archiveは解析・試験の対象外。
+name: ci
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    # Runnerの登録状況・ラベルは未確認。登録後に実際のラベルへ合わせる。
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.14"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run ruff format --check .
+      - run: uv run ruff check .
+      - run: uv run pytest
