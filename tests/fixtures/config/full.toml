@@ -1,0 +1,56 @@
+# 全セクションを既定値以外も含めて指定した試験用設定（実接続先・実秘密は含めない）。
+config_version = 1
+
+[networks.mainnet]
+chain_enabled = true
+nodewatch_enabled = true
+chain_period_minutes = 30
+chain_phase_minutes = 23
+nodewatch_period_minutes = 15
+nodewatch_phase_minutes = 7
+rest_origin = "https://rest.example.invalid:3001/"
+mongo_host = "127.0.0.1"
+mongo_port = 27017
+mongo_database = "catapult"
+mongo_auth_mode = "none"
+
+[networks.testnet]
+nodewatch_enabled = true
+mongo_host = "db.example.invalid"
+mongo_port = 27017
+mongo_auth_mode = "password"
+
+[collection]
+chunk_size = 400
+min_chunk_size = 40
+
+[transport]
+max_attempts = 2
+
+[load]
+history_min_free_percent = 12
+write_min_free_percent = 6
+
+[history]
+initial_history_days = 30
+transaction_guarantee_days = 150
+
+[backup]
+directory = "/srv/backup/symbol-network-report"
+daily_time_jst = "04:20"
+
+[reference]
+max_page_size = 200
+default_page_size = 50
+max_readers = 1
+
+[export]
+enabled = false
+profiles = []
+
+[logging]
+level = "warning"
+retention_days = 30
+
+[maintenance]
+purge_enabled = false
