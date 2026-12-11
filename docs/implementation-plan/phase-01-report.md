@@ -35,7 +35,7 @@
 | `uv sync --locked` | 成功 |
 | `uv run ruff format --check .` | 成功（archive除外） |
 | `uv run ruff check .` | 成功 |
-| `uv run pytest` | 216件成功、失敗0 |
+| `uv run pytest` | 229件成功、失敗0（独立レビュー指摘2件の修正後） |
 | `git diff --check` | 問題なし |
 
 CI: workflowは追加したが未実行。Runnerの登録状況・ラベルはこの作業環境からGitHub Actions APIに到達できず未確認。`runs-on: [self-hosted, linux, x64]` は仮のラベルであり、登録後に合わせる。課金Runnerへの切替は行っていない。
@@ -47,11 +47,12 @@ CI: workflowは追加したが未実行。Runnerの登録状況・ラベルは�
 1. **DDL配置**: 正本は `src/symbol_network_report/storage/sql/` の単一リソース集合（`DDL_RESOURCES` で順序を固定）。wheelに同梱されることを確認した。公開JSON Schemaも配布に必要なため `reference/schemas/` へ置き、計画のトップレベル `schemas/` は作らないことを推奨する（P06-02で確定）。
 2. **CLI入口**: console scriptはまだ登録しない。名前は参照設計4.1の `symbol-network-report`・`symbol-network-report-admin`。P06-04/P07-06で登録する。
 3. **設定例の配置**: 運用設計3.2は `config/`、実装計画STEP 2は `examples/` と記載が異なり、`.gitignore` は `/config/` を除外している。Phase 01では設定例を作らず（試験用は `tests/fixtures/config/`）、P07-11で決める。
-4. **設定値の範囲**: 設計に上限のない整数は `2^31-1` を上限とした。周期は15〜1440分、`backup.retry_interval_minutes` は毎分再試行禁止に従い2以上、取引明細・旧暫定の保証日数は120以上（短縮不可）、参照上限は初期値以下（安全側にだけ変更可）。`chain_enabled=true` には `rest_origin`・`mongo_host`・`mongo_port`・`mongo_auth_mode` の明示を必須とし、`mongo_auth_mode="none"` はloopbackに限定した。`logging.level` は小文字の `debug/info/warning/error`。`export.profiles` はP06-08まで空配列だけを受け付ける。
-5. **共通DDL**: `schema_migrations(version, migration_id, checksum, applied_at_ms)` と、初期化時にincarnationを生成する `reference_state`（参照設計4.4、保存設計8）をPhase 01の共通DDLとした。領域固有の表・索引は作っていない。
-6. **開発DBの識別**: application_id `0x534E5244`、user_version＝`DEVELOPMENT_SCHEMA_VERSION`（現在1）、`schema_migrations` の1行（`development-<版>`、DDLチェックサム）、スキーマオブジェクト定義の完全一致で判定する。版の増やし忘れもチェックサム・定義差で非互換として検出する。
-7. **接続設定の追加**: writer/readerとも `trusted_schema=OFF` を設定する（防御的な追加で、設計の契約には影響しない）。
-8. **ロックファイル**: `~/.local/state/symbol-network-report/locks/` に `maintenance.lock`・`writer.lock`・`reader-0.lock`・`reader-1.lock` を置く。導入・初期化時に `ensure_lock_files` で作り、取得時には作成しない（安定inode）。
+4. **設定値の範囲**: 下限・関連制約は設計どおり（周期は最小15分・位相<周期、`backup.retry_interval_minutes` は毎分再試行禁止に従い2以上、取引明細・旧暫定の保証日数は120以上で短縮不可、参照上限は初期値以下で安全側にだけ変更可、百分率は1〜100、ポートは1〜65535）。設計に上限のない整数（周期・運用予算等）は、SQLiteのINTEGER（符号付き64bit、保存設計2.2）に保存できる範囲だけを上限とし、分・秒・日・MiBの項目はミリ秒・バイトへ換算しても64bitに収まる値（例: 周期は最大 `(2^63-1)//60000` 分）とした。`logging.level` は小文字の `debug/info/warning/error`。`export.profiles` はP06-08まで空配列だけを受け付ける。
+5. **network別の接続不備の局所化**（運用設計3.4）: 未知キー・TOML上の型不一致・共通設定や周期の不正は設定全体を拒否する。network固有の接続項目（`rest_origin`・`mongo_host`・`mongo_port`・`mongo_database`・`mongo_auth_mode`）の内容不備、`chain_enabled=true` での未指定、認証なしの非loopbackホストは、当該networkの `NetworkSettings.connection_problems` に位置と理由だけを記録し、その項目を `None` とする。他networkとNodewatch（固定URL）の設定は利用できる。オンチェーン取得は `ReportConfig.require_chain_connection(network)` で当該networkだけを拒否する。不備の位置と理由は設定digestに含める。
+6. **共通DDL**: `schema_migrations(version, migration_id, checksum, applied_at_ms)` と、初期化時にincarnationを生成する `reference_state`（参照設計4.4、保存設計8）をPhase 01の共通DDLとした。領域固有の表・索引は作っていない。
+7. **開発DBの識別**: application_id `0x534E5244`、user_version＝`DEVELOPMENT_SCHEMA_VERSION`（現在1）、`schema_migrations` の1行（`development-<版>`、DDLチェックサム）、スキーマオブジェクト定義の完全一致で判定する。版の増やし忘れもチェックサム・定義差で非互換として検出する。
+8. **接続設定の追加**: writer/readerとも `trusted_schema=OFF` を設定する（防御的な追加で、設計の契約には影響しない）。
+9. **ロックファイル**: `~/.local/state/symbol-network-report/locks/` に `maintenance.lock`・`writer.lock`・`reader-0.lock`・`reader-1.lock` を置く。導入・初期化時に `ensure_lock_files` で作り、取得時には作成しない（安定inode）。
 
 ## 共通契約一覧（後続Phaseは再実装せず以下を利用する）
 
@@ -119,5 +120,12 @@ CI: workflowは追加したが未実行。Runnerの登録状況・ラベルは�
 ## Phase 02への引継ぎ
 
 - 取得層は `core.numeric`・`core.identifiers`・`core.quality`・`core.ranges` を使い、型変換・世代ID・状態名・理由コードを独自に定義しない。REST/BSON固有の入力形式の解析は取得層に置き、最終的な値は本codecで検証する。
-- 接続設定は `core.config.load_config` と `mongo_credentials_for` で得る。資格情報は `SecretStr.reveal()` を接続直前にだけ呼び、URI・argv・ログ・Issueへ展開しない。
+- 接続設定は `core.config.load_config` の後、network単位に `ReportConfig.require_chain_connection` と `mongo_credentials_for` で得る。接続不備は当該networkのオンチェーン処理だけを止め、他networkとNodewatchは継続する。資格情報は `SecretStr.reveal()` を接続直前にだけ呼び、URI・argv・ログ・Issueへ展開しない。
 - Phase 02は取得・正規化が主担当でDDLを持たない想定。保存が必要になった時点（P03-01以降）で(6)の手順によりDDLを追加する。
+
+## 独立レビュー指摘への対応（2026-12-11）
+
+| 指摘 | 対応 | 試験 |
+| --- | --- | --- |
+| 1. 一方のnetworkの接続設定不備が設定全体の読込みを失敗させる | 構造・共通設定の不正と、network固有の接続不備を分離。後者は `connection_problems` に局所化し、`require_chain_connection` で当該networkだけを拒否する（判断5） | `test_connection_problem_is_isolated_to_one_network` ほか |
+| 2. 設計にない周期・予算の上限で許可された設定を拒否する | 1440分・`2^31-1` の上限を削除。保存型と単位換算に必要な64bitの限界だけを残し、理由をコードと判断4に記載 | `test_periods_beyond_one_day_are_accepted`、`test_budgets_accept_large_finite_values`、64bit超過の境界試験 |
