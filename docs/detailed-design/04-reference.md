@@ -33,7 +33,7 @@ Pythonパッケージの独立console scriptとして symbol-network-report（�
 | get-reference | get_reference | reference_id |
 | status | status | network, generation, metrics（任意） |
 
-引数の厳密な必須性・許容組合せは4-2/4-3、ページと変更モードは4-4。status/list-networksは全ネットワークの明示的な一覧を許容し、統計/観測事実の検索は単一network必須。generation省略は指定networkの現行登録世代を選択し、実際の世代を必ず返す。旧世代は明示指定。世代未確認の時点観測は指定networkの観測系列として明示し、現行世代の確定データに帰属させない。異なる世代やネットワークを暗黙に混ぜない。確定系の既定はfinalized、暫定は明示要求、M05/M11はnot_applicable。混在する指標要求では指標別に適用し、矛盾する指定は非対応として返す。
+引数の厳密な必須性・許容組合せは4-2/4-3、ページと変更モードは4-4。status/list-networksは全ネットワークの明示的な一覧を許容し、統計/観測事実の検索は単一network必須。generation省略は指定networkの現行登録世代を選択する。ただしM05/M11の時点観測およびstatusの観測部分は、登録世代がなくてもnetwork単位の世代未確認系列を参照可能とする。解決済み系列は7に従い明示する。旧世代は明示指定。世代未確認の時点観測は指定networkの観測系列として明示し、現行世代の確定データに帰属させない。異なる世代やネットワークを暗黙に混ぜない。確定系の既定はfinalized、暫定は明示要求、M05/M11はnot_applicable。混在する指標要求では指標別に適用し、矛盾する指定は非対応として返す。
 
 ### 1.3 呼出方式
 
@@ -92,7 +92,7 @@ eventsはevent_type、condition_id/version、finality、期間を指定可能。
 
 ### 2.4 利用可能範囲の判定
 
-定義・操作・フィルターの適合を先に検証し、次に世代/条件/確定境界、保持とcoverageを照合する。Bは保持済みブロック明細から任意境界、Tは実際の保持明細から任意境界、Wは整列15分かつ対応条件の正確な中間値のみ。120暦日＋当日は保持保証であり、それ以前でも明細が残れば利用可能。古い明細削除済みで端数や条件を復元できない場合はout_of_retention、未収集ならnot_acquired、定義上非対応ならunsupported_condition。複数区間の一部のみ利用可能ならpartial_resultと不足範囲。完全評価済みの空集合だけno_matches/正常0。非対応条件を黙って無視したり、期間を丸めたり、別指標へ置換したりしない。時点観測の世代未確認はnetwork観測として明示し、旧世代指定時に混ぜない。明示世代なしの観測検索は現行世代と未確認観測を別系列として返す。
+定義・操作・フィルターの適合を先に検証し、次に世代/条件/確定境界、保持とcoverageを照合する。Bは保持済みブロック明細から任意境界、Tは実際の保持明細から任意境界、Wは整列15分かつ対応条件の正確な中間値のみ。120暦日＋当日は保持保証であり、それ以前でも明細が残れば利用可能。古い明細削除済みで端数や条件を復元できない場合はout_of_retention、未収集ならnot_acquired、定義上非対応ならunsupported_condition。複数区間の一部のみ利用可能ならpartial_resultと不足範囲。完全評価済みの空集合だけno_matches/正常0。非対応条件を黙って無視したり、期間を丸めたり、別指標へ置換したりしない。時点観測の世代未確認はnetwork観測として明示し、旧世代指定時に混ぜない。明示世代なしの観測検索は現行世代（存在する場合）と未確認観測を別系列として返す。latestの最新点・最新試行、timeseriesの窓内最終点、statusの観測状態は各系列で独立判定する。未登録でも未確認系列に保存済み観測があれば値と品質を返し、登録世代を必要とする指標のみnot_acquiredとする。混在要求は利用可能な部分をpartial_resultで返す。未確認系列のgenerationはnull、identity_statusと理由を明示し、架空の世代IDを発行しない。明示世代指定時は未確認系列を除外する。
 
 通常の詳細設計判断として許可リスト、単一値AND、共通filter、粒度、明細型操作の制約を採用する。初期は汎用検索言語を導入しない。指標ごとの実装schemaとカタログの機械的整合確認は実装工程。基本設計変更、実装、実機検証、試験は行わない。次は4-3。
 
@@ -231,7 +231,7 @@ stdoutは通常操作につき単一JSON文書、stderrは安全な診断のみ�
 
 ### 6.1 静的出力
 
-主契約は参照CLI。静的出力は任意有効化の管理側機能とし、通常参照CLIにファイル書込み操作を追加しない。初期は無効。管理設定で登録した固定プロファイル（安全なID、network、generation選択、指標、条件、形式）に基づく最新状態の出力を対象とする。初期対象はlist_networks/list_metrics/status/latestの非ページ応答。任意履歴の一括ダンプ、公開サーバー、記事生成は対象外。実行は管理者の明示exportまたは有効化済み収集後処理とし、STEP 5で実行予算・設定を具体化する。元DBを問い合わせず、採用済みデータを共通参照処理で読む。通常参照と同じ上限・品質判定を適用する。複数出力は同一SQLite read transactionで評価し、評価時刻とdata_revisionを固定する。予算超過時は出力を中止し、収集済みコミットを巻き戻さない。
+主契約は参照CLI。静的出力は任意有効化の管理側機能とし、通常参照CLIにファイル書込み操作を追加しない。初期は無効。管理設定で登録した固定プロファイル（安全なID、network、generation選択、指標、条件、形式）に基づく最新状態の出力を対象とする。初期対象はlist_networks/list_metrics/status/latestの非ページ応答。任意履歴の一括ダンプ、公開サーバー、記事生成は対象外。実行は管理者の明示exportまたは有効化済み収集後処理とし、STEP 5で実行予算・設定を具体化する。元DBを問い合わせず、採用済みデータを共通参照処理で読む。通常参照と同じ上限・品質判定を適用する。複数出力は同一SQLite read transactionで評価し、評価時刻とdata_revisionを固定する。世代指定を省略したプロファイルは2.4/7と同じ未確認観測系列を出力でき、登録世代のないnetworkでも観測値を失わない。明示世代プロファイルには混入させない。JSONで系列種別・品質を明示し、CSVのgenerationは未確認時に空欄、理由はreasons_jsonに保持する。予算超過時は出力を中止し、収集済みコミットを巻き戻さない。
 
 JSONは参照契約v1の完全な応答をそのまま保存する。CSVはlatestのスカラー値のみを初期対象とし、分布・明細を平坦化して意味を変えない。UTF-8、ヘッダーあり、RFC4180の引用規則、CRLF、BOMなし。列はcontract_version,network,generation,metric_id,definition_version,period_start,period_end,observed_at,filters_json,unit,value_type,value_integer,numerator,denominator,value_decimal,value_boolean,value_timestamp,revision,reference_id,acquisition,completeness,finality,requested_finality,freshness,source_freshness,outcome,reasons_json。値型に対応する列のみ使用し、nullは空欄、0は文字列0、boolはtrue/false。整数・有理数は正確な十進表現。近似値の精度契約はJSON側に従う。CSVには対応する完全JSONを必ず同梱し、coverage/evidence/最新試行/近似精度等はJSONを正本とする。CSVだけで完全な参照契約を再構成できるとはしない。自由文字列・外部ラベル・観測endpointをCSV列に含めない。表計算ソフトでの自動型変換を避けるため文字列としてインポートする旨を文書化する。CSVの文字列セルは数式解釈を誘発する先頭文字を許可しない（固定型の正準負数は数値として区別）。未対応値型を指定したCSVプロファイルは事前拒否する。
 
@@ -253,7 +253,7 @@ STEP 4完了。通常の詳細設計判断として任意の管理側静的出�
 
 ## 7. STEP 6-3 参照継続契約の補足
 
-世代省略は初回要求時のみ現行世代へ解決する。通常ページおよびevents changesの継続cursorには解決済みgeneration_idを含め、同じnetwork・条件で世代省略した継続要求はcursorの世代に固定する。明示世代がcursorと異なればinvalid_input。現行世代が切り替わっても旧世代feedを暗黙に新世代へ切り替えない。新世代は別cursorで開始する。応答の正規化要求には実際の世代を含め、利用側はnetwork/generation/条件別にcursorを保存する。復元時の再同期も元の世代を明示する。登録世代がない初回はnot_acquiredとし、世代未確定cursorを発行しない。
+世代省略は初回要求時のみ解決する。通常ページのcursorにはnetworkごとの解決済み系列集合（登録世代IDまたは世代未確認観測を示す内部タグ unverified_observation）を固定する。時点観測・statusの観測部分では未確認系列を含め、登録世代がない場合は未確認系列だけを固定できる。タグは世代IDではなく、オンチェーン統計・events changesには使用しない。継続要求は元のnetwork/条件/世代指定の有無と解決済み集合を照合し、同一要求ならcursorの集合に固定する。明示世代変更はinvalid_input。keysetの系列順はnetwork、登録世代（ID昇順）、未確認系列の順とし、NULLのSQL比較に依存しない。通常ページは4.2のdata_revision・incarnation検証を維持する。events changesは従来どおり単一登録世代へ固定し、未登録の場合はnot_acquired、cursorを発行しない。登録世代を必要とする他の操作も未登録ならnot_acquired。現行世代切替で旧feedを暗黙に切り替えない。応答の正規化要求は元の世代指定と区別できる解決済み系列集合（network、generation: IDまたはnull、系列種別）を明示する。利用側はnetwork/世代または未確認系列/条件別にcursorを保存する。復元後は通常ページを先頭から、変更feedは元の登録世代で再同期する。
 参照可能な管理状態、保持可否、採用版、pending、設定適用、観測試行等の変更はdata_revisionを更新する。単なる壁時計経過・診断ログは更新しない。保守中の参照はtemporarily_unavailable/maintenance_active、破損で安全な読取り不能ならfailed/database_unavailable。外部停止マーカーがある場合は安全に読める既存結果と停止理由を区別し、正常稼働と表示しない。参照はマーカー解除・修復を行わない。
 
 ## 8. STEP 6-4 実装範囲の限定
