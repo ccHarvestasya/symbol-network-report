@@ -6,6 +6,7 @@ import pytest
 
 from symbol_network_report.core.config import (
     ConfigError,
+    ConfigProblem,
     ReferenceSettings,
     ReportConfig,
     load_config,
@@ -30,6 +31,11 @@ auth_source = "admin"
 
 def parse(text: str) -> ReportConfig:
     return parse_config(tomllib.loads("config_version = 1\n" + text))
+
+
+def problems_of(text: str, network: NetworkIdentifier = MAINNET) -> list[tuple[str, str]]:
+    settings = parse(text).networks[network]
+    return [(problem.location, problem.reason) for problem in settings.connection_problems]
 
 
 def error_of(text: str) -> ConfigError:
@@ -61,6 +67,8 @@ def test_full_fixture_loads_and_normalizes():
     config = load_config(FIXTURE)
     assert config.networks[MAINNET].rest_origin == "https://rest.example.invalid:3001"
     assert config.networks[TESTNET].mongo_host == "db.example.invalid"
+    assert config.networks[TESTNET].rest_origin == "http://[::1]:3000"
+    assert config.networks[MAINNET].connection_problems == ()
     assert config.reference.max_readers == 1
     assert str(config.backup.directory) == "/srv/backup/symbol-network-report"
 
@@ -89,6 +97,23 @@ def test_config_version_required(text):
         (
             "[networks.mainnet]\nchain_period_minutes = 10",
             "networks.mainnet.chain_period_minutes",
+            "out_of_range",
+        ),
+        (
+            "[networks.mainnet]\nchain_period_minutes = 153722867280913",
+            "networks.mainnet.chain_period_minutes",
+            "out_of_range",
+        ),
+        (
+            '[networks.mainnet]\nmongo_port = "27017"',
+            "networks.mainnet.mongo_port",
+            "integer_required",
+        ),
+        ("[networks.mainnet]\nrest_origin = 1", "networks.mainnet.rest_origin", "string_required"),
+        ("[networks.mainnet]\nmongo_uri = 1", "networks.mainnet.mongo_uri", "unknown_key"),
+        (
+            "[collection]\nhard_deadline_seconds = 9223372036854776",
+            "collection.hard_deadline_seconds",
             "out_of_range",
         ),
         (
@@ -142,8 +167,9 @@ def test_duplicate_keys_rejected(write_file):
 def test_environment_variables_not_expanded(monkeypatch):
     """環境変数を展開せず、`$VAR` 形式の値はそのまま検証対象になること。"""
     monkeypatch.setenv("REST", "https://rest.example.invalid")
-    error = error_of('[networks.mainnet]\nrest_origin = "$REST"')
-    assert error.reason == "invalid_origin"
+    assert problems_of('[networks.mainnet]\nrest_origin = "$REST"') == [
+        ("networks.mainnet.rest_origin", "invalid_origin")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -159,23 +185,123 @@ def test_environment_variables_not_expanded(monkeypatch):
     ],
 )
 def test_rest_origin_restrictions(origin, reason):
-    """REST originは資格情報・query・fragment・任意path・不正ポートを拒否すること。"""
-    error = error_of(f'[networks.mainnet]\nrest_origin = "{origin}"')
-    assert error.reason == reason
+    """REST originの資格情報・query・fragment・任意path・不正ポートを当該networkの不備とすること。"""
+    config = parse(f'[networks.mainnet]\nrest_origin = "{origin}"')
+    assert config.networks[MAINNET].rest_origin is None
+    assert config.networks[MAINNET].connection_problems == (
+        ConfigProblem("networks.mainnet.rest_origin", reason),
+    )
+    with pytest.raises(ConfigError) as caught:
+        config.require_chain_connection(MAINNET)
+    assert caught.value.reason == reason
 
 
 def test_chain_enabled_requires_explicit_connection():
-    """接続先・認証方式が未指定のままchainを有効化できないこと。"""
-    error = error_of("[networks.mainnet]\nchain_enabled = true")
-    assert error.reason == "required_when_chain_enabled"
+    """接続先・認証方式が未指定のままchainを有効化しても接続許可とせず、不備として残すこと。"""
+    config = parse("[networks.mainnet]\nchain_enabled = true")
+    assert [problem.reason for problem in config.networks[MAINNET].connection_problems] == [
+        "required_when_chain_enabled"
+    ] * 4
+    with pytest.raises(ConfigError):
+        config.require_chain_connection(MAINNET)
 
 
 def test_unauthenticated_mongo_requires_loopback():
     """認証なしMongoDBは同一ホスト（loopback）に限ること。"""
-    error = error_of('[networks.mainnet]\nmongo_host = "10.0.0.5"\nmongo_auth_mode = "none"')
-    assert error.reason == "unauthenticated_requires_loopback"
-    parse('[networks.mainnet]\nmongo_host = "localhost"\nmongo_auth_mode = "none"')
-    parse('[networks.mainnet]\nmongo_host = "::1"\nmongo_auth_mode = "none"')
+    text = '[networks.mainnet]\nmongo_host = "{}"\nmongo_auth_mode = "none"'
+    assert problems_of(text.format("10.0.0.5")) == [
+        ("networks.mainnet.mongo_host", "unauthenticated_requires_loopback")
+    ]
+    assert problems_of(text.format("localhost")) == []
+    assert problems_of(text.format("::1")) == []
+
+
+def test_connection_problem_is_isolated_to_one_network():
+    """testnetの接続設定だけが不備でも全体を読め、mainnetの接続とtestnetのNodewatchを使えること。"""
+    config = parse(
+        """
+[networks.mainnet]
+chain_enabled = true
+rest_origin = "https://rest.example.invalid"
+mongo_host = "127.0.0.1"
+mongo_port = 27017
+mongo_auth_mode = "none"
+
+[networks.testnet]
+chain_enabled = true
+nodewatch_enabled = true
+rest_origin = "https://rest.example.invalid/api"
+mongo_port = 27017
+mongo_auth_mode = "password"
+"""
+    )
+    assert config.require_chain_connection(MAINNET).mongo_port == 27017
+    assert mongo_credentials_for(config, None, MAINNET) is None
+    testnet = config.networks[TESTNET]
+    assert testnet.nodewatch_enabled
+    assert [(p.location, p.reason) for p in testnet.connection_problems] == [
+        ("networks.testnet.rest_origin", "origin_only"),
+        ("networks.testnet.mongo_host", "required_when_chain_enabled"),
+    ]
+    with pytest.raises(ConfigError) as caught:
+        config.require_chain_connection(TESTNET)
+    assert caught.value.location == "networks.testnet.rest_origin"
+    with pytest.raises(ConfigError):
+        mongo_credentials_for(config, None, TESTNET)
+
+
+def test_connection_problem_does_not_hide_structural_errors():
+    """一方networkに接続不備があっても、他方の構造不正は設定全体の拒否になること。"""
+    error = error_of(
+        '[networks.mainnet]\nmongo_host = "bad host"\n[networks.testnet]\nchain_enabled = "yes"'
+    )
+    assert (error.location, error.reason) == ("networks.testnet.chain_enabled", "boolean_required")
+
+
+def test_disabled_chain_requires_connection_only_when_used():
+    """chain無効で接続項目が未指定なら不備を記録せず、接続を求めた時点で拒否すること。"""
+    config = parse("[networks.testnet]\nnodewatch_enabled = true")
+    assert config.networks[TESTNET].connection_problems == ()
+    with pytest.raises(ConfigError) as caught:
+        config.require_chain_connection(TESTNET)
+    assert caught.value.reason == "required"
+
+
+def test_connection_problems_change_digest():
+    """接続不備の有無と位置がdigestに反映されること（不正値そのものは含めない）。"""
+    valid = parse('[networks.mainnet]\nrest_origin = "https://rest.example.invalid"')
+    invalid = parse('[networks.mainnet]\nrest_origin = "https://rest.example.invalid/x"')
+    assert valid.digest() != invalid.digest()
+
+
+@pytest.mark.parametrize(
+    ("period", "phase"), [(1441, 1440), (10_080, 0), (153_722_867_280_912, 23)]
+)
+def test_periods_beyond_one_day_are_accepted(period, phase):
+    """最小15分・位相<周期を満たせば、1日を超える周期もミリ秒換算が64bitに収まる限り受け付けること。"""
+    config = parse(
+        f"[networks.mainnet]\nchain_period_minutes = {period}\nchain_phase_minutes = {phase}\n"
+        f"nodewatch_period_minutes = {period}"
+    )
+    assert config.networks[MAINNET].chain_period_minutes == period
+    assert config.networks[MAINNET].chain_phase_minutes == phase
+    assert config.networks[MAINNET].nodewatch_period_minutes == period
+
+
+def test_budgets_accept_large_finite_values():
+    """運用予算は設計にない上限で拒否せず、SQLiteのINTEGERに収まる有限の値を受け付けること。"""
+    config = parse(
+        "[collection]\nfinalized_height_limit = 9223372036854775807\n"
+        "chunk_size = 3000000000\nmin_chunk_size = 2147483648\n"
+        "hard_deadline_seconds = 9223372036854775\n"
+        "[transport]\nmax_attempts = 2147483648\n"
+        "[history]\ninitial_history_days = 106751991167"
+    )
+    assert config.collection.finalized_height_limit == 2**63 - 1
+    assert config.collection.chunk_size == 3_000_000_000
+    assert config.transport.max_attempts == 2**31
+    with pytest.raises(ConfigError):
+        parse("[history]\ninitial_history_days = 106751991168")
 
 
 def test_config_digest_is_stable_and_semantic():

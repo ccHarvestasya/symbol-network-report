@@ -1,6 +1,9 @@
 """TOML運用設定の読み込み・検証と秘密情報の分離（運用設計3.2〜3.4）。
 
 未知キー・型不一致・範囲外・重複・非有限値を拒否し、暗黙の型変換や環境変数展開をしない。
+構造・共通設定の不正は設定全体を拒否する。network固有の接続設定（REST origin・MongoDB接続・認証方式）の
+内容不備は当該networkの `connection_problems` に局所化し、他networkとNodewatchの設定は利用可能とする
+（運用設計3.4）。
 秘密情報は `secrets.toml` だけから読み、運用設定・digest・エラーメッセージ・reprへ含めない。
 参照CLIは `load_reference_settings` だけを使い、秘密ファイルを読まない。
 """
@@ -10,7 +13,7 @@ import os
 import re
 import tomllib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -18,11 +21,17 @@ from urllib.parse import urlsplit
 
 from .canonical import CanonicalContent
 from .identifiers import NetworkIdentifier
+from .numeric import I64_MAX
 from .paths import check_private
 
 CONFIG_VERSION = 1
 _MAX_CONFIG_BYTES = 1024 * 1024
-_MAX_INT = 2**31 - 1
+# 整数設定の上限は、SQLiteのINTEGER（符号付き64bit、保存設計2.2）に保存でき、ミリ秒・バイトへ
+# 換算しても同じ範囲に収まる値とする。運用上の上限は設計に従い個別に定める。
+_MINUTES_MAX = I64_MAX // 60_000
+_SECONDS_MAX = I64_MAX // 1000
+_DAYS_MAX = I64_MAX // 86_400_000
+_MIB_MAX = I64_MAX // (1024 * 1024)
 _LOG_LEVELS = frozenset({"debug", "info", "warning", "error"})
 _AUTH_MODES = frozenset({"none", "password"})
 _DNS_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
@@ -43,7 +52,7 @@ class ConfigError(ValueError):
 # ---- 値の検証部品 -----------------------------------------------------------------------------
 
 
-def _int(minimum: int, maximum: int = _MAX_INT) -> Callable[[str, object], int]:
+def _int(minimum: int, maximum: int = I64_MAX) -> Callable[[str, object], int]:
     def check(location: str, value: object) -> int:
         if type(value) is not int:
             raise ConfigError(location, "integer_required")
@@ -144,7 +153,20 @@ def _is_loopback(host: str) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class ConfigProblem:
+    """network固有の接続設定の不備1件。キーの位置と理由だけを持ち、入力値を含めない。"""
+
+    location: str
+    reason: str
+
+    def to_error(self) -> ConfigError:
+        return ConfigError(self.location, self.reason)
+
+
+@dataclass(frozen=True, slots=True)
 class NetworkSettings:
+    """network別の希望設定。不正な接続項目は `None` とし、理由を `connection_problems` に持つ。"""
+
     chain_enabled: bool = False
     nodewatch_enabled: bool = False
     chain_period_minutes: int = 30
@@ -154,8 +176,9 @@ class NetworkSettings:
     rest_origin: str | None = None
     mongo_host: str | None = None
     mongo_port: int | None = None
-    mongo_database: str = "catapult"
+    mongo_database: str | None = "catapult"
     mongo_auth_mode: str | None = None
+    connection_problems: tuple[ConfigProblem, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,12 +298,29 @@ class ReportConfig:
         """非秘密設定の正準digest（`collection_runs.config_digest` 等で使用）。"""
         return CanonicalContent.create("config", self.canonical_value()).digest
 
+    def require_chain_connection(self, network: NetworkIdentifier) -> NetworkSettings:
+        """networkのオンチェーン取得に使う接続設定を返す。不備があれば当該networkだけを拒否する。
+
+        Nodewatchは固定URLのため本検査の対象外（取得設計6.5）。
+        """
+        settings = self.networks[network]
+        if settings.connection_problems:
+            raise settings.connection_problems[0].to_error()
+        for key in _REQUIRED_CONNECTION_FIELDS:
+            if getattr(settings, key) is None:
+                raise ConfigError(f"networks.{network.config_name}.{key}", "required")
+        return settings
+
 
 def _section_value(section: object) -> dict[str, object]:
     value: dict[str, object] = {}
     for item in fields(section):
         raw = getattr(section, item.name)
-        value[item.name] = str(raw) if isinstance(raw, Path) else raw
+        if isinstance(raw, Path):
+            raw = str(raw)
+        elif item.name == "connection_problems":
+            raw = [[problem.location, problem.reason] for problem in raw]
+        value[item.name] = raw
     return value
 
 
@@ -293,21 +333,36 @@ def _profiles(location: str, value: object) -> tuple[()]:
     return ()
 
 
-_PERIOD = _int(15, 1440)
+# 周期は最小15分（運用設計1.2）。位相は周期未満を関連制約で検査する。
+_PERIOD = _int(15, _MINUTES_MAX)
+_PHASE = _int(0, _MINUTES_MAX)
+_SECONDS = _int(1, _SECONDS_MAX)
+_DAYS = _int(1, _DAYS_MAX)
 
-_NETWORK_FIELDS: dict[str, Callable[[str, object], Any]] = {
+_SCHEDULE_FIELDS: dict[str, Callable[[str, object], Any]] = {
     "chain_enabled": _bool,
     "nodewatch_enabled": _bool,
     "chain_period_minutes": _PERIOD,
-    "chain_phase_minutes": _int(0, 1439),
+    "chain_phase_minutes": _PHASE,
     "nodewatch_period_minutes": _PERIOD,
-    "nodewatch_phase_minutes": _int(0, 1439),
-    "rest_origin": _optional(_rest_origin),
-    "mongo_host": _optional(_host),
-    "mongo_port": _optional(_int(1, 65535)),
-    "mongo_database": _pattern(_DATABASE_NAME),
-    "mongo_auth_mode": _optional(_choice(_AUTH_MODES)),
+    "nodewatch_phase_minutes": _PHASE,
 }
+
+# 接続項目: TOML上の型が違えば構造不正として全体を拒否し、内容の不備は当該networkに局所化する。
+_CONNECTION_FIELDS: dict[str, tuple[type, Callable[[str, object], Any]]] = {
+    "rest_origin": (str, _rest_origin),
+    "mongo_host": (str, _host),
+    "mongo_port": (int, _int(1, 65535)),
+    "mongo_database": (str, _pattern(_DATABASE_NAME)),
+    "mongo_auth_mode": (str, _choice(_AUTH_MODES)),
+}
+_REQUIRED_CONNECTION_FIELDS = (
+    "rest_origin",
+    "mongo_host",
+    "mongo_port",
+    "mongo_database",
+    "mongo_auth_mode",
+)
 
 _SECTION_FIELDS: dict[str, dict[str, Callable[[str, object], Any]]] = {
     "collection": {
@@ -317,29 +372,29 @@ _SECTION_FIELDS: dict[str, dict[str, Callable[[str, object], Any]]] = {
         "chunk_size": _int(1),
         "min_chunk_size": _int(1),
         "chunk_interval_ms": _int(1),
-        "acquisition_deadline_seconds": _int(1),
-        "finish_target_seconds": _int(1),
-        "hard_deadline_seconds": _int(1),
+        "acquisition_deadline_seconds": _SECONDS,
+        "finish_target_seconds": _SECONDS,
+        "hard_deadline_seconds": _SECONDS,
     },
     "transport": {
         "mongo_max_time_ms": _int(1),
-        "http_connect_timeout_seconds": _int(1),
-        "http_read_timeout_seconds": _int(1),
-        "http_total_timeout_seconds": _int(1),
+        "http_connect_timeout_seconds": _SECONDS,
+        "http_read_timeout_seconds": _SECONDS,
+        "http_total_timeout_seconds": _SECONDS,
         "max_attempts": _int(1),
     },
     "load": {
-        "min_available_memory_mib": _int(1),
+        "min_available_memory_mib": _int(1, _MIB_MAX),
         "max_iowait_percent": _int(1, 100),
-        "max_source_block_age_seconds": _int(1),
+        "max_source_block_age_seconds": _SECONDS,
         "history_min_free_percent": _int(1, 100),
         "write_min_free_percent": _int(1, 100),
     },
     "history": {
-        "initial_history_days": _int(1),
+        "initial_history_days": _DAYS,
         # 保持保証の短縮は通常設定にしない（運用設計3.3）。
-        "transaction_guarantee_days": _int(120),
-        "superseded_provisional_days": _int(120),
+        "transaction_guarantee_days": _int(120, _DAYS_MAX),
+        "superseded_provisional_days": _int(120, _DAYS_MAX),
     },
     "backup": {
         "enabled": _bool,
@@ -347,8 +402,8 @@ _SECTION_FIELDS: dict[str, dict[str, Callable[[str, object], Any]]] = {
         "daily_time_jst": _pattern(_TIME_OF_DAY),
         "retain_successful": _int(1),
         # 毎分の連続再試行は禁止（運用設計1.4）。
-        "retry_interval_minutes": _int(2),
-        "deadline_seconds": _int(1),
+        "retry_interval_minutes": _int(2, _MINUTES_MAX),
+        "deadline_seconds": _SECONDS,
     },
     "reference": {
         name: _int(1, getattr(ReferenceSettings(), name))
@@ -361,7 +416,7 @@ _SECTION_FIELDS: dict[str, dict[str, Callable[[str, object], Any]]] = {
     },
     "logging": {
         "level": _choice(_LOG_LEVELS),
-        "retention_days": _int(1),
+        "retention_days": _DAYS,
     },
     "maintenance": {"purge_enabled": _bool},
 }
@@ -400,20 +455,46 @@ def _parse_section(
 
 
 def _parse_network(location: str, raw: object) -> NetworkSettings:
-    settings: NetworkSettings = _parse_section(location, raw, _NETWORK_FIELDS, NetworkSettings)
+    table = _table(location, raw)
+    for key in table:
+        if key not in _SCHEDULE_FIELDS and key not in _CONNECTION_FIELDS:
+            raise ConfigError(f"{location}.{key}", "unknown_key")
+    values: dict[str, Any] = {
+        key: _SCHEDULE_FIELDS[key](f"{location}.{key}", value)
+        for key, value in table.items()
+        if key in _SCHEDULE_FIELDS
+    }
+    problems: list[ConfigProblem] = []
+    for key, (expected_type, check) in _CONNECTION_FIELDS.items():
+        if key not in table:
+            continue
+        key_location = f"{location}.{key}"
+        if type(table[key]) is not expected_type:
+            reason = "integer_required" if expected_type is int else "string_required"
+            raise ConfigError(key_location, reason)
+        try:
+            values[key] = check(key_location, table[key])
+        except ConfigError as error:
+            problems.append(ConfigProblem(error.location, error.reason))
+            values[key] = None
+    settings = NetworkSettings(**values)
     for kind in ("chain", "nodewatch"):
         period = getattr(settings, f"{kind}_period_minutes")
         if getattr(settings, f"{kind}_phase_minutes") >= period:
             raise ConfigError(f"{location}.{kind}_phase_minutes", "phase_not_below_period")
+    invalid = {problem.location for problem in problems}
     if settings.chain_enabled:
         # 接続先・認証方式の未指定を自動的な接続許可としない（運用設計3.3）。
-        for key in ("rest_origin", "mongo_host", "mongo_port", "mongo_auth_mode"):
-            if getattr(settings, key) is None:
-                raise ConfigError(f"{location}.{key}", "required_when_chain_enabled")
+        for key in _REQUIRED_CONNECTION_FIELDS:
+            key_location = f"{location}.{key}"
+            if getattr(settings, key) is None and key_location not in invalid:
+                problems.append(ConfigProblem(key_location, "required_when_chain_enabled"))
     if settings.mongo_auth_mode == "none" and settings.mongo_host is not None:
         if not _is_loopback(settings.mongo_host):
-            raise ConfigError(f"{location}.mongo_host", "unauthenticated_requires_loopback")
-    return settings
+            problems.append(
+                ConfigProblem(f"{location}.mongo_host", "unauthenticated_requires_loopback")
+            )
+    return replace(settings, connection_problems=tuple(problems))
 
 
 def _cross_check(config: ReportConfig) -> None:
@@ -593,7 +674,7 @@ def mongo_credentials_for(
     config: ReportConfig, secrets: Secrets | None, network: NetworkIdentifier
 ) -> MongoCredentials | None:
     """networkのMongoDB資格情報を返す。認証なしは `None`。不備は当該networkの接続だけを拒否する。"""
-    settings = config.networks[network]
+    settings = config.require_chain_connection(network)
     if settings.mongo_auth_mode != "password":
         return None
     location = f"secrets.networks.{network.config_name}"

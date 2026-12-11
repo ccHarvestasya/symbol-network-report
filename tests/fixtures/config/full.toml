@@ -16,6 +16,7 @@ mongo_auth_mode = "none"
 
 [networks.testnet]
 nodewatch_enabled = true
+rest_origin = "http://[::1]:3000"
 mongo_host = "db.example.invalid"
 mongo_port = 27017
 mongo_auth_mode = "password"
