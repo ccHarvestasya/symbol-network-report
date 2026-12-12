@@ -342,3 +342,57 @@ def test_mainnet_and_testnet_are_not_mixed():
 
 def test_mongo_rows_keep_int64_types(chain):
     assert type(chain.blocks[1]["block"]["height"]) is Int64
+
+
+def _observation_codes(observation):
+    return {(i.code, i.operation, i.field) for i in observation.issues}
+
+
+def test_observation_keeps_reasons_for_failed_reads(chain):
+    from support.fake_chain import raw_response
+
+    routes = Routes(chain.rest_routes())
+    routes.overrides["/chain/info"] = lambda r: raw_response(b"{}", 404)
+    routes.overrides["/node/health"] = lambda r: raw_response(b"{}", 401)
+    started, *_ = begin(chain, routes=routes)
+    observation = started.observation
+    assert observation.height is None and observation.api_node_up is None
+    codes = _observation_codes(observation)
+    assert ("source_missing", "rest_chain_info", None) in codes
+    assert ("authentication_failed", "rest_node_health", None) in codes
+
+
+def test_observation_keeps_reasons_for_latest_block_and_health_fields(chain):
+    from support.fake_chain import raw_response
+
+    routes = Routes(chain.rest_routes())
+    routes.overrides["/blocks/30"] = lambda r: raw_response(b"{}", 404)
+    routes.routes["/node/health"] = {"status": {"apiNode": "up", "db": "broken"}}
+    started, *_ = begin(chain, routes=routes)
+    observation = started.observation
+    assert observation.latest_hash is None and observation.db_up is None
+    assert observation.api_node_up is True
+    codes = _observation_codes(observation)
+    assert ("source_missing", "rest_block", None) in codes
+    assert ("invalid_range", "rest_node_health", "status.db") in codes
+
+
+def test_observation_keeps_boundary_reason(chain):
+    routes = Routes(chain.rest_routes())
+    routes.routes["/chain/info"]["latestFinalizedBlock"]["height"] = "40"
+    started, *_ = begin(chain, routes=routes)
+    observation = started.observation
+    assert observation.latest_hash is None
+    assert ("invalid_range", "boundary", "latestFinalizedBlock.height") in _observation_codes(
+        observation
+    )
+
+
+def test_invalid_statement_documents_are_not_valid_count(chain):
+    rows = [r for r in chain.transaction_statements if int(r["statement"]["height"]) == 4]
+    rows[0]["statement"]["receipts"][0]["amount"] = "bad"
+    started, _, mongo, clock = begin(chain)
+    result = acquire_chunk(started.context, mongo, chunk_input(1, 12), clock.utc_ms)
+    coverage = {c.data_kind: c for c in result.coverage}["statements"]
+    assert coverage.invalid_count == 1
+    assert coverage.valid_count == coverage.received_count - 1

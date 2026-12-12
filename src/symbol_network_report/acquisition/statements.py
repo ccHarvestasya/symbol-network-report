@@ -85,6 +85,8 @@ class BlockStatements:
     complete: bool | None
     codes: tuple[str, ...]
     field_issues: tuple[FieldIssue, ...] = ()
+    valid_document_count: int = 0
+    """`document_count` のうち構造が正しく重複でない文書（重複は最初の1件だけ有効）。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,6 +265,7 @@ def normalize_statements(
     address: dict[int, dict[bytes, ResolutionStatement]] = defaultdict(dict)
     mosaic: dict[int, dict[int, ResolutionStatement]] = defaultdict(dict)
     documents: dict[int, int] = defaultdict(int)
+    valid_documents: dict[int, int] = defaultdict(int)
     codes: dict[int, set[str]] = defaultdict(set)
     issues: dict[int, list[FieldIssue]] = defaultdict(list)
     unattributed = 0
@@ -286,6 +289,8 @@ def normalize_statements(
             codes[height].add("duplicate_record")
             continue
         transaction[height][source] = TransactionStatement(height, source, receipts)
+        if not fields.issues:
+            valid_documents[height] += 1
 
     for kind, collection, target in (
         ("address", rows.address_resolution, address),
@@ -313,6 +318,8 @@ def normalize_statements(
             )
             if entries is None:
                 codes[height].add("invalid_structure")
+            elif not fields.issues:
+                valid_documents[height] += 1
 
     result: dict[int, BlockStatements] = {}
     for height, block in blocks.items():
@@ -341,6 +348,7 @@ def normalize_statements(
             complete=complete,
             codes=tuple(sorted(block_codes)),
             field_issues=tuple(issues[height]),
+            valid_document_count=valid_documents[height],
         )
     return result, unattributed
 

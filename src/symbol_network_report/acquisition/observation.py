@@ -9,7 +9,15 @@ M05のスナップショットであり確定区分は対象外（not_applicable
 from dataclasses import dataclass
 
 from ..core.identifiers import NetworkIdentifier, require_uuid
-from ..core.quality import Acquisition, Finality, IdentityStatus, Issue
+from ..core.quality import (
+    Acquisition,
+    Disposition,
+    Finality,
+    IdentityStatus,
+    Issue,
+    Severity,
+    Source,
+)
 from .boundary import AnchorCheck, FinalizationCheck, VerifiedAnchor
 from .errors import SourceError
 from .identity import IdentityCheck
@@ -58,8 +66,12 @@ def build_chain_observation(
     anchor_check: AnchorCheck | None = None,
     health: Fetched[NodeHealth] | SourceError | None = None,
     settings_version: int | None = None,
+    boundary_issue: Issue | None = None,
 ) -> ChainObservation:
-    """取得できた値だけで観測を組み立てる。確認できない値は補完しない。"""
+    """取得できた値だけで観測を組み立てる。確認できない値は補完せず、Noneの理由をIssueに残す。
+
+    `boundary_issue` はH/Fを固定できなかった理由（F>H等）で、最新ブロックを取得しなかった根拠になる。
+    """
     require_uuid(run_id)
     status = IdentityStatus.UNVERIFIED if identity is None else identity.status
     verified = status is IdentityStatus.VERIFIED and identity is not None
@@ -67,12 +79,45 @@ def build_chain_observation(
     issues: list[Issue] = []
     if identity is not None:
         issues.extend(identity.issues)
+
+    def source_issue(error: SourceError, disposition: Disposition) -> Issue:
+        return Issue(
+            error.code,
+            Severity.WARNING,
+            disposition,
+            source=error.source,
+            operation=error.operation,
+            network=network,
+            generation_id=generation_id,
+            field=error.field,
+        )
+
+    def local_issue(code: str, operation: str, field: str | None = None) -> Issue:
+        return Issue(
+            code,
+            Severity.WARNING,
+            Disposition.CONTINUE,
+            source=Source.REST,
+            operation=operation,
+            network=network,
+            generation_id=generation_id,
+            field=field,
+        )
+
     info = chain_info.value if isinstance(chain_info, Fetched) else None
+    if isinstance(chain_info, SourceError):
+        issues.append(source_issue(chain_info, Disposition.DEFER))
+    if boundary_issue is not None:
+        issues.append(boundary_issue)
     latest_hash = latest_timestamp = None
-    if info is not None and isinstance(latest_block, Fetched):
+    if isinstance(latest_block, SourceError):
+        issues.append(source_issue(latest_block, Disposition.CONTINUE))
+    elif info is not None and isinstance(latest_block, Fetched):
         block = latest_block.value
         if block.height == info.height:
             latest_hash, latest_timestamp = block.block_hash, block.timestamp_ms
+        else:
+            issues.append(local_issue("invalid_response", "rest_block", "height"))
     finalized_timestamp = None
     finalized_verified = None
     if finalization is not None:
@@ -87,6 +132,12 @@ def build_chain_observation(
     api_up = db_up = None
     if isinstance(health, Fetched):
         api_up, db_up = health.value.api_node, health.value.db
+        issues.extend(
+            local_issue(item.code, "rest_node_health", item.field)
+            for item in health.value.field_issues
+        )
+    elif isinstance(health, SourceError):
+        issues.append(source_issue(health, Disposition.CONTINUE))
     return ChainObservation(
         run_id=run_id,
         network=network,

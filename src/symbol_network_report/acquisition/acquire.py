@@ -218,10 +218,12 @@ def start_run(
     chain_info = _try(rest.chain_info)
     issues: list[Issue] = []
     boundary = None
+    boundary_issue = None
     if not isinstance(chain_info, SourceError):
         try:
             boundary = fix_boundary(network, generation_id, chain_info)
         except BoundaryError as error:
+            boundary_issue = error.issue
             issues.append(error.issue)
     else:
         issues.append(_source_issue(chain_info, network, generation_id, Disposition.DEFER))
@@ -289,6 +291,7 @@ def start_run(
         anchor_check=anchor_check,
         health=health,
         settings_version=settings_version,
+        boundary_issue=boundary_issue,
     )
     context = RunContext(
         run_id=run_id,
@@ -715,7 +718,7 @@ def acquire_chunk(
             len(statement_rows.transaction)
             + len(statement_rows.address_resolution)
             + len(statement_rows.mosaic_resolution),
-            sum(s.document_count for s in statements.values()),
+            sum(s.valid_document_count for s in statements.values()),
             None
             if unattributed_statements or not statements
             else (False if st_mismatched else (True if st_validated == valid_heights else None)),

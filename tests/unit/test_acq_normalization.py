@@ -348,3 +348,15 @@ def test_reward_receipt_outside_block_source_is_unverified(chain):
     assert rewards.inflation is None and rewards.payout_total is None
     assert rewards.verified is None  # R=F+Iが数値上一致しても完全・照合済みとしない
     assert all(r.source == (0, 0) for r in rewards.receipts)
+
+
+def test_valid_document_count_excludes_duplicates_and_invalid(chain):
+    blocks = blocks_of(chain, [3])
+    rows = statements_for(chain, {3})
+    assert normalize_statements(rows, blocks)[0][3].valid_document_count == 3
+    broken = copy.deepcopy(rows.address_resolution[0])
+    broken["statement"]["resolutionEntries"][0]["resolved"] = b"\x98"  # 解決値の長さ不正
+    rows = StatementRows(rows.transaction + rows.transaction[:1], (broken,), rows.mosaic_resolution)
+    statements = normalize_statements(rows, blocks)[0][3]
+    assert statements.document_count == 4
+    assert statements.valid_document_count == 2  # 重複1件・不正1件を除く
