@@ -75,10 +75,36 @@ def check_private_file(path: Path) -> None:
     check_private(path.lstat(), directory=False)
 
 
-def ensure_private_directory(path: Path) -> None:
-    """所有者限定ディレクトリを用意する。既存の場合は権限を変更せず検査だけ行う。"""
+def _create_private_directory(path: Path) -> None:
+    """1階層だけ作成し、umaskに依らず0700へ揃える。既存なら何もしない（検査は呼出側）。"""
+    if os.path.lexists(path):
+        return
     try:
-        path.mkdir(mode=PRIVATE_DIRECTORY_MODE, parents=True)
+        os.mkdir(path, PRIVATE_DIRECTORY_MODE)
     except FileExistsError:
-        pass
-    check_private(path.lstat(), directory=True)
+        return
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.fchmod(descriptor, PRIVATE_DIRECTORY_MODE)
+    finally:
+        os.close(descriptor)
+
+
+def ensure_private_directory(path: Path) -> None:
+    """所有者限定ディレクトリを用意する。
+
+    欠けている中間ディレクトリも1階層ずつ0700で作成する（`mkdir(parents=True)` は中間を既定modeで作る）。
+    アプリ用ディレクトリ（名前が `APP_NAME` の階層）から末端までは、既存・新規を問わず所有者限定であることを
+    検査する。既存ディレクトリの権限は変更せず検査だけ行う。アプリ用ディレクトリの外にある既存の祖先
+    （HOMEや `~/.local` 等）は検査しない。
+    """
+    if not path.is_absolute():
+        raise UnsafePathError("path_not_absolute")
+    lineage = [*reversed(path.parents), path]
+    app_roots = [index for index, directory in enumerate(lineage) if directory.name == APP_NAME]
+    start = app_roots[0] if app_roots else len(lineage) - 1
+    for index, directory in enumerate(lineage[1:], start=1):
+        _create_private_directory(directory)
+        if index >= start:
+            # 子を作る前に検査し、リンク先や他者のディレクトリの中へ作成しない。
+            check_private(directory.lstat(), directory=True)

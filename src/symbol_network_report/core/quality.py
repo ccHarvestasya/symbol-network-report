@@ -4,6 +4,7 @@
 本モジュールへ行い、既存コードの意味を変える場合は契約版を更新する。
 """
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -168,6 +169,22 @@ REFERENCE_REASON_CODES: frozenset[str] = frozenset(
 
 REASON_CODES: frozenset[str] = ACQUISITION_REASON_CODES | REFERENCE_REASON_CODES
 
+# Issueのラベル欄の固定語彙（取得設計7.3）。Issueは生値・接続情報・応答由来の文字列を持たないため、
+# 語彙に登録済みの値だけを受け付ける。操作名・固定フィールドパスは、その取得・検証を実装する担当Phaseが
+# 本モジュールへ追加する（理由コードと同じ規則）。未登録の値を形式だけで許可しない。
+ISSUE_SCOPES: frozenset[str] = frozenset({"api", "peer", "combined"})
+"""Nodewatchの観測範囲（取得設計6.5、参照設計の `scope`）。"""
+ISSUE_OPERATIONS: frozenset[str] = frozenset()
+"""取得・検証の固定操作名（`operation`/`data_kind`）。Phase 02以降で追加する。"""
+ISSUE_FIELD_PATHS: frozenset[str] = frozenset()
+"""検証対象の固定フィールドパス（`field`）。Phase 02以降で追加する。"""
+
+# 語彙へ追加する値自体の形式。資格情報やURL等を語彙に紛れ込ませないための防御。
+ISSUE_LABEL_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}")
+ISSUE_FIELD_PATH_PATTERN = re.compile(
+    r"[A-Za-z][A-Za-z0-9_]{0,63}(?:\[\]|\.[A-Za-z][A-Za-z0-9_]{0,63}){0,15}"
+)
+
 
 class QualityError(ValueError):
     """未知の状態名・理由コード、または不正なIssue。"""
@@ -221,8 +238,12 @@ class Issue:
             require_hash(self.generation_id)
         if self.height_range is not None and type(self.height_range) is not HeightRange:
             raise QualityError("invalid_issue_range")
-        for text in (self.operation, self.scope, self.field):
-            if text is not None and (type(text) is not str or not text.isascii() or not text):
+        for text, vocabulary in (
+            (self.operation, ISSUE_OPERATIONS),
+            (self.scope, ISSUE_SCOPES),
+            (self.field, ISSUE_FIELD_PATHS),
+        ):
+            if text is not None and (type(text) is not str or text not in vocabulary):
                 raise QualityError("invalid_issue_label")
         if self.target is not None and (type(self.target) is not bytes or len(self.target) > 32):
             raise QualityError("invalid_issue_target")

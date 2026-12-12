@@ -35,7 +35,7 @@
 | `uv sync --locked` | 成功 |
 | `uv run ruff format --check .` | 成功（archive除外） |
 | `uv run ruff check .` | 成功 |
-| `uv run pytest` | 245件成功、失敗0（独立レビュー指摘3件の修正後） |
+| `uv run pytest` | 258件成功、失敗0（独立レビュー指摘5件の修正後） |
 | `git diff --check` | 問題なし |
 
 CI: 当初の `runs-on: [self-hosted, linux, x64]` はリポジトリにRunnerが1台も登録されておらず、ジョブがRunner待ちのまま24時間で打ち切られた。公開リポジトリのためGitHub-hosted Runnerの使用がユーザーに承認された（2026-12-12）ので、`runs-on: ubuntu-latest` に変更した。
@@ -86,8 +86,8 @@ CI: 当初の `runs-on: [self-hosted, linux, x64]` はリポジトリにRunner�
 ### (4) 品質状態・理由コード・検証
 
 - 正本: 取得設計7.2/7.3、参照設計5.1/5.3
-- 実装: `core.quality` — `Acquisition`、`Completeness`、`Finality`、`Freshness`、`Outcome`、`Source`、`Severity`、`Disposition`、`ACQUISITION_REASON_CODES`、`REFERENCE_REASON_CODES`、`REASON_CODES`、`require_reason_code`、`parse_state`、`Issue`、`exit_code_for`、`representative_unavailable_outcome`
-- 不変条件: 未知の状態名・理由コードを拒否する。結果のない内部状態のfinalityは `None`（語彙に含めない）。Issueは固定コード・固定ラベル・安全な固定長識別子・非負件数だけを持ち、生値・接続情報・本文を持たない
+- 実装: `core.quality` — `Acquisition`、`Completeness`、`Finality`、`Freshness`、`Outcome`、`Source`、`Severity`、`Disposition`、`ACQUISITION_REASON_CODES`、`REFERENCE_REASON_CODES`、`REASON_CODES`、`ISSUE_SCOPES`、`ISSUE_OPERATIONS`、`ISSUE_FIELD_PATHS`、`require_reason_code`、`parse_state`、`Issue`、`exit_code_for`、`representative_unavailable_outcome`
+- 不変条件: 未知の状態名・理由コードを拒否する。結果のない内部状態のfinalityは `None`（語彙に含めない）。Issueは固定コード・登録済み語彙のラベル（operation・scope・field）・安全な固定長識別子・非負件数だけを持ち、生値・接続情報・本文を持たない。ASCIIであっても未登録のラベルは拒否する
 - 代表試験: `tests/unit/test_quality.py`
 - 後続の利用: 取得・統計・参照は独自の状態文字列を定義しない。コードを追加する場合は本モジュールへ互換性を保って追加する
 - 未確定: 統計・参照固有の詳細コード、issuesの `retryable`/`action`（P06-07）、指標別の品質集約規則（P03〜P05）
@@ -118,7 +118,7 @@ CI: 当初の `runs-on: [self-hosted, linux, x64]` はリポジトリにRunner�
 
 ## Phase 02への引継ぎ
 
-- 取得層は `core.numeric`・`core.identifiers`・`core.quality`・`core.ranges` を使い、型変換・世代ID・状態名・理由コードを独自に定義しない。REST/BSON固有の入力形式の解析は取得層に置き、最終的な値は本codecで検証する。
+- 取得層は `core.numeric`・`core.identifiers`・`core.quality`・`core.ranges` を使い、型変換・世代ID・状態名・理由コードを独自に定義しない。Issueに使う操作名・固定フィールドパスは、理由コードと同じく `core.quality` の `ISSUE_OPERATIONS`・`ISSUE_FIELD_PATHS` へ追加してから使う（現在は空）。REST/BSON固有の入力形式の解析は取得層に置き、最終的な値は本codecで検証する。
 - 接続設定は `core.config.load_config` の後、network単位に `ReportConfig.require_chain_connection` と `mongo_credentials_for` で得る。接続不備は当該networkのオンチェーン処理だけを止め、他networkとNodewatchは継続する。資格情報は `SecretStr.reveal()` を接続直前にだけ呼び、URI・argv・ログ・Issueへ展開しない。
 - Phase 02は取得・正規化が主担当でDDLを持たない想定。保存が必要になった時点（P03-01以降）で(6)の手順によりDDLを追加する。
 
@@ -129,3 +129,5 @@ CI: 当初の `runs-on: [self-hosted, linux, x64]` はリポジトリにRunner�
 | 1. 一方のnetworkの接続設定不備が設定全体の読込みを失敗させる | 構造・共通設定の不正と、network固有の接続不備を分離。後者は `connection_problems` に局所化し、`require_chain_connection` で当該networkだけを拒否する（判断5） | `test_connection_problem_is_isolated_to_one_network` ほか |
 | 2. 設計にない周期・予算の上限で許可された設定を拒否する | 1440分・`2^31-1` の上限を削除。保存型と単位換算に必要な64bitの限界だけを残し、理由をコードと判断4に記載 | `test_periods_beyond_one_day_are_accepted`、`test_budgets_accept_large_finite_values`、64bit超過の境界試験 |
 | 3. 初期化DDLを `executescript()` で実行しており、暗黙コミットによりDDL・DB識別がmigration記録より先に確定し得る | `split_statements` でDDLを1文ずつに分け、`apply_statements` で初期化トランザクション内に `execute()` する。トランザクション制御文等を含むDDLは `SchemaMismatch` で拒否し、DDL適用後にトランザクションが継続していることも確認する。なお現行の `autocommit=True` 接続では、Python 3.14の `executescript()` が暗黙コミットしないことを確認済みだが、暗黙の挙動に依存しない形にした | `test_initialization_crash_after_ddl_commits_nothing`（DDL適用後に子プロセスを強制終了し、残ったファイルが空のままであること）、`test_ddl_is_applied_inside_caller_transaction`、`tests/unit/test_schema_statements.py` |
+| 4. Issueのoperation・scope・fieldが空でないASCIIなら任意の文字列を受け入れ、資格情報や応答由来の文字列が通り得る | 各欄を `core.quality` の固定語彙（`ISSUE_OPERATIONS`・`ISSUE_SCOPES`・`ISSUE_FIELD_PATHS`）で検証する。scopeは設計のapi/peer/combined。操作名・フィールドパスは理由コードと同じく担当Phaseが追加する（Phase 01時点は空）。語彙の値自体も識別子形式に収まることを試験で確認する | `test_issue_rejects_unregistered_labels`、`test_issue_label_vocabularies_are_safe_identifiers` |
+| 5. `mkdir(mode=0700, parents=True)` が欠けた中間ディレクトリを既定modeで作り、末端しか検査しない | 欠けている階層を1つずつ作成して `fchmod` で0700に揃える（umask非依存）。名前が `APP_NAME` のアプリ用ディレクトリから末端までは、子を作る前に1階層ずつ所有者限定であることを検査する。既存ディレクトリの権限は変えず、緩ければ拒否する | `tests/integration/test_private_directories.py`（umask 022での初回作成、既存0755の親の拒否、symlinkのリンク先へ作成しないこと） |

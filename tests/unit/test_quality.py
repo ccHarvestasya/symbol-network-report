@@ -1,5 +1,6 @@
 import pytest
 
+from symbol_network_report.core import quality
 from symbol_network_report.core.identifiers import NetworkIdentifier
 from symbol_network_report.core.quality import (
     ACQUISITION_REASON_CODES,
@@ -58,8 +59,10 @@ def test_parse_state_rejects_unknown_values():
             parse_state(Finality, value)
 
 
-def test_issue_accepts_valid_fields():
-    """固定コード・範囲・件数を持つIssueを作れること。"""
+def test_issue_accepts_valid_fields(monkeypatch):
+    """固定コード・登録済みラベル・範囲・件数を持つIssueを作れること。"""
+    monkeypatch.setattr(quality, "ISSUE_OPERATIONS", frozenset({"blocks_by_height"}))
+    monkeypatch.setattr(quality, "ISSUE_FIELD_PATHS", frozenset({"block.meta.hash"}))
     issue = Issue(
         code="block_missing",
         severity=Severity.ERROR,
@@ -69,9 +72,42 @@ def test_issue_accepts_valid_fields():
         network=NetworkIdentifier.MAINNET,
         generation_id=bytes(32),
         height_range=HeightRange(10, 20),
+        scope="combined",
+        field="block.meta.hash",
         affected_count=0,
     )
     assert issue.affected_count == 0
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"operation": "unregistered_operation"},
+        {"operation": "https://user:secret@node.example:3000/blocks"},
+        {"scope": "API"},
+        {"scope": "snapshot"},
+        {"field": "block.meta.unregistered"},
+        {"field": "password=hunter2"},
+        {"field": ""},
+        {"scope": b"api"},
+    ],
+)
+def test_issue_rejects_unregistered_labels(monkeypatch, overrides):
+    """操作名・scope・フィールドパスは登録済み語彙だけを受け付け、ASCIIの任意文字列を通さないこと。"""
+    monkeypatch.setattr(quality, "ISSUE_OPERATIONS", frozenset({"blocks_by_height"}))
+    monkeypatch.setattr(quality, "ISSUE_FIELD_PATHS", frozenset({"block.meta.hash"}))
+    values = {"code": "timeout", "severity": Severity.WARNING, "disposition": Disposition.CONTINUE}
+    values.update(overrides)
+    with pytest.raises(QualityError):
+        Issue(**values)
+
+
+def test_issue_label_vocabularies_are_safe_identifiers():
+    """語彙に登録する値自体が固定の識別子形式に収まること（追加時の取り違え防止）。"""
+    for label in quality.ISSUE_OPERATIONS | quality.ISSUE_SCOPES:
+        assert quality.ISSUE_LABEL_PATTERN.fullmatch(label), label
+    for path in quality.ISSUE_FIELD_PATHS:
+        assert quality.ISSUE_FIELD_PATH_PATTERN.fullmatch(path), path
 
 
 @pytest.mark.parametrize(
