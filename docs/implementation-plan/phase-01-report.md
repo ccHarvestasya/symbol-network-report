@@ -35,7 +35,7 @@
 | `uv sync --locked` | 成功 |
 | `uv run ruff format --check .` | 成功（archive除外） |
 | `uv run ruff check .` | 成功 |
-| `uv run pytest` | 229件成功、失敗0（独立レビュー指摘2件の修正後） |
+| `uv run pytest` | 245件成功、失敗0（独立レビュー指摘3件の修正後） |
 | `git diff --check` | 問題なし |
 
 CI: 当初の `runs-on: [self-hosted, linux, x64]` はリポジトリにRunnerが1台も登録されておらず、ジョブがRunner待ちのまま24時間で打ち切られた。公開リポジトリのためGitHub-hosted Runnerの使用がユーザーに承認された（2026-12-12）ので、`runs-on: ubuntu-latest` に変更した。
@@ -104,8 +104,8 @@ CI: 当初の `runs-on: [self-hosted, linux, x64]` はリポジトリにRunner�
 ### (6) DDL正本・開発/正式スキーマ版管理
 
 - 正本: 保存設計2.5、実装計画 実装前レビュー反映
-- 実装: `storage.schema` — `DDL_RESOURCES`、`DEVELOPMENT_SCHEMA_VERSION`、`DEVELOPMENT_APPLICATION_ID`、`RELEASE_APPLICATION_ID`、`current_schema`、`inspect_schema`、`SchemaState`、`require_current_schema`。`storage.initialize` — `initialize_database`、`reset_development_database`。DDL: `storage/sql/common.sql`
-- 不変条件: DDL正本はパッケージ内SQLリソースだけで、初期化・試験が同じ正本を使う。全表STRICT。現行コードは開発DBだけを作る。初期化は新規ファイルだけを対象とし、既存DB・残存WAL/SHMを上書きしない。失敗時は1トランザクションでロールバックし、この呼出しで作ったファイルだけを削除する。正式DB・未知DB・版違いの開発DBは参照・書込みとも `SchemaMismatch`。開発DBの再初期化は開発application_idのDBに限り保守排他下で行う
+- 実装: `storage.schema` — `DDL_RESOURCES`、`DEVELOPMENT_SCHEMA_VERSION`、`DEVELOPMENT_APPLICATION_ID`、`RELEASE_APPLICATION_ID`、`current_schema`、`split_statements`、`apply_statements`、`inspect_schema`、`SchemaState`、`require_current_schema`。`storage.initialize` — `initialize_database`、`reset_development_database`。DDL: `storage/sql/common.sql`
+- 不変条件: DDL正本はパッケージ内SQLリソースだけで、初期化・試験が同じ正本を使う。全表STRICT。現行コードは開発DBだけを作る。初期化は新規ファイルだけを対象とし、既存DB・残存WAL/SHMを上書きしない。DDLは `executescript()` を使わず1文ずつ初期化トランザクション内で実行し、DDL正本にトランザクション制御・ATTACH/DETACH・VACUUM・PRAGMAを書かせない。失敗・異常終了時は1トランザクションでロールバックし、この呼出しで作ったファイルだけを削除する。正式DB・未知DB・版違いの開発DBは参照・書込みとも `SchemaMismatch`。開発DBの再初期化は開発application_idのDBに限り保守排他下で行う
 - 代表試験: `tests/integration/test_storage_schema.py`
 - 後続の利用: 領域DDLは担当Phaseで `storage/sql/` に新しいリソースを追加して `DDL_RESOURCES` に登録し、`DEVELOPMENT_SCHEMA_VERSION` を1増やす。既存の開発DBは移行せず再初期化する。Phase 08で全DDLを確定し、正式application_id・user_version=1・正式な移行IDへ切り替え、新規正式DBで受入確認する
 - 未確定: 正式v1の移行ID・正式移行手順、移行中状態の外部保守記録（P07-06/P07-08/P08-06）
@@ -128,3 +128,4 @@ CI: 当初の `runs-on: [self-hosted, linux, x64]` はリポジトリにRunner�
 | --- | --- | --- |
 | 1. 一方のnetworkの接続設定不備が設定全体の読込みを失敗させる | 構造・共通設定の不正と、network固有の接続不備を分離。後者は `connection_problems` に局所化し、`require_chain_connection` で当該networkだけを拒否する（判断5） | `test_connection_problem_is_isolated_to_one_network` ほか |
 | 2. 設計にない周期・予算の上限で許可された設定を拒否する | 1440分・`2^31-1` の上限を削除。保存型と単位換算に必要な64bitの限界だけを残し、理由をコードと判断4に記載 | `test_periods_beyond_one_day_are_accepted`、`test_budgets_accept_large_finite_values`、64bit超過の境界試験 |
+| 3. 初期化DDLを `executescript()` で実行しており、暗黙コミットによりDDL・DB識別がmigration記録より先に確定し得る | `split_statements` でDDLを1文ずつに分け、`apply_statements` で初期化トランザクション内に `execute()` する。トランザクション制御文等を含むDDLは `SchemaMismatch` で拒否し、DDL適用後にトランザクションが継続していることも確認する。なお現行の `autocommit=True` 接続では、Python 3.14の `executescript()` が暗黙コミットしないことを確認済みだが、暗黙の挙動に依存しない形にした | `test_initialization_crash_after_ddl_commits_nothing`（DDL適用後に子プロセスを強制終了し、残ったファイルが空のままであること）、`test_ddl_is_applied_inside_caller_transaction`、`tests/unit/test_schema_statements.py` |

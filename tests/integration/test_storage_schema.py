@@ -1,5 +1,7 @@
 import sqlite3
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -125,6 +127,70 @@ def test_failed_initialization_is_atomic_and_cleans_up(report_paths, locks_dir, 
         initialize_database(report_paths.database_file, lock)
     assert not report_paths.database_file.exists()
     assert list(report_paths.data_dir.iterdir()) == []
+
+
+_CRASH_AFTER_DDL = """
+import os
+import sys
+from pathlib import Path
+
+from symbol_network_report.storage import initialize
+from symbol_network_report.storage.locking import maintenance_session
+
+
+def crash(*_args, **_kwargs):
+    # DDL適用後・migration記録の前にプロセスが終了した状況を再現する（後始末も走らない）。
+    os._exit(17)
+
+
+initialize.now_utc_ms = crash
+with maintenance_session(Path(sys.argv[2])) as lock:
+    initialize.initialize_database(Path(sys.argv[1]), lock)
+"""
+
+
+def test_initialization_crash_after_ddl_commits_nothing(report_paths, locks_dir):
+    """DDL適用後・初期化完了前にプロセスが終了しても、DDL・DB識別が確定しないこと。
+
+    executescript()の暗黙コミットがあれば、残ったファイルが部分スキーマを持ち、再初期化できなくなる。
+    """
+    path = report_paths.database_file
+    result = subprocess.run(
+        [sys.executable, "-c", _CRASH_AFTER_DDL, str(path), str(locks_dir)],
+        check=False,
+        capture_output=True,
+        timeout=60,
+    )
+    assert result.returncode == 17, result.stderr
+    assert path.exists()
+    connection = raw(path)
+    try:
+        assert inspect_schema(connection) is SchemaState.EMPTY
+        assert connection.execute("PRAGMA application_id").fetchone()[0] == 0
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM sqlite_schema").fetchone()[0] == 0
+    finally:
+        connection.close()
+
+
+def test_ddl_is_applied_inside_caller_transaction(report_paths, locks_dir, monkeypatch):
+    """DDLの各文が初期化トランザクション内で実行され、途中で確定しないこと。"""
+    from symbol_network_report.storage import initialize as initialize_module
+
+    observed: list[bool] = []
+    original = initialize_module.apply_statements
+
+    def checked(connection, definition):
+        observed.append(connection.in_transaction)
+        original(connection, definition)
+        observed.append(connection.in_transaction)
+        raise RuntimeError("stop_after_ddl")
+
+    monkeypatch.setattr(initialize_module, "apply_statements", checked)
+    with maintenance_session(locks_dir) as lock, pytest.raises(RuntimeError):
+        initialize_database(report_paths.database_file, lock)
+    assert observed == [True, True]
+    assert not report_paths.database_file.exists()
 
 
 def test_reader_does_not_create_missing_database(report_paths):

@@ -17,6 +17,7 @@ from .locking import MaintenanceLock
 from .schema import (
     DEVELOPMENT_APPLICATION_ID,
     SchemaState,
+    apply_statements,
     current_schema,
     inspect_schema,
 )
@@ -74,8 +75,10 @@ def _initialize_created_file(path: Path) -> str:
         with write_transaction(connection):
             connection.execute(f"PRAGMA application_id = {DEVELOPMENT_APPLICATION_ID}")
             connection.execute(f"PRAGMA user_version = {definition.version}")
-            for _, text in definition.statements:
-                connection.executescript(text)
+            # executescript()は保留中のトランザクションを暗黙にコミットし得るため、1文ずつ実行する。
+            apply_statements(connection, definition)
+            if not connection.in_transaction:
+                raise DatabaseUnavailable("initialization_transaction_lost")
             connection.execute(
                 "INSERT INTO schema_migrations (version, migration_id, checksum, applied_at_ms) "
                 "VALUES (?, ?, ?, ?)",

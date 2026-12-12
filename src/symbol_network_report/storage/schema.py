@@ -11,6 +11,7 @@ DDL・索引の正本はパッケージ内 `storage/sql/` の版管理済みSQL�
   初期化へ切り替える。開発DBを正式DBへ暗黙昇格させない。以後は追記型の明示移行とする。
 """
 
+import re
 import sqlite3
 from dataclasses import dataclass
 from enum import StrEnum
@@ -37,6 +38,47 @@ class SchemaState(StrEnum):
     """正式application_idのDB。現行の開発コードは扱わない。"""
     FOREIGN = "foreign"
     """Report以外のDB、または識別できないDB。初期化し直さない。"""
+
+
+# DDL正本に書いてはならない文。初期化の1トランザクションを途中で確定・離脱させるものを拒否する。
+_FORBIDDEN_STATEMENT = re.compile(
+    r"(?:BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE|ATTACH|DETACH|VACUUM|PRAGMA)\b",
+    re.IGNORECASE,
+)
+_LEADING_COMMENTS = re.compile(r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.DOTALL)
+
+
+def split_statements(text: str) -> tuple[str, ...]:
+    """DDLリソースを1文ずつに分割する。
+
+    `executescript()` は接続設定によって保留中のトランザクションを暗黙にコミットし、スクリプト内の
+    トランザクション制御文もそのまま実行するため使わない。各文は呼出側のトランザクション内で
+    `execute()` する。トランザクション制御・DB付替え・PRAGMAを含むDDLは `SchemaMismatch` で拒否する。
+    """
+    statements: list[str] = []
+    *pieces, trailing = text.split(";")
+    pending = ""
+    for piece in pieces:
+        pending += piece + ";"
+        if not sqlite3.complete_statement(pending):
+            continue
+        body = pending[_LEADING_COMMENTS.match(pending).end() :]  # type: ignore[union-attr]
+        if body.strip(" \t\r\n;"):
+            if _FORBIDDEN_STATEMENT.match(body):
+                raise SchemaMismatch("ddl_statement_forbidden")
+            statements.append(body)
+        pending = ""
+    trailing = pending + trailing
+    if trailing[_LEADING_COMMENTS.match(trailing).end() :].strip():  # type: ignore[union-attr]
+        raise SchemaMismatch("ddl_statement_incomplete")
+    return tuple(statements)
+
+
+def apply_statements(connection: sqlite3.Connection, definition: SchemaDefinition) -> None:
+    """DDL正本を呼出側の現在のトランザクション内で適用する。"""
+    for _, text in definition.statements:
+        for statement in split_statements(text):
+            connection.execute(statement)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,8 +124,7 @@ def expected_schema_objects() -> frozenset[tuple[str, str, str, str]]:
     """DDL正本を一時メモリDBへ適用して得たスキーマオブジェクト定義。"""
     connection = sqlite3.connect(":memory:", autocommit=True)
     try:
-        for _, text in current_schema().statements:
-            connection.executescript(text)
+        apply_statements(connection, current_schema())
         return _schema_objects(connection)
     finally:
         connection.close()
