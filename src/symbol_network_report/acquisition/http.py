@@ -17,6 +17,7 @@ import httpx
 from ..core.quality import Source
 from ..core.timeutil import utc_ms_from_datetime
 from .errors import SourceError
+from .http_transport import DeadlineTransport, deadline_scope
 from .runtime import AcquisitionLimits, Budget
 
 RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -99,8 +100,7 @@ def new_http_client(limits: AcquisitionLimits) -> httpx.Client:
             connect=limits.http_connect_timeout_seconds,
             pool=limits.http_connect_timeout_seconds,
         ),
-        limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
-        verify=True,
+        transport=DeadlineTransport(),  # TLS検証必須・同時接続1・総期限をソケット操作ごとに適用
         trust_env=False,
         follow_redirects=False,
         headers={"Accept": "application/json", "Accept-Encoding": "identity"},
@@ -203,13 +203,16 @@ class HttpJsonSource:
             pool=min(self._limits.http_connect_timeout_seconds, total),
         )
         try:
-            with self._client.stream(
-                "GET",
-                self._origin + path,
-                params=params,
-                follow_redirects=False,
-                timeout=timeout,
-            ) as response:
+            with (
+                deadline_scope(total),
+                self._client.stream(
+                    "GET",
+                    self._origin + path,
+                    params=params,
+                    follow_redirects=False,
+                    timeout=timeout,
+                ) as response,
+            ):
                 status = response.status_code
                 if status != 200:
                     raise self._status_error(operation, response)

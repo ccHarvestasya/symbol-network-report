@@ -29,7 +29,7 @@
 | `uv sync --locked` | 成功 |
 | `uv run ruff format --check .` | 成功 |
 | `uv run ruff check .` | 成功 |
-| `uv run pytest` | 381件成功、失敗0（Phase 01の258件を含む） |
+| `uv run pytest` | 386件成功、失敗0（Phase 01の258件を含む。独立レビュー指摘の修正後） |
 | `git diff --check` | 問題なし |
 
 MongoDBは固定データのテストダブル（`tests/support/fake_chain.py`）、REST・Nodewatchは `httpx.MockTransport` で試験した。実機・本番環境には接続していない。
@@ -60,8 +60,15 @@ MongoDBは固定データのテストダブル（`tests/support/fake_chain.py`�
 - Alias解決の結果（`ResolutionRecord.status`）は direct/resolved/missing/ambiguous/invalid。missing・ambiguous・invalidの値を推定・代替しない。
 - ノード観測（`NodeObservationGroup`）は世代未確認のまま保存し、チェーン世代へ帰属させない。
 
+## 独立レビュー指摘への対応（2026-12-13）
+
+| 指摘 | 対応 | 試験 |
+| --- | --- | --- |
+| [P2] HTTP応答の総期限を超えて待つ可能性がある。期限の確認が `iter_raw()` のチャンク受信後だけで、期限直前から無通信になると読み取りタイムアウトまで待つ | httpcoreは本文受信の読み取りタイムアウトを受信開始時に1回だけ決めるため、呼出し側では切り詰められない。`acquisition/http_transport.py` に `DeadlineTransport` を追加した。接続・TLS・送信・受信の各ソケット操作の待機時間を、操作のタイムアウトと総期限までの残り時間の小さい方に切り詰め、残り時間がなければ操作を始めずにタイムアウトとする。総期限は `HttpJsonSource` が1試行ごとに `deadline_scope` で設定する。HTTP/1.1・同時接続1・証明書検証必須・再試行なし・環境プロキシ不使用は従来どおり | `tests/unit/test_acq_http_deadline.py`（loopbackの実ソケットで、ヘッダ前・ヘッダ途中・本文途中の無通信と、期限直前まで少しずつ送ってから無通信になる場合を総期限で打ち切ること。最後のケースは修正を外すと失敗することを確認済み） |
+
 ## 未解決事項
 
+- 名前解決（getaddrinfo）は標準ライブラリが期限を受け付けないため、総期限の対象外である。Nodewatchのようにホスト名で接続する場合、名前解決が止まると総期限を超え得る。期限付きにするには別スレッドでの解決などが必要で、現時点では対応していない。
 - 実測の性能・容量、および実機のMongoDB・REST・Nodewatchとの互換性は確認していない（作業指示どおり実施対象外）。
 - 上限の初期値を設定キーとして公開するかどうかは、運用設計の範囲としてP07で判断する。
 
