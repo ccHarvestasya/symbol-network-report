@@ -9,7 +9,7 @@
 | ID | 結果 | 主なファイル |
 | --- | --- | --- |
 | P01-01 | srcレイアウト、`core`/`storage`/`acquisition`/`statistics`/`reference`/`operations` パッケージ、`tests/unit`・`integration`・`acceptance`・`fixtures`、DDLの配布リソース配置 | `src/symbol_network_report/`、`tests/` |
-| P01-02 | Python 3.14、uv 0.13.14、依存版を固定。CI workflowを追加（Runner未確認） | `pyproject.toml`、`uv.lock`、`.python-version`、`.github/workflows/ci.yml` |
+| P01-02 | Python 3.14、uv 0.13.14、依存版を固定。CI workflowを追加（GitHub-hosted Runner） | `pyproject.toml`、`uv.lock`、`.python-version`、`.github/workflows/ci.yml` |
 | P01-03 | 整数・有理数・十進近似値codec、固定長バイナリ・hex、network、世代ID、UUID、時刻、高さ範囲、正準JSON・領域分離digest | `core/numeric.py`、`core/identifiers.py`、`core/timeutil.py`、`core/ranges.py`、`core/canonical.py` |
 | P01-04 | 品質5軸の固定語彙、理由コード（取得58＋参照11）、Issue検証、outcome→終了コード、代表outcome | `core/quality.py` |
 | P01-05 | TOML設定の厳格検証・既定値・関連制約、参照上限の安全側読込み、秘密ファイルの権限検査と秘匿、非秘密設定digest、固定配置 | `core/config.py`、`core/paths.py` |
@@ -38,7 +38,7 @@
 | `uv run pytest` | 229件成功、失敗0（独立レビュー指摘2件の修正後） |
 | `git diff --check` | 問題なし |
 
-CI: workflowは追加したが未実行。Runnerの登録状況・ラベルはこの作業環境からGitHub Actions APIに到達できず未確認。`runs-on: [self-hosted, linux, x64]` は仮のラベルであり、登録後に合わせる。課金Runnerへの切替は行っていない。
+CI: 当初の `runs-on: [self-hosted, linux, x64]` はリポジトリにRunnerが1台も登録されておらず、ジョブがRunner待ちのまま24時間で打ち切られた。公開リポジトリのためGitHub-hosted Runnerの使用がユーザーに承認された（2026-12-12）ので、`runs-on: ubuntu-latest` に変更した。
 
 ## 設計との差異・作業者判断
 
@@ -112,7 +112,6 @@ CI: workflowは追加したが未実行。Runnerの登録状況・ラベルは�
 
 ## 未解決事項
 
-- CI Runnerの登録・ラベル・分離構成は未確認。CIは未実行。
 - 設定例ファイル（`config/` か `examples/` か）の配置はP07-11で決める。
 - 固定配置ディレクトリ・ロックファイルの作成手順（導入補助）はP07-11。現時点では `ensure_lock_files` と `initialize_database` がそれぞれ必要なディレクトリを作る。
 - 実測性能・容量・実機互換性は確認していない（作業指示どおり実施対象外）。

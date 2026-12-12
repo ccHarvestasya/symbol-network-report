@@ -1,4 +1,4 @@
-# 通常CI（実装計画 STEP 5）。Self-hosted Runnerを標準とし、実機ノード接続・秘密を必要としない。
+# 通常CI（実装計画 STEP 5）。公開リポジトリのためGitHub-hosted Runnerを使用し、実機ノード接続・秘密を必要としない。
 # 信頼済み作業だけで動かすため、フォークからのPRでは実行しない。archiveは解析・試験の対象外。
 name: ci
 
@@ -18,8 +18,7 @@ concurrency:
 jobs:
   check:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    # Runnerの登録状況・ラベルは未確認。登録後に実際のラベルへ合わせる。
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
