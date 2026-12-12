@@ -1,6 +1,7 @@
 """ブロック・取引正規化（P02-06）とStatement・Alias・Receipt正規化（P02-07）の異常系。"""
 
 import copy
+import dataclasses
 
 import pytest
 from bson import Int64, ObjectId
@@ -323,3 +324,27 @@ def test_meta_addresses_diagnostics(chain):
     codes = {(i.field, i.code) for i in record.field_issues}
     assert ("meta.addresses", "duplicate_record") in codes
     assert ("meta.addresses", "invalid_address") in codes
+
+
+def test_reward_receipt_outside_block_source_is_unverified(chain):
+    blocks = blocks_of(chain, [4])
+    rows = statements_for(chain, {4})
+    block_statement = next(
+        r for r in rows.transaction if int(r["statement"]["source"]["primaryId"]) == 0
+    )
+    receipts = block_statement["statement"]["receipts"]
+    moved = receipts.pop(1)  # Inflationを取引起点のStatementへ移す（合計は変わらない）
+    other = copy.deepcopy(block_statement)
+    other["statement"]["source"] = {"primaryId": 1, "secondaryId": 0}
+    other["statement"]["receipts"] = [moved]
+    blocks[4] = dataclasses.replace(blocks[4], statements_count=blocks[4].statements_count + 1)
+    rows = StatementRows(
+        rows.transaction + (other,), rows.address_resolution, rows.mosaic_resolution
+    )
+    statements, _ = normalize_statements(rows, blocks)
+    assert statements[4].complete is True  # Statement自体は件数どおり
+    rewards = block_rewards(blocks[4], statements[4], CURRENCY)
+    assert "receipt_mismatch" in rewards.codes
+    assert rewards.inflation is None and rewards.payout_total is None
+    assert rewards.verified is None  # R=F+Iが数値上一致しても完全・照合済みとしない
+    assert all(r.source == (0, 0) for r in rewards.receipts)

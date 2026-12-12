@@ -29,7 +29,7 @@
 | `uv sync --locked` | 成功 |
 | `uv run ruff format --check .` | 成功 |
 | `uv run ruff check .` | 成功 |
-| `uv run pytest` | 386件成功、失敗0（Phase 01の258件を含む。独立レビュー指摘の修正後） |
+| `uv run pytest` | 387件成功、失敗0（Phase 01の258件を含む。独立レビュー指摘の修正後） |
 | `git diff --check` | 問題なし |
 
 MongoDBは固定データのテストダブル（`tests/support/fake_chain.py`）、REST・Nodewatchは `httpx.MockTransport` で試験した。実機・本番環境には接続していない。
@@ -65,6 +65,7 @@ MongoDBは固定データのテストダブル（`tests/support/fake_chain.py`�
 | 指摘 | 対応 | 試験 |
 | --- | --- | --- |
 | [P2] HTTP応答の総期限を超えて待つ可能性がある。期限の確認が `iter_raw()` のチャンク受信後だけで、期限直前から無通信になると読み取りタイムアウトまで待つ | httpcoreは本文受信の読み取りタイムアウトを受信開始時に1回だけ決めるため、呼出し側では切り詰められない。`acquisition/http_transport.py` に `DeadlineTransport` を追加した。接続・TLS・送信・受信の各ソケット操作の待機時間を、操作のタイムアウトと総期限までの残り時間の小さい方に切り詰め、残り時間がなければ操作を始めずにタイムアウトとする。総期限は `HttpJsonSource` が1試行ごとに `deadline_scope` で設定する。HTTP/1.1・同時接続1・証明書検証必須・再試行なし・環境プロキシ不使用は従来どおり | `tests/unit/test_acq_http_deadline.py`（loopbackの実ソケットで、ヘッダ前・ヘッダ途中・本文途中の無通信と、期限直前まで少しずつ送ってから無通信になる場合を総期限で打ち切ること。最後のケースは修正を外すと失敗することを確認済み） |
+| [P2] Receipt Sourceがブロック起点(0,0)以外でも、`receipt_mismatch` を付けるだけで報酬合計に含め、complete・verifiedになり得る | Source不一致の報酬Receiptを使えないものとして扱い（`unusable`）、記録・合計から除外して報酬の総額・配分・R=F+I照合を未確認（None）にする | `test_reward_receipt_outside_block_source_is_unverified`（Inflationを取引起点のStatementへ移し、合計が一致しても未確認になること。修正を外すと失敗することを確認済み） |
 
 ## 未解決事項
 

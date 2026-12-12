@@ -608,7 +608,11 @@ def block_rewards(
                     unusable = True
                     continue
                 if source != BLOCK_SOURCE:
+                    # 報酬Receiptはブロック起点(0,0)だけに現れる。他のSourceにあれば
+                    # どの合計に属するか確定できないため、報酬の総額を未確認にする。
                     codes.add("receipt_mismatch")
+                    unusable = True
+                    continue
                 assert entry.receipt_type is not None and entry.version is not None
                 receipts.append(
                     ReceiptRecord(
