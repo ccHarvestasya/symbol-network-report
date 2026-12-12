@@ -287,14 +287,14 @@ MongoDB固有のクエリやBSON等、モックで保証できない挙動は必
 
 ### CI
 
-Self-hosted Runnerを標準とし、Phase 01で実際の登録状況・ラベルに合わせる。通常CIは実機ノード接続を必要としない。archiveを解析・試験対象から除外する。
+公開リポジトリのためGitHub-hosted Runner（`ubuntu-latest`）を使用する（2026-12-12ユーザー承認。Self-hosted Runnerが未登録でジョブが待機のまま失敗したため）。通常CIは実機ノード接続を必要としない。archiveを解析・試験対象から除外する。
 
 - uv sync --locked
 - uv run ruff format --check .
 - uv run ruff check .
 - uv run pytest
 
-Runner未登録・利用不能は未確認として扱い、CI成功を捏造しない。Runnerに秘密や稼働ノードへの権限を与えず、信頼済み作業のみに利用する。実際のRunner登録・ラベル・分離構成は未確認。
+Runner利用不能は未確認として扱い、CI成功を捏造しない。CIに秘密や稼働ノードへの権限を与えず、フォークからのPRでは実行しない。
 
 ### 作業指示・レビュー
 
@@ -325,7 +325,7 @@ Phase 08で全ACを確認する。表は主要担当の対応であり、ACの�
 
 既存67タスクのまま以下を明示して、詳細設計の引継ぎ漏れを防ぐ。機能追加・設計変更・新規Phaseは行わない。
 
-- P01-02/P01-08: CI workflow、archive除外、Runner設定。Runnerが利用不能なら未確認として報告し、無断で課金実行環境へ変更しない。
+- P01-02/P01-08: CI workflow、archive除外、Runner設定（GitHub-hosted、2026-12-12承認）。Runnerが利用不能なら未確認として報告する。
 - P02-04/P03-01/P07-06: 世代・設定版・適用根拠・anchorの保存、設定確認履歴、独立した設定確認周期（初期24時間）、refresh-settingsの永続化。収集開始時の世代照合は維持。
 - P03-02/P03-09/P04-08/P05-07: 採用結果・根拠・coverage・カーソル・pending・暫定無効化の原子性。明細の保持制約を反映。
 - P05-01/P05-08/P07-02: 予定版・slot試行・欠測と手動観測の区別を同じ保存契約で扱う。

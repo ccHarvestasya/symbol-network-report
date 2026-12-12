@@ -1,0 +1,42 @@
+[build-system]
+requires = ["uv_build==0.13.14"]
+build-backend = "uv_build"
+
+[project]
+name = "symbol-network-report"
+version = "0.1.0.dev0"
+description = "Symbolネットワーク統計の定期収集・集計・参照基盤"
+readme = "README.md"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "pymongo==4.20.3",
+    "httpx==0.29.0",
+    "jsonschema==4.26.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "ruff==0.17.7",
+]
+
+[tool.uv]
+required-version = "==0.13.14"
+
+[tool.uv.build-backend]
+module-name = "symbol_network_report"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["archive", ".*"]
+addopts = "--strict-config --strict-markers -ra"
+xfail_strict = true
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+src = ["src", "tests"]
+extend-exclude = ["archive"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
