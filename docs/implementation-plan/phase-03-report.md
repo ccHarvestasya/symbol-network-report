@@ -1,0 +1,60 @@
+# Phase 03 — 基本統計・永続化 成果報告
+
+状態: 実装完了・独立レビュー待ち（2026-12-16、`feat/phase-03`、mainの `c6458fd` 起点）。作業指示は [phase-03.md](phase-03.md)。
+
+本書は実装結果の記録であり、凍結した要件・基本設計・詳細設計・実装計画を変更しない。
+
+## タスク別の実装結果
+
+| ID | 実装 | 主なファイル |
+| --- | --- | --- |
+| P03-01 | network・実行・実行境界・世代・設定版（内容digestで重複排除）・設定適用範囲（非重複、開放終端は根拠必須、run/action由来のどちらか1つ）・設定確認履歴・取得試行のDDLと保存処理。ブロック改訂（観測列はすべてNULL許容、内容digest）・採用head（高さ×確定区分）・取引明細（トップレベル/埋込、埋込は手数料列NULL）。確定hash矛盾と暫定による確定上書きは `AdoptionConflict`、同一内容・確定の格下げは改訂を増やさない。確定採用で同じ高さの暫定headを外す | `storage/sql/chain.sql`、`storage/chain.py`、`storage/blocks.py`、`storage/codec.py` |
+| P03-02 | coverage区間（取得結果を要求範囲内の状態へ変換、分割置換、同状態・同実行・同根拠の隣接結合、非重複検査、完全な区間を欠損・未確認で劣化させない、確定採用時に暫定区間を除去）、連続カーソル（originを含む完全区間を確定headの連結確認つきでつなぎ、欠損・未確認を越えない、後退しない）、欠損補完時の未確認接続の確定、縮小チャンク継続状態の保存・復元・解除 | `storage/progress.py` |
+| P03-03 | 15分基礎窓・30分固定窓の境界、基礎窓中間値4種（block/difficulty/transaction/fee）の系列・期間・改訂・head・入力根拠・度数子表、基礎窓2個からの30分統計の合成。中間値は正準JSON＋度数子表で保存し、型注釈に従って厳密に復元 | `statistics/windows.py`、`statistics/basic.py`、`statistics/payload.py`、`storage/sql/aggregate.sql`、`storage/aggregates.py`、`operations/aggregation.py` |
+| P03-04 | M01: 件数、種別別件数、空ブロック件数・比率（空判定不明を0にしない）、サイズ合計・平均・最小・最大、生成間隔の平均・中央値（度数からの正確な中央値）・最小・最大・分布区分、期間内互換間隔 | `statistics/basic.py`、`statistics/metrics.py` |
+| P03-05 | M02: Difficultyのlatest（最終高の値が不明ならnull、以前の値で代用しない）/mean/min/max（64bit超の合計を保持） | 同上 |
+| P03-06 | M03: トップレベル・全体・埋込件数、placement×type別件数（不明typeは `missing`）、Aggregate Complete/Bonded件数、Transfer件数、容量使用量・上限・加重使用率・最小/最大と該当高・満杯ブロック件数/比率（上限不一致・未確認・適用外を区別） | 同上 |
+| P03-07 | M09: ブロック手数料総和、取引別実支払の合計・平均・type別合計、fee multiplier分布（全ブロック、非空ブロック） | 同上 |
+| P03-08 | 確定系列は確定headだけ、暫定系列は実行境界のF以下の確定head＋F+1..Pの暫定headを重複なく合成（`HeadView`）。確定headの変化は両系列、暫定headの変化は暫定系列だけを再計算。暫定値を確定系列へ昇格しない | `storage/blocks.py`、`operations/aggregation.py`、`operations/adoption.py` |
+| P03-09 | `adopt_chunk`: 1つの書込みトランザクション（BEGIN IMMEDIATE）で、世代・network・実行・実行境界の照合 → epochの整合確認 → 明細改訂とhead → coverage・接続確定・カーソル・縮小状態 → 影響する基礎窓（変化したheadの旧/新時刻と隣接高の窓）と30分統計 → 再計算待ち → `data_revision` を更新。途中失敗で全体をROLLBACK。採用しない結果は `record_attempt` で別の短いトランザクションに記録。窓数上限超過分・時刻未帰属の高さは再計算待ちに登録し、`recompute_pending` が採用と解除を同一トランザクションで行う。未修復の待ちがある30分統計は内部参照で `pending` とする | `operations/adoption.py`、`storage/progress.py` |
+
+DDLは `DEVELOPMENT_SCHEMA_VERSION = 2`、`DDL_RESOURCES = ("common.sql", "chain.sql", "aggregate.sql")`。開発DBは移行せず再初期化する（Phase 01の方針どおり）。正準digestのドメインに `scope_key`、`settings_content`、`block_revision`、`transaction_set`、`metric_definition`、`accumulator_definition`、`aggregate_series`、`aggregate_period`、`aggregate_input`、`aggregate_content`、`pending_target` を追加し、品質理由コードに統計用（`capacity_limit_mismatch`、`capacity_unverified`、`time_unassigned`、`recomputation_pending`、`interval_invalid`、`empty_judgement_unknown`）を追加した。
+
+## 試験結果
+
+| コマンド | 結果 |
+| --- | --- |
+| `uv sync --locked` | 成功 |
+| `uv run ruff format --check .` | 97 files already formatted |
+| `uv run ruff check .` | All checks passed |
+| `uv run pytest` | 439 passed（Phase 02時点397件＋42件） |
+| `git diff --check` | 問題なし |
+
+追加した試験:
+
+- `tests/unit/test_basic_statistics.py`（24件）: 窓境界（境界時刻は次の窓）、前後ブロックによる完全性・待機・欠損・連結不一致・時刻順不一致・時刻未帰属、空窓の0と未定義のnull、生成間隔の適用外/無効/有効、2窓合成の正確な平均（窓平均の平均にならない）・latestの合成順非依存・正確な中央値、空判定不明、種別の不明コード保持、64bit超のDifficulty合計と保存形式の往復、M03件数・容量使用率の状態別扱い、M09の手数料・multiplier分布、中間値の保存形式の往復と未知フィールド拒否。
+- `tests/unit/test_storage_progress.py`（4件）: coverageの分割置換・隣接結合・劣化防止・重複拒否。
+- `tests/integration/test_report_flow.py`（14件、模擬チェーン＋一時ディレクトリの実SQLite）: 確定/暫定系列の分離と期待値、再実行・別runでの再取得で改訂が増えないこと、途中失敗の全体ROLLBACK、採用不能な結果の拒否と試行記録、欠損越しの区間とカーソル非前進・補完後の接続確定とカーソル前進、確定採用による暫定headの置換と二重計上なし、暫定による確定上書きの拒否、epoch不明時の時刻未帰属pending、epoch不一致の拒否、窓数上限による再計算待ちと修復、縮小状態の保存・復元・解除、世代・networkの混在拒否、設定適用範囲の重複拒否、定義表の登録。
+
+## 設計との差異・作業者判断
+
+設計の変更はない。以下は通常の実装判断として行った。
+
+- 関与アドレス・送金・操作・報酬の明細表はP04-01、正確な集合・鍵別値の子表（aggregate_members/keyed_values）はP04-07、系列状態・予定slot・管理系の表はP07で追加する。本Phaseでは報酬・Statementの検証結果をブロック改訂の根拠JSONに保持する。
+- `epochAdjustment` は世代全体の原点情報として扱い、保存済み設定版がすべて同じ値の場合に世代のepochとする。その他の設定は採用済みの適用範囲（`settings_ranges`）で高さごとに解決する。取得時のUTC変換と保存済みepochが異なる結果は `settings_mismatch` で採用しない。epoch不明の取得結果は原時刻・高さ・hashを保存し、窓への帰属を `time_unassigned` の再計算待ちにする。
+- ブロック改訂の内容digestに取引明細のdigestを含める。取引明細は取得層の件数・構造検査が完全な高さだけ保存する。
+- 集計改訂の同一性（内容digest）は値・品質・coverage・入力digest・度数で判定し、採用時の実行境界（H/F/P、run_id、観測時刻）を含めない根拠JSONに置く。再実行で境界だけが変わっても改訂を増やさない。確定系列では完全な採用値を不完全な候補で置換しない（`KEPT`）。
+- 欠損を越えて保存した区間の先頭は接続未確認になる（取得層の判定）。欠損補完で直前高の確定headが採用されたとき、保存済み確定headのhash連結で接続を確認し、確認できた場合だけ完全にする（取得設計4.4「照合可能な境界を記録し未確認の接続部分を明示」）。
+- `transaction.encrypted_format_transfer_count` は送金明細（P04-01）が必要なためP04で追加する。`embedded_count_by_parent` と `fee.transaction_paid` は明細参照時の値であり、30分統計の系列にしない。
+- 30分統計は基礎窓の再計算待ちが残る間は採用せず、指標期間を再計算待ちに登録する（未修復の値を現行の正常値にしない）。
+
+## 未解決事項
+
+- 暫定headの取消（Pの後退・暫定ブロックの消失確認）は `release_provisional` を用意したが、取得層の `compare_provisional` と結ぶ収集制御はP07-01（取得順序・予算・欠損補完の全体制御）で行う。
+- 窓数上限（`window_limit`）の既定値と、再計算待ちの処理順序・予算はP07の運用設定で決める。
+
+## Phase 04への引継ぎ
+
+- 明細の追加はブロック改訂（`block_revisions`）を親にし、`adopt_chunk` の同一トランザクション内で採用する。報酬・Statementの検証結果は改訂の `evidence_json` の `statements`/`rewards` にある。
+- 新しい中間値は `statistics/payload.py` の型注釈による符号化/復元と、`storage/aggregates.py` の系列・期間・改訂APIを使う。正確な集合・鍵別値の子表はP04-07で `aggregate.sql` に追加する。
+- 30分統計の内部参照は `operations.aggregation.read_standard_metric`（値・品質・母数・理由コード・再計算待ち）。
