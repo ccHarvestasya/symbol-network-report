@@ -174,10 +174,163 @@ REASON_CODES: frozenset[str] = ACQUISITION_REASON_CODES | REFERENCE_REASON_CODES
 # 本モジュールへ追加する（理由コードと同じ規則）。未登録の値を形式だけで許可しない。
 ISSUE_SCOPES: frozenset[str] = frozenset({"api", "peer", "combined"})
 """Nodewatchの観測範囲（取得設計6.5、参照設計の `scope`）。"""
-ISSUE_OPERATIONS: frozenset[str] = frozenset()
-"""取得・検証の固定操作名（`operation`/`data_kind`）。Phase 02以降で追加する。"""
-ISSUE_FIELD_PATHS: frozenset[str] = frozenset()
-"""検証対象の固定フィールドパス（`field`）。Phase 02以降で追加する。"""
+ISSUE_OPERATIONS: frozenset[str] = frozenset(
+    {
+        # 固定取得操作（取得設計4.5/5.2/6.2/6.5）
+        "mongo_index_metadata",
+        "mongo_block_identity",
+        "mongo_blocks",
+        "mongo_transactions",
+        "mongo_finalized_round",
+        "mongo_time_boundary",
+        "mongo_transaction_statements",
+        "mongo_address_resolution_statements",
+        "mongo_mosaic_resolution_statements",
+        "rest_chain_info",
+        "rest_node_info",
+        "rest_network_properties",
+        "rest_block",
+        "rest_mosaic",
+        "rest_node_health",
+        "rest_node_server",
+        "nodewatch_api_nodes",
+        "nodewatch_peer_nodes",
+        # データ種別・照合段階（取得設計7.3/7.5）
+        "identity",
+        "boundary",
+        "finalization",
+        "anchor",
+        "settings",
+        "blocks",
+        "transactions",
+        "statements",
+        "transfers",
+        "receipts",
+        "resolutions",
+        "operations",
+        "period_boundary",
+        "chain_observation",
+        "node_observation",
+    }
+)
+"""取得・検証の固定操作名（`operation`/`data_kind`）。"""
+ISSUE_FIELD_PATHS: frozenset[str] = frozenset(
+    {
+        # MongoDB blocks / finalizedBlocks（取得設計4.2/4.4/5.2）
+        "block.height",
+        "block.timestamp",
+        "block.previousBlockHash",
+        "block.network",
+        "block.type",
+        "block.version",
+        "block.size",
+        "block.difficulty",
+        "block.signerPublicKey",
+        "block.beneficiaryAddress",
+        "block.feeMultiplier",
+        "block.finalizationEpoch",
+        "block.finalizationPoint",
+        "block.hash",
+        "meta.hash",
+        "meta.totalFee",
+        "meta.transactionsCount",
+        "meta.totalTransactionsCount",
+        "meta.statementsCount",
+        # MongoDB transactions（取得設計4.3/5.3/5.6）
+        "meta.height",
+        "meta.index",
+        "meta.addresses",
+        "meta.aggregateId",
+        "meta.aggregateHash",
+        "transaction.type",
+        "transaction.version",
+        "transaction.network",
+        "transaction.signerPublicKey",
+        "transaction.size",
+        "transaction.maxFee",
+        "transaction.recipientAddress",
+        "transaction.mosaics",
+        "transaction.mosaics[].id",
+        "transaction.mosaics[].amount",
+        "transaction.message",
+        "transaction.id",
+        "transaction.nonce",
+        "transaction.flags",
+        "transaction.divisibility",
+        "transaction.duration",
+        "transaction.mosaicId",
+        "transaction.action",
+        "transaction.delta",
+        "transaction.registrationType",
+        "transaction.name",
+        "transaction.parentId",
+        "transaction.namespaceId",
+        "transaction.aliasAction",
+        "transaction.address",
+        # MongoDB statements（取得設計5.2/5.5）
+        "statement.height",
+        "statement.source",
+        "statement.source.primaryId",
+        "statement.source.secondaryId",
+        "statement.receipts",
+        "statement.receipts[].version",
+        "statement.receipts[].type",
+        "statement.receipts[].mosaicId",
+        "statement.receipts[].amount",
+        "statement.receipts[].targetAddress",
+        "statement.unresolved",
+        "statement.resolutionEntries",
+        "statement.resolutionEntries[].source",
+        "statement.resolutionEntries[].resolved",
+        # Symbol REST（取得設計6.2/6.3）
+        "height",
+        "latestFinalizedBlock.height",
+        "latestFinalizedBlock.hash",
+        "latestFinalizedBlock.finalizationEpoch",
+        "latestFinalizedBlock.finalizationPoint",
+        "networkIdentifier",
+        "networkGenerationHashSeed",
+        "version",
+        "network.identifier",
+        "network.generationHashSeed",
+        "network.epochAdjustment",
+        "chain.currencyMosaicId",
+        "chain.enableVerifiableReceipts",
+        "chain.blockGenerationTargetTime",
+        "chain.maxTransactionsPerBlock",
+        "mosaic.id",
+        "mosaic.divisibility",
+        "mosaic.startHeight",
+        "mosaic.duration",
+        "status.apiNode",
+        "status.db",
+        "serverInfo.restVersion",
+        # Nodewatch（取得設計6.6）
+        "mainPublicKey",
+        "nodePublicKey",
+        "endpoint",
+        "roles",
+        "finalizedHeight",
+        "restVersion",
+        "isHealthy",
+        "isSslEnabled",
+    }
+)
+"""検証対象の固定フィールドパス（`field`）。"""
+
+
+class IdentityStatus(StrEnum):
+    """取得結果・観測と登録世代との対応（取得設計3.2/3.6/6.8、保存設計の `identity_status`）。
+
+    `verified` は登録世代と識別・照合が一致、`unverified` は根拠不足で対応を確認できない、
+    `mismatch` は登録世代と矛盾、`unregistered` は当該networkに登録世代がない。
+    """
+
+    VERIFIED = "verified"
+    UNVERIFIED = "unverified"
+    MISMATCH = "mismatch"
+    UNREGISTERED = "unregistered"
+
 
 # 語彙へ追加する値自体の形式。資格情報やURL等を語彙に紛れ込ませないための防御。
 ISSUE_LABEL_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}")
