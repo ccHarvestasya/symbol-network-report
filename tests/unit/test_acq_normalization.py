@@ -360,3 +360,49 @@ def test_valid_document_count_excludes_duplicates_and_invalid(chain):
     statements = normalize_statements(rows, blocks)[0][3]
     assert statements.document_count == 4
     assert statements.valid_document_count == 2  # 重複1件・不正1件を除く
+
+
+def test_conflicting_duplicate_resolution_is_ambiguous(chain):
+    blocks = blocks_of(chain, [3])
+    rows = statements_for(chain, {3})
+    original = rows.mosaic_resolution[0]
+    conflicting = copy.deepcopy(original)
+    for entry in conflicting["statement"]["resolutionEntries"]:
+        entry["resolved"] = signed64(CURRENCY + 1)
+    for order in ((original, conflicting), (conflicting, original)):  # 文書順に依存しない
+        rows = StatementRows(rows.transaction, rows.address_resolution, order)
+        statements = normalize_statements(rows, blocks)[0][3]
+        assert "duplicate_record" in statements.codes and statements.complete is False
+        result = resolve_mosaic(NAMESPACE, (9, 9), statements, 3, b"")
+        assert result.status == "ambiguous" and result.resolved is None
+        assert result.code == "resolution_ambiguous"
+    unreadable = copy.deepcopy(original)
+    unreadable["statement"]["resolutionEntries"] = "broken"
+    for order in ((original, unreadable), (unreadable, original)):
+        rows = StatementRows(rows.transaction, rows.address_resolution, order)
+        statements = normalize_statements(rows, blocks)[0][3]
+        assert resolve_mosaic(NAMESPACE, (9, 9), statements, 3, b"").status == "ambiguous"
+    # 内容が同じ重複は根拠が矛盾しないため解決できる（Statementは不完全のまま）
+    rows = StatementRows(rows.transaction, rows.address_resolution, (original, original))
+    statements = normalize_statements(rows, blocks)[0][3]
+    assert statements.complete is False
+    assert resolve_mosaic(NAMESPACE, (9, 9), statements, 3, b"").status == "resolved"
+
+
+@pytest.mark.parametrize("bad_type", [None, "x", -1, 0x10000])
+def test_unreadable_receipt_type_leaves_rewards_unverified(chain, bad_type):
+    blocks = blocks_of(chain, [4])
+    rows = statements_for(chain, {4})
+    receipts = rows.transaction[0]["statement"]["receipts"]
+    inflation = next(r for r in receipts if r["type"] == 0x5143)
+    harvest = next(r for r in receipts if r["type"] == 0x2143)
+    harvest["amount"] = Int64(blocks[4].total_fee)  # I=0と誤読すればR=F+Iが成立する状態
+    if bad_type is None:
+        del inflation["type"]
+    else:
+        inflation["type"] = bad_type
+    statements, _ = normalize_statements(rows, blocks)
+    rewards = block_rewards(blocks[4], statements[4], CURRENCY)
+    assert "receipt_mismatch" in rewards.codes
+    assert rewards.inflation is None and rewards.payout_total is None
+    assert rewards.verified is None

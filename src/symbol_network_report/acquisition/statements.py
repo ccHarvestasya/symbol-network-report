@@ -6,7 +6,7 @@ Statement/Receiptを不存在と判定する。対象外Receiptの内容や未�
 """
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..core.identifiers import NetworkIdentifier
 from . import bson_values as bv
@@ -69,6 +69,8 @@ class ResolutionStatement:
     unresolved: bytes | int
     entries: tuple[ResolutionEntry, ...]
     valid: bool
+    conflicting: bool = False
+    """同じ高さ・未解決値の重複文書が、異なる（または読めない）解決エントリーを持つ。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +96,7 @@ class ResolutionRecord:
     """取引時点のAlias解決根拠（取得設計5.4）。`resolved=None` は未解決。
 
     status: direct（実値の直接指定）、resolved（Statementで解決）、missing（Statement・先行候補なし）、
-    ambiguous（同じsourceに異なる解決値）、invalid（値・解決値の型不正）。
+    ambiguous（同じsourceに異なる解決値、または内容の食い違う重複文書）、invalid（値・解決値の型不正）。
     """
 
     kind: str
@@ -310,8 +312,14 @@ def normalize_statements(
             if unresolved is None:
                 codes[height].add("invalid_structure")
                 continue
-            if unresolved in target[height]:
+            existing = target[height].get(unresolved)  # type: ignore[call-overload]
+            if existing is not None:
                 codes[height].add("duplicate_record")
+                if not (existing.valid and entries is not None and existing.entries == entries):
+                    # 矛盾する根拠のどちらかを文書順で選ばない。解決を曖昧として扱う。
+                    target[height][unresolved] = replace(  # type: ignore[index]
+                        existing, conflicting=True
+                    )
                 continue
             target[height][unresolved] = ResolutionStatement(  # type: ignore[index]
                 kind, height, unresolved, entries or (), entries is not None
@@ -361,6 +369,8 @@ def _select(
 ) -> tuple[bytes | int | None, Source | None, str | None]:
     if statement is None:
         return None, None, "resolution_missing"
+    if statement.conflicting:
+        return None, None, "resolution_ambiguous"
     if not statement.valid:
         return None, None, "resolution_missing"
     candidates = [e for e in statement.entries if e.source <= target]
@@ -601,6 +611,12 @@ def block_rewards(
     if statements is not None:
         for source, statement in sorted(statements.transaction.items()):
             for entry in statement.receipts:
+                if entry.receipt_type is None:
+                    # 種別が読めないReceiptは報酬Receiptかどうか判定できない。対象外の種別と
+                    # 同一視せず、報酬の総額を未確認にする。
+                    codes.add("receipt_mismatch")
+                    unusable = True
+                    continue
                 if entry.receipt_type not in (RECEIPT_HARVEST_FEE, RECEIPT_INFLATION):
                     continue
                 if entry.version not in KNOWN_RECEIPT_VERSIONS:

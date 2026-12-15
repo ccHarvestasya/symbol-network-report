@@ -29,7 +29,7 @@
 | `uv sync --locked` | 成功 |
 | `uv run ruff format --check .` | 成功 |
 | `uv run ruff check .` | 成功 |
-| `uv run pytest` | 392件成功、失敗0（Phase 01の258件を含む。独立レビュー指摘の修正後） |
+| `uv run pytest` | 397件成功、失敗0（Phase 01の258件を含む。独立レビュー・PRレビュー指摘の修正後） |
 | `git diff --check` | 問題なし |
 
 MongoDBは固定データのテストダブル（`tests/support/fake_chain.py`）、REST・Nodewatchは `httpx.MockTransport` で試験した。実機・本番環境には接続していない。
@@ -68,6 +68,15 @@ MongoDBは固定データのテストダブル（`tests/support/fake_chain.py`�
 | [P2] Receipt Sourceがブロック起点(0,0)以外でも、`receipt_mismatch` を付けるだけで報酬合計に含め、complete・verifiedになり得る | Source不一致の報酬Receiptを使えないものとして扱い（`unusable`）、記録・合計から除外して報酬の総額・配分・R=F+I照合を未確認（None）にする | `test_reward_receipt_outside_block_source_is_unverified`（Inflationを取引起点のStatementへ移し、合計が一致しても未確認になること。修正を外すと失敗することを確認済み） |
 | [P2] Statementの不正文書・重複文書がCoverageの `valid_count` に含まれ、`invalid_count` が過少になる | `BlockStatements.valid_document_count` を追加した。Source・Receipt・解決エントリーが正しく、フィールド不正がなく、重複でない文書だけを数える（重複は最初の1件だけ有効）。Coverageの `valid_count` はこの値から作る | `test_invalid_statement_documents_are_not_valid_count`、`test_valid_document_count_excludes_duplicates_and_invalid` |
 | [P2] チェーン観測のIssueに、chain_info・最新ブロック・node_healthの取得失敗と、ヘルス応答のフィールド不正が反映されない | `build_chain_observation` が、各取得失敗（`SourceError`）、最新ブロックの高さ不一致、ヘルス応答のフィールド不正、H/Fを固定できなかった理由（`boundary_issue`）を観測のIssueに追加する。値がNoneのときは、その理由が観測に残る | `test_observation_keeps_reasons_for_failed_reads`、`test_observation_keeps_reasons_for_latest_block_and_health_fields`、`test_observation_keeps_boundary_reason` |
+
+## PRレビュー指摘への対応（2026-12-16）
+
+PR #3の自動レビュー（Codex、`aedf982` 対象）の未対応指摘2件に対応した。
+
+| 指摘 | 対応 | 試験 |
+| --- | --- | --- |
+| [P2] 同じ高さ・未解決値のResolution Statementが重複し解決値が食い違う場合、2件目を捨てて1件目の値で `resolved` になり、文書順に依存した解決値でTransfer・操作レコードを作る | 重複文書の解決エントリーが1件目と一致しない（または一方が読めない）場合、`ResolutionStatement.conflicting` を立て、解決を `ambiguous`（`resolution_ambiguous`）とする。文書順に依存しない。内容が同じ重複は根拠が矛盾しないため解決するが、Statementは従来どおり `duplicate_record` で不完全とする | `test_conflicting_duplicate_resolution_is_ambiguous`（両方の文書順、読めない重複、同一内容の重複） |
+| [P2] Receiptの `type` が欠損・不正な場合、対象外種別と同じく読み飛ばし、Inflationが読めなくてもI=0として報酬合計を確定し、Harvest_Fee=FならR=F+Iを照合済みにする | 種別が読めないReceiptは報酬Receiptか判定できないものとして `receipt_mismatch` を付け、報酬の総額・配分・R=F+I照合を未確認（None）にする | `test_unreadable_receipt_type_leaves_rewards_unverified`（欠損・型不正・範囲外。修正を外すと失敗することを確認済み） |
 
 ## 未解決事項
 
