@@ -1,8 +1,8 @@
 # Symbol Network Report — 基本設計
 
-- 状態: 確定・凍結（2026-12-02ユーザー承認）
+- 状態: 既存基本設計は確定・凍結（2026-12-02ユーザー承認）。Voting追補（§10）は2026-12-16の改訂案・取得経路確認待ち・未凍結
 - 付属文書: [統計指標設計](metrics-design.md)、[参照契約設計](reference-contract.md)。矛盾する場合は本書を優先する。
-- 更新日: 2026-12-02
+- 更新日: 2026-12-16（Voting追補案）
 - 要件確定日: 2026-12-01
 - 開始日: 2026-12-01
 
@@ -326,3 +326,68 @@ STEP 1〜4と凍結前レビューの決定1〜8はユーザー承認済み。�
 - [旧実装・試験資料の凍結記録](../../archive/README.md)
 
 旧資料は機能設計の参考に限定し、旧工程の試験・検証は再開しない。
+
+## 10. Voting・Finalization健全性（M13）基本設計追補案
+
+- 状態: 2026-12-16、要件VOT-01〜08・AC-09〜11に対する基本設計着手。取得可能性の条件が未解決のため未確定・未凍結。既存M01〜12の凍結内容は維持する。以下は承認・確認後に適用する案である。
+- 構成: 既存のPython有限バッチ・SQLite・読み取りCLIを利用し、M05/M11と連携する独立したM13を追加する。公開API・常駐監視・独自コンセンサス・秘密鍵へのアクセスは追加しない。
+
+### 10.1 プロトコル上の根拠と取得可能性
+
+調査はSymbol公式リポジトリのdevブランチの以下のソース（取得時のblob SHAを記録）に基づく。稼働ノードの版・設定に対応することはまだ確認していない。仕様の根拠と運用環境での取得可能性は別に判定する。
+
+| 根拠 | 確認した内容 |
+| --- | --- |
+| [FinalizationContextFactory.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/extensions/finalization/src/FinalizationContextFactory.cpp) (7eefa87) / [VotingSet.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/src/catapult/model/VotingSet.cpp) (b453102) | 投票セットの参照高は対象Epoch Eの前Epochの終了高。E>=2の場合はCalculateVotingSetEndHeight(E−1, grouping)を使用する。初期Epoch等の特殊条件は版別に確認する。 |
+| [FinalizationContext.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/extensions/finalization/src/model/FinalizationContext.cpp) (41a8718) / [HighValueAccounts.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/src/catapult/cache_core/HighValueAccounts.cpp) (6b39129) | 高額アカウントの高さ別履歴により参照高の残高とVoting Keyを取得し、対象Epochの有効鍵・除外条件を適用する。履歴には残高閾値・鍵登録の条件が反映される。現在の残高や鍵一覧だけでは再現できない。 |
+| [RoundMessageAggregator.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/extensions/finalization/src/chain/RoundMessageAggregator.cpp) (6920b1e) / [RoundContext.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/extensions/finalization/src/chain/RoundContext.cpp) (127d66c) | 当該版の必要重みは整数除算 W×Threshold/Size（切り捨て）、比較は >=。Prevote・Precommitの双方を同じ候補に対して判定する。適用版が異なる場合は再照合する。 |
+| [FinalizationConfiguration.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/extensions/finalization/src/FinalizationConfiguration.cpp) (764cf3c) / [config-finalization.properties](https://github.com/symbol/symbol/blob/dev/client/catapult/resources/config-finalization.properties) (1479574) | Size、Threshold、除外条件等はfinalization設定に存在する。既定値を実ネットワークの適用値として固定しない。 |
+| [accountRoutes.js](https://github.com/symbol/symbol/blob/dev/client/rest/src/routes/accountRoutes.js) (57a433e) / [CatapultDb.js](https://github.com/symbol/symbol/blob/dev/client/rest/src/db/CatapultDb.js) (da62b93) | RESTのアカウント一覧・個別・一括取得は現在のMongoDBアカウント状態が基礎。任意高の投票資格履歴を取得する契約は確認できない。 |
+| [finalizationRoutes.js](https://github.com/symbol/symbol/blob/dev/client/rest/src/routes/finalizationRoutes.js) (e2bb148) / [finalizationProofCodec.js](https://github.com/symbol/symbol/blob/dev/client/rest/src/sockets/finalizationProofCodec.js) (fafa0d2) | Epoch/height別ProofのREST取得経路と、Epoch/Point、高・hash、段階、hash列、root/bottom公開鍵・署名の構造を確認。API成功は独自署名検証ではない。 |
+| [FileProofStorage.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/extensions/finalization/src/io/FileProofStorage.cpp) (264c141) | Epoch単位のProof保存・取得が存在する。全PointのProofが後から得られる保証はない。 |
+| [AccountStateCacheSubCachePlugin.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/src/catapult/cache_core/AccountStateCacheSubCachePlugin.cpp) (4f5a8a9) / [AccountHistory.h](https://github.com/symbol/symbol/blob/dev/client/catapult/src/catapult/state/AccountHistory.h) (c41920e) | ノードのキャッシュ保存処理に高さ別残高・VRF鍵・Voting Key履歴のシリアライズが存在する。履歴はpruneされ得る。保存物から必要な公開情報を抽出する経路は候補であり、既存環境の取得可否・更新間隔・整合性は未確認。 |
+
+#### 取得経路の対応表（Mainnet・Testnet共通候補、各世代で個別確認）
+
+| 必要データ | 候補経路 | 資料上の確認 | 運用環境で残る確認・欠損 |
+| --- | --- | --- | --- |
+| 現在登録鍵・アカウント | MongoDBの索引付き対象検索、RESTの個別/一括/ページング | 現在状態の取得経路あり | 母集団の網羅性、索引、ページ間の変動と対象高の結び付け。全件走査を強制しない。未確認範囲を明示 |
+| 鍵登録・解除・変更 | 既存のブロック/通常・Embedded取引差分 | VotingKeyLinkはオンチェーン操作 | 実装版のフィールド・処理位置・確定境界、開始前の初期状態の不足。履歴不足を現在値で補わない |
+| ノード対応・到達性 | Nodewatch、既存M11、確認できた公開鍵リンク | 既存観測経路あり | 網羅性・鮮度・対応。消失や接続失敗は不明 |
+| Proof | 設定済みSymbol RESTのepoch/height | 公式ルート・codec確認済み | 対象ノードでの最新・完了Epochの取得と保持範囲、サイズ・失敗時の扱い。取得不能・未収録を分離 |
+| 対象Epochと参照高 | M05、適用network設定、ブロック高・hash | 参照高計算の実装確認済み | 現在進行中のラウンドと高さから計算したEpoch、最新確定ProofのEpochを区別。対象の識別・適用版確認 |
+| Epoch別の正確な個別重み・資格・有効鍵、W | 高額アカウント履歴の整合した保存物/公開情報の抽出を第一候補 | ノード内部の履歴・保存処理を確認 | **未解決の必須正常系**。実ノードの保存形態、取得可能な高、prune、更新遅延、読み取り権限、整合したコピーの可否を限定確認。取得不能なら代替または要件変更を承認に付す |
+| 総投票残高・資格数 | Importance BlockのtotalVotingBalance/votingEligibleAccountsCount | ブロックの公開フィールド | 適用Epoch、算出規則、例外・版の一致が確認できた場合だけ照合用またはWの根拠にする。ヘッダ値から個別重みを推定しない |
+| 閾値・設定・例外 | 管理者が提供する適用版のnetwork/finalization設定の公開項目 | 公式実装でSize/Threshold等を確認 | RESTだけで必要な設定を取得できるとは仮定しない。適用高/Epoch・設定根拠・変更履歴を確認 |
+
+取得可能性ゲート: 上表の必須正常系について各対象ネットワークの設定・版・元データを限定確認し、根拠と確認した範囲を本書に追記するまでは基本設計を凍結しない。実ノードへの書込み・停止・設定変更・無制限走査は行わない。取得可能性が成立しない場合は、代替経路か保証範囲の変更をユーザーに提示する。資料の存在だけで実現可能と判定しない。
+
+### 10.2 データ取得方式の選択（承認前）
+
+- A案: MongoDB/RESTの現在情報・Proofのみ。鍵期限と収録観測は可能だが、正確なEpoch別個別重みを保証できずVOT-05/AC-11の正常系を満たす根拠がないため単独採用しない。
+- B案: オンチェーン状態の独立再構成。信頼できる起点と全残高変動（取引、Receipt、手数料、インフレ、没収・例外等）の再現が必要で、既存Reportの限定明細と単純な送金集計では不十分。現時点では追加負担が大きく採用しない。
+- C案（推奨・保留）: 既存MongoDB/REST/Nodewatchに、ノードが保持する高額アカウント履歴から必要な公開データのみを取得する読取り経路を加える。運用者の整合したコピー・許可済みエクスポートを候補とし、稼働中RocksDBを直接開いたり書き込んだりしない。版・参照高・チェーンhash・取得時点・欠損範囲を根拠として保存する。ノード内部保存物は秘密鍵を含むディレクトリ全体のコピーを要求しない。既存方針への取得元追加はユーザー承認対象。実環境で自動・定期取得できることを確認できない限り採用確定しない。
+
+### 10.3 収集・評価・保存（C案採用時の設計案）
+
+- 初回有効化時刻/高/Epochを固定して台帳を初期化する。初回失敗を欠損として残す。過去鍵・ノード対応の記録は維持し、現在登録と対象Epochの有効鍵を別の状態として扱う。
+- 既存30分バッチでチェーン状態、Proofの最新識別（Epoch/Point/high/hash）、評価を更新する。新しいProofまたは欠損時のみ取得。Epoch完了を検知したら完了EpochのProofを再取得して保存し、未観測Pointは補わない。同一Epochの途中Proofが置き換わっても取得済み改訂を残す。
+- 鍵Link/Unlinkは既存差分収集（暫定/確定の区別）に組み込む。現在アカウント情報の照合は初期24時間、期限計算は観測ごとに行う案。参照高の資格・重み履歴は初回およびEpoch進行時を優先し、履歴がpruneされる前に取得する。更新間隔と取得予算の初期値は取得経路の確認後に確定する。
+- 投票権重みは最小単位の整数。対象Epochの適用ルール・参照高・鍵の選択・除外を評価してW/Tを求める。元実装の整数計算・境界と同じ結果になることを版別に確認し、不明/矛盾/重複は数値判定不能。Importance Blockは同じ母集団と対応すると確認した場合だけ照合する。
+- 収録観測、当時の鍵対応、署名検証は独立管理。root側公開鍵を対象Epochの有効Voting Keyと照合する案はメッセージ検証コード・版との対応を詳細設計に引き継ぐ。署名検証は初期必須外。段階・投票対象の混算禁止。
+- 現在の既定評価は証拠に基づく分類のみで、投票能力の直接根拠がないものはUとする。別に「直近の収録・鍵対応確認済みアカウントが再び投票可能と仮定」等の明示的シナリオを提供できる。過去証明の重みを直接移さず、対象Epochの重みと有効鍵で再評価する。仮定の有効期間・根拠・欠損を示す。到達不能のみでNにしない。期限切れ試算は更新なし/残高等据置の仮定と対象Epochの母集団変化を考慮し、W/Tを設定できない場合は鍵期限のみ提供する。
+- 保存はSQLiteに、アカウント台帳、鍵状態・操作履歴、ノード対応・観測、Epoch別資格/重みスナップショット、設定版、Proofと収録明細、評価/改訂、取得範囲と欠損・根拠を論理的に分離する。Proofの原取得データまたは損失のない正規化根拠とdigestを保持。ネットワーク・世代・参照高/ハッシュ・Epoch/Point・観測時刻・定義版を付与。採用・進捗・改訂を原子的に更新し、再実行で二重計上しない。
+- 履歴は無期限、既存の取引明細120日保持とは別。容量不足時は既存§6.2/7.1/7.2に従い自動削除せず停止・参照・管理復旧。M13固有の取得失敗は既存統計への依存がない限り波及させない。既存の世代/確定不一致停止規則を維持。
+- CLIは保存済みデータの読み取りのみ。M13の指標定義と参照契約は付属文書の追補案に従う。外部から任意のノード接続・再取得・設定変更・自由なシナリオコードを実行しない。
+
+### 10.4 整合性・凍結条件
+
+| 要件 | 対応 |
+| --- | --- |
+| VOT-01〜03 / AC-09 | 台帳・鍵期限・永続履歴・容量停止復旧 |
+| VOT-04 / AC-10 | Proofの取得・証拠水準・対応付け・欠損 |
+| VOT-05〜07 / AC-11 | 適用参照高・重み・閾値・上下限・期限シナリオ |
+| VOT-08 | M13と読み取り参照契約、品質・根拠・改訂 |
+
+- 残る取得可能性確認: Mainnet/Testnetの利用可能なデータ元、現行版・設定、Proofの取得・保持、履歴保存物の利用可否、対象高への対応、取得頻度と整合性、現在アカウントの網羅性・索引。確認結果によって取得方式の承認を得る。
+- 本追補は設計案であり、上表の未解決を正常系達成とみなさない。要件§6.1.2に従い、取得経路と承認が揃うまで凍結・詳細設計改訂・実装着手を行わない。既存設計・既存実装の完了判定は変更しない。
