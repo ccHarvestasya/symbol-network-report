@@ -452,7 +452,7 @@ STEP 1〜4と凍結前レビューの決定1〜8はユーザー承認済み。�
 | Mosaic/Namespace expiry | 調査したexpiry通知はアーティファクトIDを記録 | 0x414D/0x414E/0x424Eは残高増減とみなさない。他の処理の有無は要確認 | [ObserverUtils](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/observers/ObserverUtils.h) / [MosaicPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/mosaic/src/plugins/MosaicPlugin.cpp) |
 
 - 次の調査では、全有効プラグインとコア処理の登録Observer・NotificationPublisher、およびBalances.credit/debit等の直接・間接呼出しを逆引きし、上記以外の残高変更・キャッシュ置換・初期状態・フォーク固有処理の有無を確認する。Nemesisは通常ブロックと区別し、ハードフォークの適用高・設定・特殊処理（資産再発行・回収等を含む）を世代・版別に調べる。リストにない処理を残高変動なしと推定しない。
-- 最初のM13実装は投票重みに必要なharvesting mosaicを対象とする案。汎用コアはmosaic IDを入力とするが、任意モザイクの完全復元を初期実装の保証とせず、対応操作・版・期間を明示する。
+- 最初のM13実装はC案の承認に従い、投票重みに必要なharvesting mosaicを対象とする。汎用コアはmosaic IDを入力とするが、任意モザイクの完全復元を初期実装の保証とせず、対応操作・版・期間を明示する。
 - Receiptの取得契約は既存M04のprojectionでは不足する。BalanceTransferReceiptのsenderAddress/recipientAddress等を追加候補とし、全Statement件数・source・対応版・Aliasを照合する。Receiptを正規化の主根拠にする場合もTxとの対応や重複を検査する。既存凍結取得設計は本調査では変更しない。
 - 起点の整合性・対象区間の欠損なし・全変動の網羅性が確認できなければ復元値を確定しない。必要な実データ経路は§10.1/10.5の設計凍結条件として残す。
 
@@ -486,4 +486,4 @@ STEP 1〜4と凍結前レビューの決定1〜8はユーザー承認済み。�
 
 - 同一リポジトリ内でパッケージ自身のビルド設定、要件・設計・イベントカタログ、ソース、テスト、版・変更記録を分離して管理する。Python採用時はパッケージ独自の pyproject.toml を持ち、Reportから一方向の依存とする。Report内部モジュールの逆依存や相対パスによる内部実装の直接参照を禁止し、公開API経由で利用する。配布版の固定に加え、同一リポジトリの開発時は検証対象のコミットとパッケージ版を組み合わせて識別する。ディレクトリ名・ビルドツール・依存導入方式はパッケージの要件・設計で確定する。外部パッケージとはReport本体から独立した依存単位を指し、別Gitリポジトリや公開済み配布物を意味しない。
 
-- 独立パッケージの要件定義の正本は [残高復元パッケージ要件定義](../../packages/symbol-balance-reconstruction/docs/requirements.md) とする。v0.1は策定案であり、初期保証範囲・順逆算等の提案はレビュー・ユーザー承認待ち。Reportの要件・基本設計と独立して確定する。
+- 独立パッケージの要件定義の正本は [残高復元パッケージ要件定義](../../packages/symbol-balance-reconstruction/docs/requirements.md) とする。v0.2ではC案（汎用設計・段階的対応、初期harvesting mosaic優先、順逆算）のユーザー承認を反映済み。要件書全体のレビュー・凍結は未完了。Reportの要件・基本設計と独立して確定する。
