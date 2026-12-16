@@ -429,3 +429,29 @@ STEP 1〜4と凍結前レビューの決定1〜8はユーザー承認済み。�
 #### 10.5.4 確定前の確認
 
 現行の詳細設計01 §5は主に送金・報酬等の集計用であり、全残高変動の復元契約ではない。対応版の残高変更処理とReceipt/取引の公開情報を照合し、整合起点の取得方法、対象アカウント網羅性、欠損検出、取得予算を確定前に確認する。正常系が成立する経路を確認できなければ設計は未凍結のまま代替方式を検討する。外部パッケージの新設、実装、実機操作は本改訂では行わない。
+
+### 10.6 残高変動イベントの調査記録（第1次・2026-12-16）
+
+既存取得詳細設計で参照するCatapult `client/catapult/v1.0.3.11` の公式ソースを対象に、残高更新Observer、通知発行Pluginおよび[Receipt仕様](https://docs.symbol.dev/concepts/receipt.html)を照合した。以下は確認した処理の一覧であり、全コードの網羅性監査、Mainnet/Testnetの全適用版の照合、実データ検証を終えたものではない。
+
+| イベント | アカウント残高の変動 | 取得・正規化の候補 | ソース根拠 |
+| --- | --- | --- | --- |
+| 通常・Embedded Transfer | 送信元−・宛先＋ | Transaction、実行位置のAlias解決 | [BalanceTransferObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/coresystem/src/observers/BalanceTransferObserver.cpp) |
+| 実支払手数料 | トップレベル署名者− | serialized size×block fee multiplier、適用版の例外を照合 | [NotificationPublisher](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/NotificationPublisher.cpp) / [BalanceDebitObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/coresystem/src/observers/BalanceDebitObserver.cpp) |
+| Harvest Fee | Receiptの実入金先＋ | 0x2143 BalanceChangeReceipt。remote forwarding後の宛先を採用 | [HarvestFeeObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/coresystem/src/observers/HarvestFeeObserver.cpp) |
+| Inflation | 供給増。アカウント入金はHarvest Feeに含まれる | 0x5143は供給・配分照合用。残高へ別加算禁止 | [MosaicSupplyInflationObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/mosaic/src/observers/MosaicSupplyInflationObserver.cpp) |
+| Hash Lock作成 | 所有者− | 0x3148またはTxの拘束額。両方を加算しない | [HashLockTransactionPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_hash/src/plugins/HashLockTransactionPlugin.cpp) / [HashLockObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_hash/src/observers/HashLockObserver.cpp) |
+| Hash Lock完了 | 所有者＋ | 0x2248。Aggregate Bonded完了時 | [CompletedAggregateObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_hash/src/observers/CompletedAggregateObserver.cpp) |
+| Hash Lock失効 | ハーベスター側の実入金先＋ | 0x2348。所有者への返却としない | [ExpiredHashLockInfoObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_hash/src/observers/ExpiredHashLockInfoObserver.cpp) |
+| Secret Lock作成 | 所有者− | 0x3152またはTxの拘束額。重複禁止 | [SecretLockTransactionPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_secret/src/plugins/SecretLockTransactionPlugin.cpp) / [SecretLockObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_secret/src/observers/SecretLockObserver.cpp) |
+| Secret Lock完了 | 指定受取人＋ | 0x2252。Proof提出者と区別 | [ProofObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_secret/src/observers/ProofObserver.cpp) |
+| Secret Lock失効 | 所有者＋ | 0x2352。特定高のskip/force条件あり | [ExpiredSecretLockInfoObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_secret/src/observers/ExpiredSecretLockInfoObserver.cpp) |
+| Mosaic/Namespaceレンタル料 | 支払者−・徴収先＋ | 0x124D/0x134E BalanceTransferReceiptの動的倍率適用後のamount。Txからの再計上禁止 | [RentalFeeObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/observers/RentalFeeObserver.h) / [MosaicDefinitionTransactionPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/mosaic/src/plugins/MosaicDefinitionTransactionPlugin.cpp) / [NamespaceRegistrationTransactionPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/namespace/src/plugins/NamespaceRegistrationTransactionPlugin.cpp) |
+| Mosaic Supply Change | 所有者± | Txのaction・delta・解決済みmosaicId | [MosaicSupplyChangeObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/mosaic/src/observers/MosaicSupplyChangeObserver.cpp) |
+| Mosaic Supply Revocation | 回収対象−・署名者＋ | TxのsourceAddress・署名者・mosaicId・amount。供給量減少と同一視しない | [MosaicSupplyRevocationTransactionPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/mosaic/src/plugins/MosaicSupplyRevocationTransactionPlugin.cpp) |
+| Mosaic/Namespace expiry | 調査したexpiry通知はアーティファクトIDを記録 | 0x414D/0x414E/0x424Eは残高増減とみなさない。他の処理の有無は要確認 | [ObserverUtils](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/observers/ObserverUtils.h) / [MosaicPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/mosaic/src/plugins/MosaicPlugin.cpp) |
+
+- 次の調査では、全有効プラグインとコア処理の登録Observer・NotificationPublisher、およびBalances.credit/debit等の直接・間接呼出しを逆引きし、上記以外の残高変更・キャッシュ置換・初期状態・フォーク固有処理の有無を確認する。Nemesisは通常ブロックと区別し、ハードフォークの適用高・設定・特殊処理（資産再発行・回収等を含む）を世代・版別に調べる。リストにない処理を残高変動なしと推定しない。
+- 最初のM13実装は投票重みに必要なharvesting mosaicを対象とする案。汎用コアはmosaic IDを入力とするが、任意モザイクの完全復元を初期実装の保証とせず、対応操作・版・期間を明示する。
+- Receiptの取得契約は既存M04のprojectionでは不足する。BalanceTransferReceiptのsenderAddress/recipientAddress等を追加候補とし、全Statement件数・source・対応版・Aliasを照合する。Receiptを正規化の主根拠にする場合もTxとの対応や重複を検査する。既存凍結取得設計は本調査では変更しない。
+- 起点の整合性・対象区間の欠損なし・全変動の網羅性が確認できなければ復元値を確定しない。必要な実データ経路は§10.1/10.5の設計凍結条件として残す。
