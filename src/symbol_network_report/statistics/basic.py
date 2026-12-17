@@ -11,11 +11,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from fractions import Fraction
 
-from ..acquisition.blocks import (
-    BLOCK_IMPORTANCE,
-    BLOCK_NEMESIS,
-    BLOCK_NORMAL,
-)
+from ..acquisition.blocks import BLOCK_NEMESIS
 from ..core.quality import Completeness, Finality
 
 CAPACITY_VALID = "valid"
@@ -55,6 +51,8 @@ class BlockFact:
     capacity_status: str
     capacity_used: int | None
     capacity_limit: int | None
+    conflicts: frozenset[str] = frozenset()
+    """採用値と矛盾する取得結果を確認した項目（訂正待ち）。値は採用済みのもの。"""
 
     def __post_init__(self) -> None:
         if self.capacity_status not in CAPACITY_STATES:
@@ -138,6 +136,9 @@ def _height_range(blocks: Iterable[BlockFact]) -> tuple[int, int] | None:
     return (min(heights), max(heights)) if heights else None
 
 
+_BOUNDARY_FIELDS = frozenset({"timestamp_ms", "previous_block_hash"})
+
+
 def window_quality(window: WindowInput) -> WindowQuality:
     """時刻境界の前後の隣接高・時刻・ハッシュ連結から窓の完全性を決める（取得設計4.5と同じ規則）。
 
@@ -190,9 +191,14 @@ def window_quality(window: WindowInput) -> WindowQuality:
             codes.append("block_link_mismatch")
     if window.span_unassigned:
         codes.append("time_unassigned")
+    if any(
+        block is not None and block.conflicts & _BOUNDARY_FIELDS
+        for block in (previous, *blocks, following)
+    ):
+        codes.append("adopted_value_conflict")
     unique = tuple(dict.fromkeys(codes))
     found = set(unique)
-    if found & {"block_link_mismatch", "timestamp_order_mismatch"}:
+    if found & {"block_link_mismatch", "timestamp_order_mismatch", "adopted_value_conflict"}:
         completeness = Completeness.MISMATCH
     elif found & {"block_missing", "time_unassigned"}:
         completeness = Completeness.GAP
@@ -263,6 +269,11 @@ def _add_bins(a: Mapping[str, int], b: Mapping[str, int]) -> dict[str, int]:
     return {key: count for key, count in sorted(result.items()) if count}
 
 
+def count_conflicts(blocks: Iterable[BlockFact]) -> dict[str, int]:
+    """採用値との矛盾がある項目ごとのブロック数（依存する指標だけを不一致にするため）。"""
+    return dict(sorted(Counter(name for block in blocks for name in block.conflicts).items()))
+
+
 def _first(a: BlockRef | None, b: BlockRef | None) -> BlockRef | None:
     if a is None:
         return b
@@ -305,6 +316,7 @@ class BlockWindow:
     last: BlockRef | None = None
     by_type: Mapping[str, int] = field(default_factory=dict)
     intervals: Mapping[str, int] = field(default_factory=dict)
+    conflicts: Mapping[str, int] = field(default_factory=dict)
 
     def merge(self, other: BlockWindow) -> BlockWindow:
         return BlockWindow(
@@ -327,6 +339,7 @@ class BlockWindow:
             last=_last(self.last, other.last),
             by_type=_add_bins(self.by_type, other.by_type),
             intervals=_add_bins(self.intervals, other.intervals),
+            conflicts=_add_bins(self.conflicts, other.conflicts),
         )
 
 
@@ -400,6 +413,7 @@ def accumulate_blocks(window: WindowInput) -> BlockWindow:
         last=_ref(window.blocks[-1]) if window.blocks else None,
         by_type=dict(sorted(by_type.items())),
         intervals=dict(sorted(intervals.items(), key=lambda item: int(item[0]))),
+        conflicts=count_conflicts(window.blocks),
     )
 
 
@@ -417,6 +431,7 @@ class DifficultyWindow:
     maximum: int | None = None
     last_height: int | None = None
     last_value: int | None = None
+    conflicts: Mapping[str, int] = field(default_factory=dict)
 
     def merge(self, other: DifficultyWindow) -> DifficultyWindow:
         later = other if (other.last_height or 0) >= (self.last_height or 0) else self
@@ -432,6 +447,7 @@ class DifficultyWindow:
             maximum=_max(self.maximum, other.maximum),
             last_height=later.last_height,
             last_value=later.last_value,
+            conflicts=_add_bins(self.conflicts, other.conflicts),
         )
 
 
@@ -446,6 +462,7 @@ def accumulate_difficulty(window: WindowInput) -> DifficultyWindow:
         maximum=max(values, default=None),
         last_height=None if last is None else last.height,
         last_value=None if last is None else last.difficulty,
+        conflicts=count_conflicts(window.blocks),
     )
 
 
@@ -454,11 +471,17 @@ def accumulate_difficulty(window: WindowInput) -> DifficultyWindow:
 
 @dataclass(frozen=True, slots=True)
 class TransactionWindow:
-    """M03の中間値。件数はブロックメタデータ、種別別は保存済み明細（明細ブロック数を併記）。"""
+    """M03の中間値。件数はブロックメタデータ、種別別は保存済み明細（明細ブロック数を併記）。
+
+    件数の母数は、値を使える `counts_valid_count`、うち取引と照合できた `counts_verified_count`、
+    照合で矛盾した `counts_mismatch_count` に分ける（残りは件数フィールドの欠損）。容量の対象
+    `capacity_eligible_count` は適用外（Nemesis）以外のすべてで、種別不明のブロックを含む。
+    """
 
     block_count: int = 0
     counts_valid_count: int = 0
     counts_verified_count: int = 0
+    counts_mismatch_count: int = 0
     top_level_total: int = 0
     total_total: int = 0
     detail_block_count: int = 0
@@ -475,6 +498,7 @@ class TransactionWindow:
     capacity_max_ratio: Fraction | None = None
     capacity_max_height: int | None = None
     by_type: Mapping[str, int] = field(default_factory=dict)
+    conflicts: Mapping[str, int] = field(default_factory=dict)
 
     def merge(self, other: TransactionWindow) -> TransactionWindow:
         low = _pick_ratio(
@@ -491,6 +515,7 @@ class TransactionWindow:
             block_count=self.block_count + other.block_count,
             counts_valid_count=self.counts_valid_count + other.counts_valid_count,
             counts_verified_count=self.counts_verified_count + other.counts_verified_count,
+            counts_mismatch_count=self.counts_mismatch_count + other.counts_mismatch_count,
             top_level_total=self.top_level_total + other.top_level_total,
             total_total=self.total_total + other.total_total,
             detail_block_count=self.detail_block_count + other.detail_block_count,
@@ -509,6 +534,7 @@ class TransactionWindow:
             capacity_max_ratio=high[0],
             capacity_max_height=high[1],
             by_type=_add_bins(self.by_type, other.by_type),
+            conflicts=_add_bins(self.conflicts, other.conflicts),
         )
 
 
@@ -539,7 +565,7 @@ def transaction_counts_known(block: BlockFact) -> bool:
 
 def accumulate_transactions(window: WindowInput) -> TransactionWindow:
     by_type: Counter[str] = Counter()
-    counts_valid = verified = top_total = total_total = detail = 0
+    counts_valid = verified = counts_mismatch = top_total = total_total = detail = 0
     eligible = valid = unverified = mismatch = not_applicable = full = 0
     used_total = limit_total = 0
     low: tuple[Fraction | None, int | None] = (None, None)
@@ -551,11 +577,13 @@ def accumulate_transactions(window: WindowInput) -> TransactionWindow:
             total_total += block.total_transaction_count  # type: ignore[operator]
         if block.tx_counts_verified is True:
             verified += 1
+        elif block.tx_counts_verified is False:
+            counts_mismatch += 1
         if block.tx_stored:
             detail += 1
             for tx in window.transactions.get(block.height, ()):
                 by_type[f"{tx.placement}:{type_key(tx.transaction_type)}"] += 1
-        if block.block_type in (BLOCK_NORMAL, BLOCK_IMPORTANCE):
+        if block.capacity_status != CAPACITY_NOT_APPLICABLE:
             eligible += 1
         if block.capacity_status == CAPACITY_VALID:
             assert block.capacity_used is not None and block.capacity_limit is not None
@@ -577,6 +605,7 @@ def accumulate_transactions(window: WindowInput) -> TransactionWindow:
         block_count=len(window.blocks),
         counts_valid_count=counts_valid,
         counts_verified_count=verified,
+        counts_mismatch_count=counts_mismatch,
         top_level_total=top_total,
         total_total=total_total,
         detail_block_count=detail,
@@ -593,6 +622,7 @@ def accumulate_transactions(window: WindowInput) -> TransactionWindow:
         capacity_max_ratio=high[0],
         capacity_max_height=high[1],
         by_type=dict(sorted(by_type.items())),
+        conflicts=count_conflicts(window.blocks),
     )
 
 
@@ -624,6 +654,7 @@ class FeeWindow:
     multipliers_all: Mapping[str, int] = field(default_factory=dict)
     multipliers_nonempty: Mapping[str, int] = field(default_factory=dict)
     paid_count_by_type: Mapping[str, int] = field(default_factory=dict)
+    conflicts: Mapping[str, int] = field(default_factory=dict)
 
     def merge(self, other: FeeWindow) -> FeeWindow:
         return FeeWindow(
@@ -645,6 +676,7 @@ class FeeWindow:
             multipliers_all=_add_bins(self.multipliers_all, other.multipliers_all),
             multipliers_nonempty=_add_bins(self.multipliers_nonempty, other.multipliers_nonempty),
             paid_count_by_type=_add_bins(self.paid_count_by_type, other.paid_count_by_type),
+            conflicts=_add_bins(self.conflicts, other.conflicts),
         )
 
 
@@ -704,6 +736,7 @@ def accumulate_fees(window: WindowInput) -> FeeWindow:
             sorted(multipliers_nonempty.items(), key=lambda item: int(item[0]))
         ),
         paid_count_by_type=dict(sorted(paid_count_by_type.items())),
+        conflicts=count_conflicts(window.blocks),
     )
 
 

@@ -411,6 +411,7 @@ def test_accumulator_payload_roundtrip(part):
 
     blocks = chain(10, 14, 1_000)
     blocks[2] = replace(blocks[2], capacity_used=10)
+    blocks[3] = replace(blocks[3], conflicts=frozenset({"size", "total_fee"}))
     transactions = {10: (TxFact(10, TOP_LEVEL, 0x4154, 5), TxFact(10, EMBEDDED, None, None))}
     result = accumulate_window(window(blocks, previous=block(9, 0), transactions=transactions))
     accumulator = {
@@ -420,6 +421,7 @@ def test_accumulator_payload_roundtrip(part):
         "fees": "fee.base",
     }[part]
     original = getattr(result, part)
+    assert original.merge(original).conflicts == {"size": 2, "total_fee": 2}
     payload, bins = encode_accumulator(original)
     stored = load_json(canonical_json(payload).decode())  # DBと同じ正準JSONを通す
     assert decode_accumulator(accumulator, stored, bins) == original

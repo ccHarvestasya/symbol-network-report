@@ -1,0 +1,527 @@
+"""品質判定・矛盾の明示・部分取得・再取得の回帰試験（PR #4レビュー指摘1〜10）。
+
+取得元は模擬チェーン、保存先は一時ディレクトリの実SQLite。窓FIRSTは高1..44を含む完全な30分窓。
+"""
+
+import pytest
+from bson import Int64
+
+from support.fake_chain import EPOCH_ADJUSTMENT, FakeChain, h32
+from support.report_flow import prepare, settings_candidate, start
+from symbol_network_report.core.quality import Completeness, Finality
+from symbol_network_report.core.ranges import HeightRange
+from symbol_network_report.operations.aggregation import read_standard_metric
+from symbol_network_report.storage.chain import adopt_settings_range, save_settings_candidate
+from symbol_network_report.storage.progress import current_coverage, list_pending, load_cursor
+from symbol_network_report.storage.transaction import write_transaction
+
+FINALIZED, PROVISIONAL = Finality.FINALIZED, Finality.PROVISIONAL
+FIRST = EPOCH_ADJUSTMENT * 1000 // 1_800_000 * 1_800_000
+CONFLICT = "adopted_value_conflict"
+
+
+@pytest.fixture
+def chain():
+    return FakeChain(height=120, finalized=110)
+
+
+def begin(writer, chain, **kwargs):
+    return start(writer, chain, prepare(writer, chain, **kwargs))
+
+
+def metric(writer, flow, metric_id, finality=FINALIZED, start_ms=FIRST):
+    return read_standard_metric(writer, flow.generation_id, metric_id, finality, start_ms)
+
+
+def states(writer, flow, *metric_ids):
+    return {metric(writer, flow, metric_id).completeness for metric_id in metric_ids}
+
+
+def top_level(chain, height):
+    return next(
+        t
+        for t in chain.transactions
+        if int(t["meta"]["height"]) == height and "aggregateId" not in t["meta"]
+    )
+
+
+def coverage(writer, flow, data_kind, finality=FINALIZED):
+    return {
+        height: segment.completeness
+        for segment in current_coverage(writer, flow.generation_id, data_kind, finality)
+        for height in range(segment.start, segment.end + 1)
+    }
+
+
+def stored_details(writer, finality=FINALIZED):
+    """採用headの改訂に、取引明細が完全に保存されている高さと件数。"""
+    return {
+        row[0]: row[2]
+        for row in writer.execute(
+            "SELECT h.height, json_extract(r.evidence_json, '$.transactions.stored'), "
+            "(SELECT count(*) FROM transactions t WHERE t.block_revision_id = r.block_revision_id) "
+            "FROM block_heads h JOIN block_revisions r USING (block_revision_id) "
+            "WHERE h.finality = ?",
+            (finality.value,),
+        )
+        if row[1]
+    }
+
+
+def counts(writer):
+    return tuple(
+        writer.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        for table in ("block_revisions", "transactions", "aggregate_revisions")
+    )
+
+
+def reorganize(chain, first):
+    """高first以降のブロックhashを置き換える（内容は同じ）。"""
+    for height in range(first, chain.height + 1):
+        document = chain.blocks[height]
+        document["meta"]["hash"] = h32("reorganized", height)
+        document["block"]["previousBlockHash"] = chain.hash(height - 1)
+
+
+# ---- 指摘1〜4・10: 品質判定 ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("block_type", [None, 0x9999])
+def test_capacity_is_partial_when_block_type_is_unknown(writer, chain, block_type):
+    if block_type is None:
+        chain.blocks[10]["block"].pop("type")
+    else:
+        chain.blocks[10]["block"]["type"] = block_type
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    used = metric(writer, flow, "transaction.capacity_used")
+    assert used.completeness is Completeness.PARTIAL and "capacity_unverified" in used.codes
+    # Nemesisだけが適用外。判定できないブロックは対象に数える。
+    assert (used.population["eligible"], used.population["valid"]) == (43, 42)
+    assert used.population["not_applicable"] == 1
+    assert states(writer, flow, "block.count", "transaction.total_count") == {Completeness.COMPLETE}
+
+
+def test_paid_fee_is_unverified_without_block_fee(writer, chain):
+    chain.blocks[10]["meta"].pop("totalFee")
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    for metric_id in ("fee.transaction_paid_total", "fee.transaction_mean"):
+        paid = metric(writer, flow, metric_id)
+        assert paid.completeness is Completeness.UNVERIFIED and "fee_unverified" in paid.codes
+        assert paid.value is not None and paid.population["fee_unverified_blocks"] == 1
+    assert metric(writer, flow, "fee.total").completeness is Completeness.PARTIAL
+    assert states(writer, flow, "fee.multiplier_distribution_all") == {Completeness.COMPLETE}
+
+
+def test_transaction_count_is_unverified_when_rows_cannot_be_checked(writer, chain):
+    top_level(chain, 10)["meta"].pop("index")
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    for metric_id in (
+        "transaction.top_level_count",
+        "transaction.embedded_count",
+        "transaction.total_count",
+    ):
+        count = metric(writer, flow, metric_id)
+        assert count.completeness is Completeness.UNVERIFIED
+        assert count.codes == ("coverage_unverified",)
+        assert (count.population["valid"], count.population["verified"]) == (44, 43)
+    # 空判定はブロックメタデータ由来で、取引の取得不良だけでは無効にしない（統計設計3.2）。
+    assert states(writer, flow, "block.empty_count") == {Completeness.COMPLETE}
+
+
+def test_missing_inputs_are_null_not_zero(writer, chain):
+    for document in chain.blocks.values():
+        document["meta"].pop("totalFee")
+        document["block"].pop("size")
+        document["block"].pop("feeMultiplier")
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    for metric_id in (
+        "fee.total",
+        "block.size_total",
+        "fee.transaction_paid_total",
+        "fee.multiplier_distribution_all",
+        "fee.multiplier_distribution_nonempty",
+    ):
+        stored = metric(writer, flow, metric_id)
+        assert stored.value is None, metric_id
+        assert stored.completeness is not Completeness.COMPLETE and stored.codes
+        assert stored.population["blocks"] == 44 and stored.population["valid"] == 0
+
+
+def test_window_without_any_acquired_block_is_null(writer):
+    chain = FakeChain(height=200, finalized=190)
+    flow = begin(writer, chain)
+    for height in range(40, 125):
+        del chain.blocks[height]
+    chain.transactions[:] = [
+        t for t in chain.transactions if not 40 <= int(t["meta"]["height"]) < 125
+    ]
+    flow = start(writer, chain)
+    flow.adopt(HeightRange(1, 180), FINALIZED)
+    for metric_id in (
+        "block.count",
+        "block.empty_count",
+        "block.count_by_type",
+        "fee.total",
+        "transaction.top_level_count",
+        "transaction.capacity_used",
+    ):
+        stored = metric(writer, flow, metric_id, start_ms=FIRST + 1_800_000)
+        assert stored.value is None, metric_id
+        assert stored.completeness is Completeness.GAP and "block_missing" in stored.codes
+    # 一部でも取得できた窓は、有効部分の値を示す。
+    assert metric(writer, flow, "block.count").value == 39
+
+
+def test_count_reason_distinguishes_missing_field_from_mismatch(writer, chain):
+    chain.blocks[10]["meta"].pop("transactionsCount")
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    missing = metric(writer, flow, "transaction.top_level_count")
+    assert missing.completeness is Completeness.PARTIAL and missing.codes == ("field_missing",)
+
+
+def test_count_reason_for_real_mismatch(writer, chain):
+    chain.blocks[12]["meta"]["transactionsCount"] = 3  # 実際のトップレベル取引は2件
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    mismatch = metric(writer, flow, "transaction.top_level_count")
+    assert mismatch.completeness is Completeness.PARTIAL
+    assert mismatch.codes == ("transaction_count_mismatch",)
+
+
+# ---- 指摘5: 一時的な取得失敗と確定根拠の矛盾 -----------------------------------------------------
+
+
+def test_finalized_contradiction_is_reported_and_value_is_kept(writer, chain):
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    total = metric(writer, flow, "fee.total").value
+    paid = metric(writer, flow, "fee.transaction_paid_total").value
+    original = chain.blocks[10]["meta"]["totalFee"]
+
+    chain.blocks[10]["meta"]["totalFee"] = Int64(7)
+    adoption = start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert adoption.conflict_heights == (10,)
+    for metric_id, value in (("fee.total", total), ("fee.transaction_paid_total", paid)):
+        stored = metric(writer, flow, metric_id)
+        # 承認のない訂正はしない（値は維持）。ただし正常値とは示さない。
+        assert stored.value == value
+        assert stored.completeness is Completeness.MISMATCH and CONFLICT in stored.codes
+        assert not stored.pending
+    # 矛盾した項目に依存しない指標には波及させない。
+    assert states(
+        writer,
+        flow,
+        "block.count",
+        "block.size_total",
+        "difficulty.mean",
+        "transaction.total_count",
+        "transaction.capacity_used",
+        "fee.multiplier_distribution_all",
+    ) == {Completeness.COMPLETE}
+
+    # 同じ矛盾の再取得では改訂を増やさない。
+    before = counts(writer)
+    start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert counts(writer) == before
+    # 矛盾確認後の部分取得は、矛盾の記録を消さない。
+    chain.blocks[10]["meta"].pop("totalFee")
+    start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert metric(writer, flow, "fee.total").completeness is Completeness.MISMATCH
+    # 保存済みの値と完全に一致する再取得で、矛盾が解消する。
+    chain.blocks[10]["meta"]["totalFee"] = original
+    assert start(writer, chain).adopt(HeightRange(1, 60), FINALIZED).conflict_heights == ()
+    assert states(writer, flow, "fee.total", "fee.transaction_paid_total") == {
+        Completeness.COMPLETE
+    }
+    assert metric(writer, flow, "fee.total").value == total
+
+
+def test_finalized_temporary_failure_keeps_complete_values(writer, chain):
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    ids = ("fee.total", "fee.transaction_paid_total", "transaction.transfer_count")
+    before = [metric(writer, flow, metric_id) for metric_id in ids]
+    revisions = counts(writer)
+    chain.blocks[16]["meta"].pop("totalFee")
+    top_level(chain, 10)["meta"].pop("index")
+    # 読めない行のために親子・indexを照合できない場合も、矛盾ではなく照合不能。
+    top_level(chain, 12)["meta"].pop("index")
+    top_level(chain, 14)["transaction"].pop("size")
+    adoption = start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert adoption.conflict_heights == ()
+    assert [metric(writer, flow, metric_id) for metric_id in ids] == before
+    assert counts(writer) == revisions
+    assert set(coverage(writer, flow, "transactions").values()) == {"complete"}
+
+
+def test_finalized_transaction_set_contradiction(writer, chain):
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    details = stored_details(writer)
+    before = metric(writer, flow, "transaction.transfer_count").value
+    chain.transactions.remove(top_level(chain, 10))  # 件数照合が成立しない取引集合
+    adoption = start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert adoption.conflict_heights == (10,)
+    transfers = metric(writer, flow, "transaction.transfer_count")
+    assert transfers.value == before and transfers.completeness is Completeness.MISMATCH
+    assert states(writer, flow, "fee.total", "block.size_total") == {Completeness.COMPLETE}
+    assert stored_details(writer) == details  # 採用済み明細を失わない
+    marks = coverage(writer, flow, "transactions")
+    assert marks[10] == "mismatch" and marks[9] == marks[11] == "complete"
+
+
+def test_finalized_transaction_value_contradiction(writer, chain):
+    """件数が一致していても、保存済み取引と値が異なれば矛盾として示す。"""
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    before = metric(writer, flow, "transaction.count_by_type").value
+    top_level(chain, 10)["transaction"]["type"] = 0x4148
+    adoption = start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert adoption.conflict_heights == (10,)
+    by_type = metric(writer, flow, "transaction.count_by_type")
+    assert by_type.value == before and by_type.completeness is Completeness.MISMATCH
+    assert coverage(writer, flow, "transactions")[10] == "mismatch"
+
+
+def test_finalized_timestamp_contradiction_marks_windows(writer, chain):
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    chain.blocks[10]["block"]["timestamp"] = Int64(10 * 30_000 + 1)
+    start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    count = metric(writer, flow, "block.count")
+    assert count.value == 44 and count.completeness is Completeness.MISMATCH
+    assert CONFLICT in count.codes
+    period = metric(writer, flow, "block.interval_within_period_mean")
+    assert period.value is None and period.completeness is Completeness.MISMATCH
+
+
+def test_finalized_supplement_is_adopted(writer, chain):
+    original = chain.blocks[10]["meta"].pop("totalFee")
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    chain.blocks[10]["meta"]["totalFee"] = original
+    assert start(writer, chain).adopt(HeightRange(1, 60), FINALIZED).conflict_heights == ()
+    assert states(writer, flow, "fee.total", "fee.transaction_paid_total") == {
+        Completeness.COMPLETE
+    }
+
+
+# ---- 指摘6: 暫定の部分取得・再取得でのcoverageと明細の整合 -----------------------------------------
+
+
+def assert_details_match_coverage(writer, flow, finality):
+    marks = coverage(writer, flow, "transactions", finality)
+    complete = {height for height, state in marks.items() if state == "complete"}
+    assert set(stored_details(writer, finality)) == complete
+
+
+def test_provisional_partial_refetch_keeps_same_block_details(writer):
+    chain = FakeChain()
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 20), FINALIZED)
+    flow.adopt(HeightRange(21, 25), PROVISIONAL)
+    before = metric(writer, flow, "transaction.transfer_count", PROVISIONAL)
+    top_level(chain, 24)["meta"].pop("index")
+    start(writer, chain).adopt(HeightRange(21, 25), PROVISIONAL)
+    # 同じhashのブロックなので、一時的に欠けた取得で既存の有効範囲を縮めない。
+    after = metric(writer, flow, "transaction.transfer_count", PROVISIONAL)
+    assert (after.value, after.codes) == (before.value, before.codes)
+    assert_details_match_coverage(writer, flow, PROVISIONAL)
+    assert coverage(writer, flow, "transactions", PROVISIONAL)[24] == "complete"
+
+
+def test_provisional_reorganization_with_partial_details(writer):
+    chain = FakeChain()
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 20), FINALIZED)
+    flow.adopt(HeightRange(21, 25), PROVISIONAL)
+    reorganize(chain, 22)
+    row = top_level(chain, 22)
+    index = row["meta"].pop("index")
+    start(writer, chain).adopt(HeightRange(21, 25), PROVISIONAL)
+    # 別hashへ置換した高22は明細がない。旧ブロックの完全なcoverageを残さない。
+    assert coverage(writer, flow, "transactions", PROVISIONAL)[22] == "unverified"
+    assert_details_match_coverage(writer, flow, PROVISIONAL)
+    # 正常な再取得で回復する。
+    row["meta"]["index"] = index
+    start(writer, chain).adopt(HeightRange(21, 25), PROVISIONAL)
+    assert set(coverage(writer, flow, "transactions", PROVISIONAL).values()) == {"complete"}
+    assert_details_match_coverage(writer, flow, PROVISIONAL)
+
+
+def test_provisional_contradiction_uses_latest_view(writer):
+    chain = FakeChain()
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 20), FINALIZED)
+    flow.adopt(HeightRange(21, 25), PROVISIONAL)
+    chain.transactions.remove(top_level(chain, 22))
+    adoption = start(writer, chain).adopt(HeightRange(21, 25), PROVISIONAL)
+    assert adoption.conflict_heights == ()  # 暫定は承認を要する訂正ではない
+    assert coverage(writer, flow, "transactions", PROVISIONAL)[22] == "mismatch"
+    assert_details_match_coverage(writer, flow, PROVISIONAL)
+
+
+@pytest.mark.parametrize("finality", [FINALIZED, PROVISIONAL])
+def test_kept_revision_does_not_gain_coverage_of_discarded_candidate(writer, finality):
+    """候補を採用しなかった高では、候補だけが満たす種別のcoverageも採用しない。"""
+    chain = FakeChain()
+    chunk = HeightRange(1, 20) if finality is FINALIZED else HeightRange(21, 25)
+    height = chunk.end - 1 if chunk.end % 2 else chunk.end - 2
+    statements = chain.blocks[height]["meta"].pop("statementsCount")
+    flow = begin(writer, chain)
+    flow.adopt(chunk, finality)
+    assert coverage(writer, flow, "statements", finality)[height] != "complete"
+    chain.blocks[height]["meta"]["statementsCount"] = statements
+    row = top_level(chain, height)
+    index = row["meta"].pop("index")
+    start(writer, chain).adopt(chunk, finality)
+    assert coverage(writer, flow, "statements", finality)[height] != "complete"
+    assert_details_match_coverage(writer, flow, finality)
+    row["meta"]["index"] = index
+    start(writer, chain).adopt(chunk, finality)
+    assert coverage(writer, flow, "statements", finality)[height] == "complete"
+
+
+# ---- 指摘7: 設定版の追加と改訂の同一性 -----------------------------------------------------------
+
+
+def settings_evidence(writer, height):
+    return writer.execute(
+        "SELECT json_extract(r.evidence_json, '$.settings.version'), "
+        "json_extract(r.evidence_json, '$.settings.epoch_version'), r.settings_version "
+        "FROM block_heads h JOIN block_revisions r USING (block_revision_id) WHERE h.height = ?",
+        (height,),
+    ).fetchone()
+
+
+def test_unrelated_settings_version_does_not_add_revisions(writer):
+    chain = FakeChain()
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 20), FINALIZED)
+    flow.adopt(HeightRange(21, 25), PROVISIONAL)
+    before = counts(writer)
+    with write_transaction(writer):
+        version = save_settings_candidate(
+            writer, settings_candidate(chain, max_transactions_per_block=7_000)
+        )
+    assert version == 2
+    rerun = start(writer, chain)
+    rerun.adopt(HeightRange(1, 20), FINALIZED)
+    rerun.adopt(HeightRange(21, 25), PROVISIONAL)
+    assert counts(writer) == before
+    # 実際に適用した設定の根拠は残る。
+    assert settings_evidence(writer, 10) == ("1", "1", 1)
+
+
+def test_newly_applied_settings_are_recorded_as_evidence(writer, chain):
+    """適用範囲が確認された設定は意味のある根拠の変化なので、新しい改訂になる。"""
+    flow = begin(writer, chain, range_start=None)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    assert settings_evidence(writer, 10) == (None, "1", None)
+    assert metric(writer, flow, "transaction.capacity_used").value is None
+    with write_transaction(writer):
+        version = save_settings_candidate(
+            writer, settings_candidate(chain, max_transactions_per_block=7_000)
+        )
+        adopt_settings_range(
+            writer,
+            flow.generation_id,
+            version,
+            1,
+            None,
+            {"open_end_evidence": "fixture"},
+            1,
+            run_id=flow.context.run_id,
+        )
+    start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert settings_evidence(writer, 10) == ("2", "1", 2)
+    assert states(writer, flow, "transaction.capacity_used") == {Completeness.COMPLETE}
+
+
+def test_epoch_version_is_recorded_only_when_applied(writer):
+    chain = FakeChain()
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 5), FINALIZED, epoch=None)
+    assert settings_evidence(writer, 3) == ("1", None, 1)
+
+
+# ---- 指摘8: 時刻未帰属の待ち --------------------------------------------------------------------
+
+
+def assignments(writer, flow):
+    return [
+        (int(p.target["start_height"]), int(p.target["end_height"]))
+        for p in list_pending(writer, flow.generation_id, "window_assignment")
+    ]
+
+
+def test_time_assignment_pending_is_resolved_by_partial_refetches(writer):
+    chain = FakeChain()
+    flow = begin(writer, chain, settings=settings_candidate(chain, epoch_adjustment_seconds=None))
+    flow.adopt(HeightRange(1, 10), FINALIZED, epoch=None)
+    flow.adopt(HeightRange(1, 10), FINALIZED, epoch=None)  # 再取得で重複しない
+    assert assignments(writer, flow) == [(1, 10)]
+    with write_transaction(writer):
+        save_settings_candidate(writer, settings_candidate(chain))
+    rerun = start(writer, chain)
+    rerun.adopt(HeightRange(4, 6), FINALIZED)
+    assert sorted(assignments(writer, flow)) == [(1, 3), (7, 10)]
+    rerun.adopt(HeightRange(5, 8), FINALIZED)
+    assert sorted(assignments(writer, flow)) == [(1, 3), (9, 10)]
+    rerun.adopt(HeightRange(1, 10), FINALIZED)
+    assert assignments(writer, flow) == []
+    assert metric(writer, flow, "block.count").value == 10
+
+
+# ---- 指摘9: 途中開始のカーソル ------------------------------------------------------------------
+
+
+def cursor(writer, flow, data_kind="blocks"):
+    found = load_cursor(writer, flow.generation_id, data_kind)
+    return None if found is None else (found.origin_height, found.contiguous_height)
+
+
+def test_cursor_origin_is_first_collected_height(writer, chain):
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(5, 10), FINALIZED)
+    # 開始高より前との接続は対象範囲外なので、開始高から進める。
+    assert cursor(writer, flow) == (5, 10)
+    assert coverage(writer, flow, "blocks")[5] == "unverified"
+    flow.adopt(HeightRange(11, 20), FINALIZED)
+    assert cursor(writer, flow) == (5, 20)
+    assert cursor(writer, flow, "transactions") == cursor(writer, flow, "statements") == (5, 20)
+    flow.adopt(HeightRange(1, 4), FINALIZED)  # 後方補完は連続性の確認後に開始高を広げる
+    assert cursor(writer, flow) == (1, 20)
+    assert set(coverage(writer, flow, "blocks").values()) == {"complete"}
+
+
+def test_cursor_does_not_skip_missing_origin(writer, chain):
+    begin(writer, chain)
+    missing = chain.blocks.pop(5)
+    flow = start(writer, chain)
+    flow.adopt(HeightRange(5, 10), FINALIZED)
+    assert cursor(writer, flow) == (5, None)
+    flow.adopt(HeightRange(11, 20), FINALIZED)
+    assert cursor(writer, flow) == (5, None)  # 先頭の欠損を越えて開始高をずらさない
+    chain.blocks[5] = missing
+    rerun = start(writer, chain)
+    rerun.adopt(HeightRange(5, 5), FINALIZED)
+    assert cursor(writer, rerun) == (5, 20)
+
+
+def test_cursor_of_partial_transactions_waits_at_origin(writer, chain):
+    row = top_level(chain, 6)
+    index = row["meta"].pop("index")
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(6, 10), FINALIZED)
+    flow.adopt(HeightRange(11, 20), FINALIZED)
+    assert cursor(writer, flow) == (6, 20)
+    assert cursor(writer, flow, "transactions") == (6, None)
+    row["meta"]["index"] = index
+    start(writer, chain).adopt(HeightRange(6, 8), FINALIZED)
+    assert cursor(writer, flow, "transactions") == (6, 20)

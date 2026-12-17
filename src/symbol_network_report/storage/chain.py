@@ -441,7 +441,8 @@ def generation_epoch(connection: sqlite3.Connection, generation_id: bytes) -> Ge
     """同じnemesis/seedで確認した世代の起点情報として、設定版のepochAdjustmentを求める。
 
     値を持つ版が1つの値に一致する場合だけ利用する。版の間で異なれば `settings_mismatch` とし、
-    UTC変換と時刻窓に依存する集計を保留させる（無断採用しない）。
+    UTC変換と時刻窓に依存する集計を保留させる（無断採用しない）。根拠の版は、その値を最初に確認した版に
+    固定する（同じ値を持つ無関係な設定版の追加で、ブロック改訂の根拠を変えない）。
     """
     rows = connection.execute(
         "SELECT settings_version, epoch_adjustment_seconds FROM chain_settings "
@@ -454,7 +455,7 @@ def generation_epoch(connection: sqlite3.Connection, generation_id: bytes) -> Ge
         return GenerationEpoch(None, None, "settings_unverified")
     if len(values) != 1:
         return GenerationEpoch(None, None, "settings_mismatch")
-    return GenerationEpoch(rows[-1][1], rows[-1][0], None)
+    return GenerationEpoch(rows[0][1], rows[0][0], None)
 
 
 def latest_settings_check_success(

@@ -176,6 +176,8 @@ STATISTICS_REASON_CODES: frozenset[str] = frozenset(
         "recomputation_pending",
         "interval_invalid",
         "empty_judgement_unknown",
+        "fee_unverified",
+        "adopted_value_conflict",
     }
 )
 

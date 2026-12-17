@@ -2,12 +2,13 @@
 
 coverage_intervalsは世代・データ種別・確定区分・scope_key別の現行の非重複区間（高さは両端含む）。
 更新は旧区間を分割して置換し、隣接区間は状態・実行・根拠が同じ場合だけ結合する。既存の完全な区間を
-未確認・欠損の新しい結果で劣化させない（矛盾の確認だけは反映する）。カーソルは確定系の連続処理済み
+未確認・欠損の新しい結果で劣化させない（矛盾の確認だけは反映する）。取引・Statementの区間は採用した
+ブロック改訂の内容に合わせ、採用しなかった候補の状態を反映しない。カーソルは確定系の連続処理済み
 範囲で、欠損・未確認の連結を越えて進めない。
 """
 
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 
 from ..acquisition.acquire import Coverage
@@ -15,7 +16,7 @@ from ..acquisition.boundary import ChunkProgress
 from ..core.canonical import domain_digest
 from ..core.numeric import require_int
 from ..core.quality import Acquisition, Completeness, Finality
-from ..core.ranges import HeightRange
+from ..core.ranges import HeightRange, normalize_ranges
 from .codec import dump_json, load_json
 
 CHAIN_SCOPE_KEY = domain_digest("scope_key", ["chain", "all", 1])
@@ -67,6 +68,13 @@ def _cut(segments: Iterable[Segment], start: int, end: int) -> tuple[list[Segmen
         if middle is not None:
             inside.append(middle)
     return outside, inside
+
+
+def _without(segments: Iterable[Segment], heights: Iterable[int]) -> list[Segment]:
+    result = list(segments)
+    for height in heights:
+        result, _ = _cut(result, height, height)
+    return result
 
 
 def _complement(start: int, end: int, taken: Iterable[Segment]) -> list[tuple[int, int]]:
@@ -212,8 +220,16 @@ def apply_coverage(
     coverage: Coverage,
     run_id: str,
     scope_key: bytes = CHAIN_SCOPE_KEY,
+    *,
+    replaced: Iterable[int] = (),
+    kept: Iterable[int] = (),
+    conflicting: Iterable[int] = (),
 ) -> None:
-    """採用したチャンクのcoverageを現行区間へ反映する（同一トランザクション内）。"""
+    """採用したチャンクのcoverageを現行区間へ反映する（同一トランザクション内）。
+
+    `replaced` は採用改訂を置換した高さで、以前の完全な区間も新しい状態にする。`kept` は候補を採用
+    しなかった高さで、現行区間を変えない。`conflicting` は採用値との矛盾を確認した高さで、不一致にする。
+    """
     if coverage.data_kind not in DATA_KINDS:
         raise ValueError("unknown data kind")
     if not coverage.requested_height_ranges:
@@ -224,7 +240,26 @@ def apply_coverage(
     old = _load(
         connection, generation_id, coverage.data_kind, finality, scope_key, low - 1, high + 1
     )
-    merged = overlay([segment for _, segment in old], new)
+    replaced_heights, kept_heights = set(replaced), set(kept)
+    conflict_heights = set(conflicting)
+    ordinary = _without(new, replaced_heights | kept_heights | conflict_heights)
+    merged = overlay([segment for _, segment in old], ordinary)
+    for height in sorted(replaced_heights):
+        merged = overlay_all(merged, _cut(new, height, height)[1])
+    merged = overlay_all(
+        merged,
+        [
+            Segment(
+                height,
+                height,
+                Acquisition.ACQUIRED.value,
+                Completeness.MISMATCH.value,
+                run_id,
+                dump_json({"conflict": "adopted_value_conflict"}),
+            )
+            for height in sorted(conflict_heights)
+        ],
+    )
     _replace(connection, generation_id, coverage.data_kind, finality, scope_key, old, merged)
 
 
@@ -305,13 +340,27 @@ def _linked(connection: sqlite3.Connection, generation_id: bytes, lower: int) ->
 
 
 def _runs(
-    connection: sqlite3.Connection, generation_id: bytes, segments: Iterable[Segment]
+    connection: sqlite3.Connection,
+    generation_id: bytes,
+    data_kind: str,
+    segments: Iterable[Segment],
+    origin: int,
 ) -> list[tuple[int, int]]:
-    """完全な確定区間を、確定headの連結が確認できる境界でだけつないだ連続範囲。"""
+    """完全な確定区間を、確定headの連結が確認できる境界でだけつないだ連続範囲。
+
+    開始高のブロックは、前の高（収集対象外）との接続だけが未確認でも範囲の先頭として扱う。coverageは
+    未確認のまま残し、次の高との接続は通常どおり確認する。
+    """
     runs: list[tuple[int, int]] = []
+    usable: list[Segment] = []
     for segment in segments:
-        if segment.completeness != _PROTECTED:
-            continue
+        if segment.completeness == _PROTECTED:
+            usable.append(segment)
+        elif data_kind == "blocks" and segment.completeness == Completeness.UNVERIFIED.value:
+            head = _clip(segment, origin, origin)
+            if head is not None:
+                usable.append(head)
+    for segment in usable:
         if (
             runs
             and runs[-1][1] + 1 == segment.start
@@ -333,18 +382,25 @@ def update_cursor(
 ) -> Cursor | None:
     """確定coverageからカーソルを更新する。originを含む連続範囲の終端まで進め、欠損を越えない。
 
-    カーソルがなければ `origin_hint`（初期収集の開始高）を含む連続範囲で作る。後方補完でoriginの
-    直前まで連続が確認できた場合だけoriginを下げる。
+    カーソルがなければ `origin_hint`（初期収集の開始高）で作る。開始高がまだ欠損・未確認なら連続範囲なし
+    （None）で作り、後続の範囲へ開始高をずらさない。後方補完でoriginの直前まで連続が確認できた場合だけ
+    originを下げる。
     """
     require_int(origin_hint, 1)
     cursor = load_cursor(connection, generation_id, data_kind, scope_key)
     origin = origin_hint if cursor is None else cursor.origin_height
     segments = current_coverage(connection, generation_id, data_kind, Finality.FINALIZED, scope_key)
-    run = next(
-        (r for r in _runs(connection, generation_id, segments) if r[0] <= origin <= r[1]), None
-    )
+    runs = _runs(connection, generation_id, data_kind, segments, origin)
+    run = next((r for r in runs if r[0] <= origin <= r[1]), None)
     if run is None:
-        return cursor
+        if cursor is not None:
+            return cursor
+        connection.execute(
+            "INSERT INTO collection_cursors (generation_id, data_kind, scope_key, origin_height, "
+            "contiguous_height, anchor_hash, updated_run_id) VALUES (?, ?, ?, ?, NULL, NULL, ?)",
+            (generation_id, data_kind, scope_key, origin, run_id),
+        )
+        return Cursor(generation_id, data_kind, scope_key, origin, None, None)
     hash_row = connection.execute(
         "SELECT b.block_hash FROM block_heads h JOIN blocks b ON b.block_id = h.block_id "
         "WHERE h.generation_id = ? AND h.finality = 'finalized' AND h.height = ?",
@@ -475,6 +531,61 @@ def register_pending(
         (generation_id, target_kind, key, dump_json(dict(target)), run_id, reason, now_ms),
     )
     return cursor.rowcount == 1
+
+
+def refresh_assignments(
+    connection: sqlite3.Connection,
+    generation_id: bytes,
+    chunk: HeightRange,
+    unassigned: Callable[[int, int], set[int]],
+    run_id: str,
+    now_ms: int,
+) -> None:
+    """時刻未帰属の待ちを現行headに合わせる（採用と同じトランザクション内）。
+
+    チャンクと重なる待ちは、まだUTC時刻が不明な高さだけを残し、最初の原因と登録時刻を引き継ぐ。
+    `unassigned(start, end)` は範囲内で時刻が不明な高さを返す。
+    """
+    covered: set[int] = set()
+    for pending_id, text, cause, reason, created in connection.execute(
+        "SELECT pending_id, target_json, cause_run_id, reason, created_at_ms "
+        "FROM pending_recomputations WHERE generation_id = ? "
+        "AND target_kind = 'window_assignment' ORDER BY created_at_ms, pending_id",
+        (generation_id,),
+    ).fetchall():
+        target = load_json(text)
+        assert isinstance(target, dict)
+        start, end = int(target["start_height"]), int(target["end_height"])
+        if end < chunk.start or start > chunk.end:
+            continue
+        remaining = unassigned(start, end) - covered
+        covered |= remaining
+        if len(remaining) == end - start + 1:
+            continue
+        connection.execute("DELETE FROM pending_recomputations WHERE pending_id = ?", (pending_id,))
+        _register_assignments(connection, generation_id, remaining, cause, reason, created)
+    new = unassigned(chunk.start, chunk.end) - covered
+    _register_assignments(connection, generation_id, new, run_id, "time_unassigned", now_ms)
+
+
+def _register_assignments(
+    connection: sqlite3.Connection,
+    generation_id: bytes,
+    heights: Iterable[int],
+    run_id: str,
+    reason: str,
+    created_at_ms: int,
+) -> None:
+    for rng in normalize_ranges(HeightRange(height, height) for height in heights):
+        register_pending(
+            connection,
+            generation_id,
+            "window_assignment",
+            {"start_height": rng.start, "end_height": rng.end},
+            run_id,
+            reason,
+            created_at_ms,
+        )
 
 
 def list_pending(

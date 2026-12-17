@@ -8,8 +8,8 @@
 
 import sqlite3
 from collections import defaultdict
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, replace
 
 from ..acquisition.acquire import AcquisitionResult, RunContext
 from ..acquisition.blocks import EmbeddedTransactionRecord, TransactionRecord
@@ -20,11 +20,14 @@ from ..core.ranges import HeightRange
 from ..statistics.windows import BASE_WINDOW_MS, base_window_start
 from ..storage.aggregates import AdoptOutcome
 from ..storage.blocks import (
+    BlockAdoption,
+    BlockOutcome,
     HeadChange,
     HeadView,
     adopt_block,
     build_block_candidate,
     facts_in_heights,
+    unassigned_heights,
 )
 from ..storage.chain import active_generation, generation_epoch, settings_at
 from ..storage.codec import dump_json
@@ -35,6 +38,7 @@ from ..storage.progress import (
     clear_progress,
     confirm_link_boundary,
     list_pending,
+    refresh_assignments,
     register_pending,
     remove_coverage,
     save_progress,
@@ -60,6 +64,8 @@ class ChunkAdoption:
     periods: dict[tuple[Finality, int], dict[str, AdoptOutcome]] = field(default_factory=dict)
     pending_windows: tuple[tuple[Finality, int], ...] = ()
     unassigned_heights: tuple[HeightRange, ...] = ()
+    conflict_heights: tuple[int, ...] = ()
+    """確定済みの採用値と矛盾する取得結果を確認した高さ（値は維持し、訂正待ち）。"""
 
 
 def _verify_context(
@@ -178,6 +184,7 @@ def adopt_chunk(
         for child in records.transactions.embedded:
             embedded[child.height].append(child)
         changes: list[HeadChange] = []
+        adoptions: dict[int, BlockAdoption] = {}
         for block in records.blocks:
             if not chunk.start <= block.height <= chunk.end:
                 raise AdoptionConflict("block_outside_chunk")
@@ -191,9 +198,26 @@ def adopt_chunk(
                 settings_at(connection, generation_id, block.height),
                 epoch.settings_version,
             )
-            changes.extend(adopt_block(connection, candidate, finality, context.run_id, now_ms))
+            adoption = adopt_block(connection, candidate, finality, context.run_id, now_ms)
+            adoptions[block.height] = adoption
+            changes.extend(adoption.changes)
         for coverage in result.coverage:
-            apply_coverage(connection, generation_id, finality, coverage, context.run_id)
+            apply_coverage(
+                connection,
+                generation_id,
+                finality,
+                coverage,
+                context.run_id,
+                **_coverage_heights(coverage.data_kind, adoptions),
+            )
+        refresh_assignments(
+            connection,
+            generation_id,
+            chunk,
+            lambda start, end: unassigned_heights(connection, generation_id, start, end),
+            context.run_id,
+            now_ms,
+        )
         if finality is Finality.FINALIZED:
             confirm_link_boundary(connection, generation_id, chunk.end, context.run_id)
             for data_kind in DATA_KINDS:
@@ -211,11 +235,42 @@ def adopt_chunk(
                 )
             else:
                 save_progress(connection, after)
-        adoption = _recompute(
+        adopted = _recompute(
             connection, context, generation_id, chunk, finality, changes, now_ms, window_limit
         )
         bump_data_revision(connection)
-    return adoption
+    conflicts = (h for h, a in adoptions.items() if a.outcome is BlockOutcome.CONFLICT)
+    return replace(adopted, conflict_heights=tuple(sorted(conflicts)))
+
+
+def _coverage_heights(
+    data_kind: str, adoptions: Mapping[int, BlockAdoption]
+) -> dict[str, list[int]]:
+    """採用改訂の内容とcoverageを一致させるための高さの区分。
+
+    ブロックの区間は存在とhash連結を示すので、hashが置き換わった高さだけ以前の状態を破棄する（項目の
+    矛盾は改訂の根拠と指標の品質で示す）。取引・Statementの区間は採用改訂が持つ内容を示す。
+    """
+    if data_kind == "blocks":
+        return {
+            "replaced": [
+                height
+                for height, adoption in adoptions.items()
+                if any(
+                    change.new_hash is not None and change.old_hash not in (None, change.new_hash)
+                    for change in adoption.changes
+                )
+            ]
+        }
+    result: dict[str, list[int]] = {"replaced": [], "kept": [], "conflicting": []}
+    for height, adoption in adoptions.items():
+        if adoption.outcome is BlockOutcome.ADOPTED:
+            result["replaced"].append(height)
+        elif adoption.outcome is BlockOutcome.CONFLICT and data_kind in adoption.conflicts:
+            result["conflicting"].append(height)
+        elif adoption.outcome is not BlockOutcome.UNCHANGED:
+            result["kept"].append(height)
+    return result
 
 
 def _recompute(
@@ -289,18 +344,8 @@ def _recompute(
             periods[(series_finality, period)] = recompute_standard_period(
                 connection, generation_id, series_finality, period, context.run_id, now_ms, evidence
             )
+    # epoch未確認等でUTC時刻がなく窓へ帰属できない高さ。待ちの登録・解除は `refresh_assignments` で行う。
     unassigned_ranges = _ranges(unassigned_all)
-    for rng in unassigned_ranges:
-        # epoch未確認等でUTC時刻がなく窓へ帰属できない。原時刻・高さ・hashは保持し、集計を保留する。
-        register_pending(
-            connection,
-            generation_id,
-            "window_assignment",
-            {"start_height": rng.start, "end_height": rng.end},
-            context.run_id,
-            "time_unassigned",
-            now_ms,
-        )
     return ChunkAdoption(
         chunk=chunk,
         finality=finality,

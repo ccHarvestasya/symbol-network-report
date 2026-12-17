@@ -2,7 +2,8 @@
 
 採用済み改訂は不変。候補の内容digest（値・品質・意味のある入力根拠・度数）が現行headと同じなら
 改訂を増やさない。確定系列では、完全な採用値を不完全な候補で置換しない（一時的な取得失敗による
-格下げを防ぐ）。暫定系列は現在の固定境界での最新の見え方であり、候補で置換する。
+格下げを防ぐ）。ただし根拠の矛盾を確認した候補（mismatch）は採用し、旧値を正常と示し続けない。
+暫定系列は現在の固定境界での最新の見え方であり、候補で置換する。
 """
 
 import sqlite3
@@ -337,7 +338,7 @@ def adopt_aggregate(
         if (
             finality is Finality.FINALIZED
             and head.completeness is Completeness.COMPLETE
-            and candidate.completeness is not Completeness.COMPLETE
+            and candidate.completeness not in (Completeness.COMPLETE, Completeness.MISMATCH)
         ):
             return AdoptOutcome.KEPT
     revision = connection.execute(
