@@ -194,6 +194,8 @@ CREATE TABLE block_heads (
     finality TEXT NOT NULL CHECK (finality IN ('finalized', 'provisional')),
     block_id INTEGER NOT NULL,
     block_revision_id INTEGER NOT NULL,
+    -- 取得元のhashと最後に照合した実行。暫定統計は、別の実行の未照合の暫定値を混ぜない。
+    verified_run_id TEXT NOT NULL REFERENCES collection_runs (run_id),
     PRIMARY KEY (generation_id, height, finality),
     FOREIGN KEY (generation_id, height, block_id) REFERENCES blocks (generation_id, height, block_id),
     FOREIGN KEY (block_id, block_revision_id) REFERENCES block_revisions (block_id, block_revision_id)
@@ -255,7 +257,7 @@ CREATE TABLE collection_cursors (
     CHECK ((contiguous_height IS NULL) = (anchor_hash IS NULL))
 ) STRICT;
 
--- 縮小チャンクの継続状態（保存設計6.1、取得設計4.6）。未処理範囲と次回幅。
+-- 縮小チャンクの継続状態（保存設計6.1、取得設計4.6）。未処理範囲ごとの次回幅。範囲は互いに重複しない。
 CREATE TABLE chunk_progress (
     generation_id BLOB NOT NULL REFERENCES chain_generations (generation_id),
     data_kind TEXT NOT NULL CHECK (length(data_kind) BETWEEN 1 AND 64),
@@ -267,7 +269,7 @@ CREATE TABLE chunk_progress (
     reason TEXT CHECK (reason IS NULL OR length(reason) BETWEEN 1 AND 64),
     min_width_failed INTEGER NOT NULL CHECK (min_width_failed IN (0, 1)),
     updated_run_id TEXT NOT NULL REFERENCES collection_runs (run_id),
-    PRIMARY KEY (generation_id, data_kind, scope_key, finality)
+    PRIMARY KEY (generation_id, data_kind, scope_key, finality, pending_start)
 ) STRICT;
 
 -- 再計算待ち（保存設計6.3）。固定対象種別と範囲で管理し、重複対象は統合する。

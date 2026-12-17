@@ -11,12 +11,13 @@ from bson import Int64
 
 from support.fake_chain import EPOCH_ADJUSTMENT, FakeChain
 from support.report_flow import LIMITS, prepare, settings_candidate, start
-from symbol_network_report.acquisition.boundary import ChunkProgress, after_success
+from symbol_network_report.acquisition.boundary import ChunkProgress, after_success, start_progress
 from symbol_network_report.acquisition.identity import SettingsCheck
 from symbol_network_report.core.identifiers import new_uuid
 from symbol_network_report.core.quality import (
     Acquisition,
     Completeness,
+    Disposition,
     Finality,
     IdentityStatus,
 )
@@ -38,6 +39,7 @@ from symbol_network_report.storage.chain import (
     save_settings_candidate,
     settings_at,
 )
+from symbol_network_report.storage.codec import load_json
 from symbol_network_report.storage.errors import AdoptionConflict
 from symbol_network_report.storage.progress import current_coverage, list_pending, load_progress
 from symbol_network_report.storage.transaction import write_transaction
@@ -187,8 +189,12 @@ def test_advancing_finalization_excludes_unconfirmed_provisional_heights(writer)
     later = start(writer, FakeChain(height=70, finalized=60))
     later.adopt(HeightRange(21, 40), FINALIZED)
     # 41..60はF以下なので暫定headでは補わない（確定系で独立して取得する）。61..65は暫定部分。
-    assert metric(writer, flow, "block.count", PROVISIONAL, FIRST).value == 40
-    assert metric(writer, flow, "block.count", PROVISIONAL, SECOND).value == 5
+    first = metric(writer, flow, "block.count", PROVISIONAL, FIRST)
+    assert (first.value, first.pending) == (40, False)
+    assert metric(writer, flow, "block.count", PROVISIONAL, SECOND).pending  # 61..65が未照合
+    later.adopt(HeightRange(61, 65), PROVISIONAL)
+    second = metric(writer, flow, "block.count", PROVISIONAL, SECOND)
+    assert (second.value, second.pending) == (5, False)
 
 
 def test_retreated_windows_over_budget_are_pending_and_healed(writer):
@@ -207,7 +213,120 @@ def test_recompute_pending_applies_changed_boundary(writer):
     """取得する範囲がない実行でも、固定境界の変化を暫定系列へ反映できる。"""
     flow, later = retreat(writer)
     recompute_pending(writer, later.context, later.clock.utc_ms(), 100)
-    assert metric(writer, flow, "block.count", PROVISIONAL, SECOND).value == 16
+    assert metric(writer, flow, "block.count", PROVISIONAL, SECOND).pending  # 残る暫定は未照合
+    confirmed = {height: later.chain.hash(height) for height in range(21, 61)}
+    recompute_pending(writer, later.context, 1, 100, confirmed=confirmed)
+    count = metric(writer, flow, "block.count", PROVISIONAL, SECOND)
+    assert (count.value, count.pending) == (16, False)
+
+
+def forked(height, finalized, at):
+    """高 `at` から別のブロックに分岐したチェーン。"""
+    chain = FakeChain(height=height, finalized=finalized)
+    for h in range(at, height + 1):
+        chain.blocks[h]["meta"]["hash"] = type(chain.hash(h))(bytes([h]) * 32)
+        if h > at:
+            chain.blocks[h]["block"]["previousBlockHash"] = chain.hash(h - 1)
+    return chain
+
+
+def provisional_windows(writer, flow):
+    """FIRSTの15分窓2つと30分窓の、暫定系列の再計算待ち。"""
+    halves = (FIRST, FIRST + HALF_HOUR // 2)
+    return (
+        *(base(writer, flow, finality=PROVISIONAL, start_ms=half).pending for half in halves),
+        metric(writer, flow, "block.count", PROVISIONAL).pending,
+    )
+
+
+def provisional_flow(writer):
+    flow = begin(writer, FakeChain(height=70, finalized=20))
+    flow.adopt(HeightRange(1, 20), FINALIZED)
+    flow.adopt(HeightRange(21, 65), PROVISIONAL)
+    assert provisional_windows(writer, flow) == (False, False, False)
+    return flow
+
+
+def test_provisional_values_of_another_run_are_not_mixed(writer):
+    """別の実行の暫定値は、この実行で照合するまで、確定値と合成した現行値にしない。"""
+    flow = provisional_flow(writer)
+    later = start(writer, forked(70, 25, at=30))
+    later.adopt(HeightRange(21, 25), FINALIZED)
+    # 高1..14の窓は確定値だけなので影響しない。高15..44の窓は未照合の26..44に依存する。
+    assert provisional_windows(writer, flow) == (False, True, True)
+    finalized = metric(writer, flow, "block.count")
+    assert (finalized.value, finalized.pending) == (25, False)
+    # 一部だけ照合しても、残りに依存する窓は使えない。
+    later.adopt(HeightRange(26, 40), PROVISIONAL)
+    assert provisional_windows(writer, flow) == (False, True, True)
+    later.adopt(HeightRange(41, 65), PROVISIONAL)
+    assert provisional_windows(writer, flow) == (False, False, False)
+    assert metric(writer, flow, "block.count", PROVISIONAL).value == 44
+    stored = base(writer, flow, finality=PROVISIONAL, start_ms=FIRST + HALF_HOUR // 2)
+    assert stored.head.coverage["following"][1] == bytes([45]).hex() * 32
+    assert list_pending(writer, flow.generation_id) == []
+
+
+def test_unverified_boundary_block_makes_window_pending(writer):
+    """窓の外でも、境界の根拠にする直後の高が未照合なら、その窓は使わない。"""
+    flow = provisional_flow(writer)
+    later = start(writer, FakeChain(height=70, finalized=20))
+    later.adopt(HeightRange(21, 44), PROVISIONAL)
+    assert provisional_windows(writer, flow) == (False, True, True)
+    later.adopt(HeightRange(45, 45), PROVISIONAL)
+    assert provisional_windows(writer, flow) == (False, False, False)
+
+
+def test_unverified_windows_do_not_consume_recomputation_budget(writer):
+    flow = provisional_flow(writer)
+    later = start(writer, FakeChain(height=70, finalized=25))
+    adoption = later.adopt(HeightRange(21, 25), FINALIZED, window_limit=0)
+    assert (FINALIZED, FIRST + HALF_HOUR // 2) in adoption.pending_windows
+    while recompute_pending(writer, later.context, 1, 1):
+        pass
+    assert not metric(writer, flow, "block.count").pending
+    assert provisional_windows(writer, flow) == (False, True, True)
+    revision = writer.execute("SELECT data_revision FROM reference_state").fetchone()
+    assert recompute_pending(writer, later.context, 1, 1) == 0
+    # 照合待ちだけが残るなら、何度実行しても何も書き込まない。
+    assert writer.execute("SELECT data_revision FROM reference_state").fetchone() == revision
+
+
+def test_hash_comparison_confirms_provisional_values(writer):
+    """明細を再取得しなくても、取得元とhashが一致すれば照合済みとして使う。"""
+    flow = provisional_flow(writer)
+    revisions = revision_count(writer), revision_count(writer, "aggregate_revisions")
+    later = start(writer, FakeChain(height=70, finalized=20))
+    recompute_pending(writer, later.context, 1, 100)
+    assert provisional_windows(writer, flow) == (False, True, True)
+    before = snapshot(writer)
+    hashes = {height: later.chain.hash(height) for height in range(21, 66)}
+    for confirmed, code in (
+        ({**hashes, 40: bytes(32)}, "provisional_hash_mismatch"),
+        ({66: bytes(32)}, "height_outside_boundary"),
+        ({20: later.chain.hash(20)}, "height_outside_boundary"),
+    ):
+        with pytest.raises(AdoptionConflict, match=code):
+            recompute_pending(writer, later.context, 1, 100, confirmed=confirmed)
+        assert snapshot(writer) == before
+    recompute_pending(writer, later.context, 1, 100, confirmed=hashes)
+    assert provisional_windows(writer, flow) == (False, False, False)
+    assert (revision_count(writer), revision_count(writer, "aggregate_revisions")) == revisions
+
+
+@pytest.mark.parametrize("disposition", [Disposition.DEFER, Disposition.STOP_NETWORK])
+def test_run_without_onchain_permission_changes_nothing(writer, disposition):
+    flow = provisional_flow(writer)
+    later = start(writer, FakeChain(height=60, finalized=19))
+    later.context = replace(later.context, disposition=disposition)
+    before = snapshot(writer)
+    with pytest.raises(AdoptionConflict, match="onchain_not_allowed"):
+        recompute_pending(writer, later.context, 1, 100)
+    result = flow.acquire(HeightRange(21, 30), PROVISIONAL)
+    result = replace(result, run_id=later.context.run_id)
+    with pytest.raises(AdoptionConflict, match="onchain_not_allowed"):
+        adopt_chunk(writer, later.context, result, 1)
+    assert snapshot(writer) == before
 
 
 def test_empty_windows_follow_partial_backfill_of_distant_heights(writer):
@@ -292,11 +411,51 @@ def test_fee_mismatch_found_on_partial_refetch_is_released_by_reconciled_refetch
     chain.blocks[10]["meta"]["totalFee"] = original
     chain.blocks[10]["block"].pop("size")
     start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert states(writer, flow, *FEE_IDS) == {Completeness.COMPLETE}
+    assert base(writer, flow, ACC_FEE).head.completeness is Completeness.COMPLETE
     assert states(writer, flow, "block.size_total") == {Completeness.COMPLETE}
     chain.blocks[10]["block"]["size"] = 1  # 別の項目の矛盾は手数料へ波及しない
     start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
     assert states(writer, flow, "block.size_total") == {Completeness.MISMATCH}
     assert states(writer, flow, *FEE_IDS) == {Completeness.COMPLETE}
+
+
+def test_conflict_is_kept_for_items_missing_in_partial_refetch(writer, chain):
+    """部分再取得では、読み直して一致した項目の矛盾だけを解消し、欠けた項目の矛盾は残す。"""
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    value = metric(writer, flow, "fee.total").value
+    block, row = chain.blocks[10], top_level(chain, 10)["transaction"]
+    fee, size, signer = block["meta"]["totalFee"], block["block"]["size"], row["signerPublicKey"]
+    block["meta"]["totalFee"], block["block"]["size"] = Int64(7), 1
+    row["signerPublicKey"] = type(signer)(b"\x07" * 32)
+    start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    ids = ("block.size_total", "transaction.transfer_count")
+    assert states(writer, flow, *FEE_IDS, *ids) == {Completeness.MISMATCH}
+
+    # 手数料は読み直して一致。サイズと署名者は読めない。
+    block["meta"]["totalFee"] = fee
+    block["block"].pop("size")
+    row.pop("signerPublicKey")
+    start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert recorded_conflicts(writer, 10) == {"size", "transactions"}
+    assert states(writer, flow, *ids) == {Completeness.MISMATCH}
+    total = metric(writer, flow, "fee.total")
+    assert total.value == value
+
+    block["block"]["size"], row["signerPublicKey"] = size, signer
+    start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert recorded_conflicts(writer, 10) == set()
+    assert states(writer, flow, *FEE_IDS, *ids) == {Completeness.COMPLETE}
+
+
+def recorded_conflicts(writer, height):
+    text = writer.execute(
+        "SELECT r.evidence_json FROM block_heads h JOIN block_revisions r "
+        "ON r.block_revision_id = h.block_revision_id WHERE h.height = ?",
+        (height,),
+    ).fetchone()[0]
+    return set(load_json(text).get("conflict", {"fields": []})["fields"])
 
 
 def provisional_mismatch(writer):
@@ -397,6 +556,31 @@ def test_only_items_with_applicability_evidence_are_provided(writer, chain):
     assert states(writer, flow, "transaction.total_count") == {Completeness.COMPLETE}
 
 
+@pytest.mark.parametrize(
+    ("start_height", "duration", "usable"),
+    [
+        (30, 0, {30, 45, 50}),  # 無期限の定義は開始高から
+        (30, 15, {30}),  # 開始高30、期間15は高44まで
+        (1, 0, {10, 30, 45, 50}),
+        (None, 0, set()),  # 開始高が不明な現在の定義を、過去へ適用しない
+        (30, None, set()),  # 有効期間が不明
+    ],
+)
+def test_currency_definition_applies_only_to_its_heights(
+    writer, chain, start_height, duration, usable
+):
+    candidate = settings_candidate(
+        chain, currency_start_height=start_height, currency_duration=duration
+    )
+    version = prepare(writer, chain, settings=candidate, range_start=None)
+    items = {"currency_divisibility": "rest_mosaic", "max_transactions_per_block": "fixture"}
+    adopt_range(writer, chain, version, 1, 51, {"items": items})
+    applied = {h: settings_at(writer, chain.identity.generation_id, h) for h in (10, 30, 45, 50)}
+    assert {h for h, s in applied.items() if s.item("currency_divisibility") == 6} == usable
+    # 定義に依存しない項目は、範囲全体で使える。
+    assert {s.item("max_transactions_per_block") for s in applied.values()} == {6000}
+
+
 def test_settings_range_requires_item_evidence(writer, chain):
     version = prepare(writer, chain, range_start=None)
     for items in (None, {}, {"unknown_item": "fixture"}, {"currency_divisibility": ""}):
@@ -494,6 +678,34 @@ def test_capacity_is_unverified_without_known_version(writer, chain, target, ver
     assert states(writer, flow, *COUNT_IDS) == {Completeness.COMPLETE}
 
 
+AGGREGATE, KEY_LINK = 0x4141, 0x4243
+
+
+@pytest.mark.parametrize(
+    ("transaction_type", "version", "expected"),
+    [
+        (AGGREGATE, 1, Completeness.COMPLETE),
+        (AGGREGATE, 2, Completeness.COMPLETE),
+        (AGGREGATE, 3, Completeness.COMPLETE),
+        (AGGREGATE, 4, Completeness.PARTIAL),
+        (AGGREGATE, 0, Completeness.PARTIAL),
+        (KEY_LINK, 1, Completeness.COMPLETE),
+        (KEY_LINK, 2, Completeness.PARTIAL),
+    ],
+)
+def test_capacity_uses_only_supported_transaction_versions(
+    writer, chain, transaction_type, version, expected
+):
+    document = top_level(chain, 9 if transaction_type == AGGREGATE else 10)["transaction"]
+    if transaction_type == AGGREGATE:
+        assert document["type"] == AGGREGATE
+    document["type"], document["version"] = transaction_type, version
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    assert states(writer, flow, *CAPACITY_IDS) == {expected}
+    assert states(writer, flow, *COUNT_IDS) == {Completeness.COMPLETE}
+
+
 # ---- 縮小チャンクの継続状態 -----------------------------------------------------------------
 
 
@@ -521,7 +733,7 @@ def test_progress_keeps_unprocessed_range_until_all_is_adopted(writer):
     for chunk in (HeightRange(1, 10), HeightRange(11, 20)):
         after = after_success(current, chunk, flow.context.run_id, LIMITS)
         flow.adopt(chunk, FINALIZED, progress=(current, after))
-        assert stored_progress(writer, flow) == after
+        assert stored_progress(writer, flow) == (() if after is None else (after,))
         current = after
     assert current is None
 
@@ -548,7 +760,52 @@ def test_progress_that_would_lose_unprocessed_range_is_rejected(writer):
             adopt_chunk(writer, flow.context, result, 1, progress=progress)
         assert snapshot(writer) == before
     adopt_chunk(writer, flow.context, result, 1, progress=(current, after))
-    assert stored_progress(writer, flow).pending == HeightRange(11, 20)
+    assert stored_progress(writer, flow) == (after,)
+
+
+def test_progress_keeps_heights_missing_in_adopted_chunk(writer):
+    """部分採用したチャンクの欠損高は未処理のまま残し、次の実行で読み直して完了する。"""
+    chain = FakeChain()
+    missing = {height: chain.blocks.pop(height) for height in (5, 6, 10)}
+    flow = begin(writer, chain)
+    current = progress_of(flow)
+    save_shrunk_progress(writer, current)
+    for chunk in (HeightRange(1, 10), HeightRange(11, 20)):
+        after = after_success(current, chunk, flow.context.run_id, LIMITS)
+        flow.adopt(chunk, FINALIZED, progress=(current, after))
+        tail = [] if after is None else [after.pending]
+        stored = stored_progress(writer, flow)
+        assert [p.pending for p in stored] == [HeightRange(5, 6), HeightRange(10, 10), *tail]
+        assert {p.width for p in stored[:2]} == {10}
+        current = after
+
+    chain.blocks.update(missing)
+    later = start(writer, chain)
+    for saved in stored_progress(writer, later):
+        chunk = saved.pending
+        resumed = start_progress(
+            *(saved.generation_id, saved.data_kind, saved.scope_key, saved.finality),
+            *(chunk, later.context.run_id, LIMITS, saved),
+        )
+        assert after_success(resumed, chunk, later.context.run_id, LIMITS) is None
+        later.adopt(chunk, FINALIZED, progress=(resumed, None))
+    assert stored_progress(writer, later) == ()
+    assert metric(writer, later, "block.count").value == 20
+
+
+def test_progress_outside_current_chunk_is_not_lost(writer):
+    """同じ対象の別の未処理範囲は、縮小の記録でもチャンクの採用でも失わない。"""
+    flow = begin(writer, FakeChain())
+    save_shrunk_progress(writer, progress_of(flow, HeightRange(1, 20)))
+    save_shrunk_progress(writer, progress_of(flow, HeightRange(8, 12), width=5))
+    stored = [(p.pending.start, p.pending.end, p.width) for p in stored_progress(writer, flow)]
+    assert stored == [(1, 7, 10), (8, 12, 5), (13, 20, 10)]
+    current = progress_of(flow, HeightRange(8, 12), width=5)
+    flow.adopt(HeightRange(8, 12), FINALIZED, progress=(current, None))
+    assert [p.pending for p in stored_progress(writer, flow)] == [
+        HeightRange(1, 7),
+        HeightRange(13, 20),
+    ]
 
 
 def test_progress_is_kept_when_adoption_fails(writer, monkeypatch):
@@ -559,7 +816,7 @@ def test_progress_is_kept_when_adoption_fails(writer, monkeypatch):
     monkeypatch.setattr(adoption_module, "bump_data_revision", _broken)
     with pytest.raises(RuntimeError):
         flow.adopt(HeightRange(1, 10), FINALIZED, progress=(current, after))
-    assert stored_progress(writer, flow) == current
+    assert stored_progress(writer, flow) == (current,)
 
 
 # ---- 15分窓の再計算待ち -------------------------------------------------------------------
@@ -641,8 +898,8 @@ def test_inputs_changed_before_write_are_not_adopted(writer, monkeypatch, change
     with pytest.raises(AdoptionConflict, match="input_changed"):
         adopt_chunk(writer, flow.context, result, 1, progress=(progress, None))
     assert snapshot(writer) == calls[0]
-    assert stored_progress(writer, flow) == progress
+    assert stored_progress(writer, flow) == (progress,)
     # 現在の入力から計算し直せば採用できる。
     adopt_chunk(writer, flow.context, result, 1, progress=(progress, None))
     assert metric(writer, flow, "block.count").value == 40
-    assert stored_progress(writer, flow) is None
+    assert stored_progress(writer, flow) == ()

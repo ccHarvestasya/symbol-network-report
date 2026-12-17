@@ -14,7 +14,7 @@
 import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ..acquisition.acquire import AcquisitionResult, RunContext
 from ..acquisition.blocks import EmbeddedTransactionRecord, TransactionRecord
@@ -26,6 +26,7 @@ from ..statistics.metrics import ACC_BLOCK
 from ..statistics.windows import BASE_WINDOW_MS, base_window_start
 from ..storage.aggregates import (
     AdoptOutcome,
+    SeriesBoundary,
     load_series_boundary,
     period_starts,
     save_series_boundary,
@@ -38,6 +39,8 @@ from ..storage.blocks import (
     HeadView,
     apply_block,
     build_block_candidate,
+    head_hash,
+    mark_verified,
     plan_block,
     provisional_heights_above,
     release_provisional,
@@ -57,11 +60,11 @@ from ..storage.errors import AdoptionConflict
 from ..storage.progress import (
     DATA_KINDS,
     apply_coverage,
-    clear_progress,
     confirm_link_boundary,
     load_progress,
     refresh_assignments,
     remove_coverage,
+    replace_progress,
     save_progress,
     update_cursor,
 )
@@ -133,8 +136,11 @@ def _allowed_heights(context: RunContext, finality: Finality) -> tuple[int, int]
 
 
 def _verify_run(connection: sqlite3.Connection, context: RunContext) -> bytes:
+    """実行の照合。オンチェーン処理を保留・停止した実行では、境界・head・統計を変えない（取得設計3.2）。"""
     if context.identity_status is not IdentityStatus.VERIFIED or context.boundary is None:
         raise AdoptionConflict("identity_unverified")
+    if not context.onchain_allowed:
+        raise AdoptionConflict("onchain_not_allowed")
     generation_id = context.generation_id
     if generation_id is None:
         raise AdoptionConflict("generation_mismatch")
@@ -188,7 +194,7 @@ class _Inputs:
     data_revision: int
     settings: tuple[SettingsRange, ...]
     epoch: GenerationEpoch
-    series_boundary: tuple[int, int] | None
+    series_boundary: SeriesBoundary | None
     heads: Mapping[tuple[int, Finality], int]
 
 
@@ -217,7 +223,10 @@ def _verify_inputs(connection: sqlite3.Connection, generation_id: bytes, planned
 
 @dataclass(frozen=True, slots=True)
 class _BoundaryChange:
-    """暫定系列の固定境界の変化。`ranges` は暫定系列に含まれるかどうかが変わり得る高さ。"""
+    """暫定系列の固定境界と実行の変化。
+
+    `ranges` は、暫定系列に含まれるかどうか、またはこの実行で照合済みかどうかが変わる高さ。
+    """
 
     boundary: tuple[int, int]
     changed: bool
@@ -225,12 +234,14 @@ class _BoundaryChange:
     ranges: tuple[HeightRange, ...]
 
 
-def _plan_boundary(reader: HeadReader, boundary: tuple[int, int]) -> _BoundaryChange:
+def _plan_boundary(reader: HeadReader, context: RunContext) -> _BoundaryChange:
     """今回の固定境界の外になった暫定headを外し、前回の境界との差から影響する高さを求める。
 
     以前の暫定高が今回のPを超えた場合は対象外とし、Pが戻っても再取得で確認するまで採用先に戻さない
-    （取得設計3.5）。F以下へ移った暫定headは、確定系で採用するまで残す。
+    （取得設計3.5）。F以下へ移った暫定headは、確定系で採用するまで残す。実行が替われば、残る暫定headも
+    この実行で照合するまで暫定系列に使えない（統計設計2.3）。
     """
+    boundary = _boundary(context)
     previous = load_series_boundary(reader.connection, reader.generation_id)
     released = provisional_heights_above(reader.connection, reader.generation_id, max(boundary))
     for height in released:
@@ -239,10 +250,20 @@ def _plan_boundary(reader: HeadReader, boundary: tuple[int, int]) -> _BoundaryCh
     if previous is not None:
         ranges.extend(
             HeightRange(min(old, new) + 1, max(old, new))
-            for old, new in zip(previous, boundary, strict=True)
+            for old, new in zip(previous.heights, boundary, strict=True)
             if old != new
         )
-    return _BoundaryChange(boundary, previous != boundary, released, tuple(ranges))
+    current = SeriesBoundary(boundary, context.run_id)
+    if previous != current:
+        view = view_for(Finality.PROVISIONAL, boundary)
+        ranges.extend(_span(reader.unverified_in(view, 1, HEIGHT_MAX)))
+    return _BoundaryChange(boundary, previous != current, released, tuple(ranges))
+
+
+def _span(heights: Iterable[int]) -> tuple[HeightRange, ...]:
+    """高さ全体を覆う1つの範囲（空なら空）。"""
+    ordered = sorted(heights)
+    return (HeightRange(ordered[0], ordered[-1]),) if ordered else ()
 
 
 def _apply_boundary(
@@ -437,8 +458,12 @@ def _plan_chunk(
     with read_transaction(connection):
         generation_id, chunk, finality = _verify_context(connection, context, result)
         blocks = _plan_blocks(connection, generation_id, chunk, finality, result)
-        reader = HeadReader(connection, generation_id)
-        boundary = _plan_boundary(reader, _boundary(context))
+        reader = HeadReader(connection, generation_id, context.run_id)
+        boundary = _plan_boundary(reader, context)
+        if finality is Finality.PROVISIONAL:
+            # 内容が同じでも、この実行で照合したことで使えるようになる高さ。
+            confirmed = _span(reader.unverified & blocks.keys())
+            boundary = replace(boundary, ranges=(*boundary.ranges, *confirmed))
         for plan in blocks.values():
             reader.plan(plan)
         changes = [change for plan in blocks.values() for change in plan.changes]
@@ -476,7 +501,7 @@ def _verify_progress(
     """採用したチャンクだけが未処理範囲から除かれることを確認する（保存設計6.1）。
 
     `after` の未処理範囲は、`current` から今回のチャンクを除いた残りと一致しなければならない。保存済みの
-    未処理範囲がある場合は、今回の固定境界で取得できる部分を `current` がすべて引き継ぐことも確認する。
+    未処理範囲と重なる場合は、今回の固定境界で取得できる部分を `current` がすべて引き継ぐことも確認する。
     """
     if current.generation_id != context.generation_id or current.finality is not finality:
         raise AdoptionConflict("progress_mismatch")
@@ -485,28 +510,53 @@ def _verify_progress(
         after is not None and not current.same_target(after)
     ):
         raise AdoptionConflict("progress_mismatch")
-    stored = load_progress(
+    allowed = _allowed_heights(context, finality)
+    for stored in load_progress(
         connection, current.generation_id, current.data_kind, finality, current.scope_key
-    )
-    if stored is None:
-        return
-    low, high = _allowed_heights(context, finality)
-    low, high = max(low, stored.pending.start), min(high, stored.pending.end)
-    if current.width > stored.width or (
-        low <= high and not (current.pending.start <= low and high <= current.pending.end)
     ):
-        raise AdoptionConflict("progress_mismatch")
+        if stored.pending.end < current.pending.start or stored.pending.start > current.pending.end:
+            continue
+        low, high = max(allowed[0], stored.pending.start), min(allowed[1], stored.pending.end)
+        if current.width > stored.width or (
+            low <= high and not (current.pending.start <= low and high <= current.pending.end)
+        ):
+            raise AdoptionConflict("progress_mismatch")
+
+
+def _missed_heights(
+    result: AcquisitionResult, chunk: HeightRange, data_kind: str, adopted: Iterable[int]
+) -> set[int]:
+    """採用したチャンクのうち、実際には採用できなかった高さ（欠損、不正、対象データの未取得）。"""
+    missed = set(range(chunk.start, chunk.end + 1)) - set(adopted)
+    for coverage in result.coverage:
+        if coverage.data_kind == data_kind:
+            for item in coverage.missing_height_ranges:
+                missed.update(range(item.start, item.end + 1))
+    return missed
 
 
 def _apply_progress(
-    connection: sqlite3.Connection, current: ChunkProgress, after: ChunkProgress | None
+    connection: sqlite3.Connection,
+    context: RunContext,
+    current: ChunkProgress,
+    after: ChunkProgress | None,
+    missed: Iterable[int],
 ) -> None:
+    """採用できた高さだけを未処理範囲から除く。採用できなかった高さは、次回読み直す範囲として残す。"""
+    remaining = [
+        replace(
+            current,
+            pending=item,
+            reason="heights_missing",
+            updated_run_id=context.run_id,
+            min_width_failed=False,
+        )
+        for item in _ranges(missed)
+    ]
     if after is not None:
-        save_progress(connection, after)
-        return
-    clear_progress(
-        connection, current.generation_id, current.data_kind, current.finality, current.scope_key
-    )
+        remaining.append(after)
+    allowed = HeightRange(*_allowed_heights(context, current.finality))
+    replace_progress(connection, current, remaining, allowed)
 
 
 def adopt_chunk(
@@ -520,8 +570,8 @@ def adopt_chunk(
 ) -> ChunkAdoption:
     """採用可能な取得結果を1トランザクションで採用する。
 
-    `progress` は (採用前の継続状態, 成功後の状態または完了時None)。成功採用と同時に、処理済みの範囲だけを
-    除いて保存・解除する。`window_limit` を超える影響窓は無効化して再計算待ちに登録する（旧headを現行正常値に
+    `progress` は (採用前の継続状態, 成功後の状態または完了時None)。成功採用と同時に、実際に採用できた高さ
+    だけを除いて保存・解除し、チャンク内の欠損高は別の未処理範囲として残す。`window_limit` を超える影響窓は無効化して再計算待ちに登録する（旧headを現行正常値に
     しない）。候補の計算後に保存済みの入力が変わっていれば `AdoptionConflict("input_changed")` とし、何も
     変えない（呼出側は同じ取得結果から計算し直せる）。
     """
@@ -555,7 +605,8 @@ def adopt_chunk(
                 remove_coverage(connection, generation_id, Finality.PROVISIONAL, data_kind, chunk)
                 update_cursor(connection, generation_id, data_kind, run_id, chunk.start)
         if progress is not None:
-            _apply_progress(connection, *progress)
+            missed = _missed_heights(result, chunk, progress[0].data_kind, plan.blocks)
+            _apply_progress(connection, context, *progress, missed)
         recomputed = apply_recomputation(
             connection, generation_id, plan.recomputation, run_id, now_ms
         )
@@ -660,23 +711,49 @@ def save_shrunk_progress(connection: sqlite3.Connection, progress: ChunkProgress
         save_progress(connection, progress)
 
 
+def _confirm_provisional(
+    reader: HeadReader, context: RunContext, confirmed: Mapping[int, bytes]
+) -> list[int]:
+    """取得元のhashと一致した暫定headを照合済みとして読む。新たに照合した高さを返す。"""
+    allowed = _allowed_heights(context, Finality.PROVISIONAL)
+    matched: list[int] = []
+    for height, block_hash in sorted(confirmed.items()):
+        if not allowed[0] <= height <= allowed[1]:
+            raise AdoptionConflict("height_outside_boundary")
+        stored = head_hash(reader.connection, reader.generation_id, height, Finality.PROVISIONAL)
+        if stored != block_hash:
+            raise AdoptionConflict("provisional_hash_mismatch")
+        if height in reader.unverified:
+            matched.append(height)
+    reader.unverified.difference_update(matched)
+    return matched
+
+
 def recompute_pending(
     connection: sqlite3.Connection,
     context: RunContext,
     now_ms: int,
     limit: int,
+    *,
+    confirmed: Mapping[int, bytes] | None = None,
 ) -> int:
     """再計算待ちの基礎窓・指標期間を現行入力から再計算し、採用と解除を同一トランザクションで行う。
 
-    固定境界が前回の暫定系列と異なれば、影響する窓も対象に加える（チャンクの採用がない実行でも、範囲外に
-    なった暫定値を現行値として残さない）。`limit` を超える窓は再計算待ちにする。戻り値は処理した窓の数。
+    固定境界か実行が前回の暫定系列と異なれば、影響する窓も対象に加える（チャンクの採用がない実行でも、
+    範囲外になった暫定値や未照合の暫定値を現行値として残さない）。`limit` を超える窓と、未照合の暫定headに
+    依存する窓は再計算待ちにする。戻り値は処理した窓の数。
+
+    `confirmed` は、この実行で取得元のhashと照合し、一致した暫定の高さとhash（取得設計3.5の差分照合）。
+    明細を再取得しなくても照合済みとして扱う。保存済みの暫定headと異なれば `AdoptionConflict` とする。
     """
     require_int(limit, 1)
     run_id = context.run_id
     with read_transaction(connection):
         generation_id = _verify_run(connection, context)
-        reader = HeadReader(connection, generation_id)
-        boundary = _plan_boundary(reader, _boundary(context))
+        reader = HeadReader(connection, generation_id, context.run_id)
+        boundary = _plan_boundary(reader, context)
+        matched = _confirm_provisional(reader, context, confirmed or {})
+        boundary = replace(boundary, ranges=(*boundary.ranges, *_span(matched)))
         affected, _ = _targets(reader, (), boundary)
         plan = plan_recomputation(
             reader,
@@ -687,12 +764,19 @@ def recompute_pending(
             pending_windows(connection, generation_id, "metric_period"),
         )
         inputs = _read_inputs(connection, generation_id, reader.used)
-    if not (plan.windows or plan.periods or boundary.changed or boundary.released):
+    if not (
+        plan.windows
+        or any(not period.deferred for period in plan.periods)
+        or boundary.changed
+        or boundary.released
+        or matched
+    ):
         return 0
     with write_transaction(connection):
         _verify_run(connection, context)
         _verify_inputs(connection, generation_id, inputs)
         _apply_boundary(connection, generation_id, boundary, run_id, now_ms)
+        mark_verified(connection, generation_id, Finality.PROVISIONAL, matched, run_id)
         apply_recomputation(connection, generation_id, plan, run_id, now_ms)
         bump_data_revision(connection)
     return len(plan.windows)

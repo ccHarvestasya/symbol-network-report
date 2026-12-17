@@ -22,9 +22,8 @@ from ..acquisition.blocks import (
     BLOCK_IMPORTANCE,
     BLOCK_NEMESIS,
     BLOCK_NORMAL,
-    BODY_VERSIONS,
     KNOWN_BLOCK_VERSIONS,
-    KNOWN_TRANSACTION_TYPES,
+    KNOWN_TRANSACTION_VERSIONS,
     BlockRecord,
     BlockTransactionCheck,
     EmbeddedTransactionRecord,
@@ -160,11 +159,10 @@ def transaction_rows(
 
 
 def _deep_count_known(row: TransactionRow) -> bool:
-    """容量計数での数え方を確認できる取引か。種別・版の欠損、未知の種別、既知版以外は確認できない。"""
-    if row.transaction_type not in KNOWN_TRANSACTION_TYPES or row.version is None:
+    """容量計数での数え方を確認できる取引か。種別・版の欠損、未知の種別、対応版以外の版は確認できない。"""
+    if row.transaction_type is None:
         return False
-    versions = BODY_VERSIONS.get(row.transaction_type)
-    return versions is None or row.version in versions
+    return row.version in KNOWN_TRANSACTION_VERSIONS.get(row.transaction_type, ())
 
 
 def _capacity(
@@ -516,10 +514,19 @@ def _known(columns: Mapping[str, object], evidence: Mapping[str, object]) -> set
     return known
 
 
-def _compare(
-    connection: sqlite3.Connection, old: _Head, candidate: BlockCandidate
-) -> tuple[frozenset[str], bool]:
-    """同じhashの現行headと候補の (矛盾した項目, 既知項目の欠落)。
+@dataclass(frozen=True, slots=True)
+class _Comparison:
+    """同じhashの現行headと候補の比較結果。"""
+
+    conflicts: frozenset[str]
+    lost: bool
+    """現行headで既知の項目が候補で欠けている。"""
+    rows_lost: bool
+    """取引集合は揃っているが、現行headで既知の行の項目が欠けている。"""
+
+
+def _compare(connection: sqlite3.Connection, old: _Head, candidate: BlockCandidate) -> _Comparison:
+    """同じhashの現行headと候補を比較する。
 
     矛盾は、双方で読めた値が異なる場合と、読めた行だけで件数・構造の照合が成立しない場合だけ。欠損・
     不正な行のため照合できない候補は、一時的な取得失敗と同じく欠落として扱う。手数料の照合結果は、値の採否とは
@@ -534,15 +541,15 @@ def _compare(
         and old.columns[name] != candidate.columns[name]
     }
     lost = not _known(old.columns, old.evidence) <= _known(candidate.columns, candidate.evidence)
+    rows_lost = False
     before, after = old.evidence["transactions"], candidate.evidence["transactions"]
     assert isinstance(before, dict) and isinstance(after, dict)
     if before["stored"]:
         if candidate.transactions is not None:
             if bytes.fromhex(before["digest"]) != after["digest"]:
-                conflict, missing = _compare_rows(
+                conflict, rows_lost = _compare_rows(
                     _stored_rows(connection, old.block_revision_id), candidate.transactions
                 )
-                lost = lost or missing
                 if conflict:
                     conflicts.add("transactions")
         elif after["counts_verified"] is False or (
@@ -553,7 +560,7 @@ def _compare(
     assert isinstance(old_statements, dict) and isinstance(new_statements, dict)
     if old_statements["complete"] is True and new_statements["complete"] is False:
         conflicts.add("statements")
-    return frozenset(conflicts), lost
+    return _Comparison(frozenset(conflicts), lost or rows_lost, rows_lost)
 
 
 def _fee_verified(evidence: Mapping[str, object]) -> bool | None:
@@ -580,6 +587,15 @@ def _verified_again(name: str, candidate: BlockCandidate) -> bool:
     if name == FEE_RECONCILIATION:
         return _fee_verified(candidate.evidence) is not None
     return candidate.columns[name] is not None
+
+
+def _unresolved(old: _Head, candidate: BlockCandidate, compared: _Comparison) -> frozenset[str]:
+    """候補で読み直せず、解消を確認できない以前の矛盾。行の項目が欠けた取引集合では解消しない。"""
+    return frozenset(
+        name
+        for name in old.conflicts
+        if not _verified_again(name, candidate) or (name == "transactions" and compared.rows_lost)
+    )
 
 
 def _observed(evidence: Mapping[str, object], names: Iterable[str]) -> dict[str, object]:
@@ -628,10 +644,16 @@ def _kept_candidate(
 
 
 def _conflicted(
-    connection: sqlite3.Connection, old: _Head, candidate: BlockCandidate, found: frozenset[str]
+    connection: sqlite3.Connection,
+    old: _Head,
+    candidate: BlockCandidate,
+    found: frozenset[str],
+    pending: frozenset[str],
 ) -> BlockCandidate:
-    """現行headの値・明細を維持し、矛盾した項目と観測値を根拠に加えた改訂候補を作る。"""
-    pending = {name for name in old.conflicts if not _verified_again(name, candidate)}
+    """現行headの値・明細を維持し、矛盾した項目と観測値を根拠に加えた改訂候補を作る。
+
+    `pending` は以前の矛盾のうち、候補で解消を確認できない項目。記録をそのまま引き継ぐ。
+    """
     observed = _observed(old.evidence, pending)
     for name in found & candidate.columns.keys():
         observed[name] = candidate.columns[name]
@@ -662,12 +684,30 @@ def _set_head(
     finality: Finality,
     block_id: int,
     revision_id: int,
+    run_id: str,
 ) -> None:
     connection.execute(
-        "INSERT INTO block_heads (generation_id, height, finality, block_id, block_revision_id) "
-        "VALUES (?, ?, ?, ?, ?) ON CONFLICT (generation_id, height, finality) DO UPDATE SET "
-        "block_id = excluded.block_id, block_revision_id = excluded.block_revision_id",
-        (candidate.generation_id, candidate.height, finality.value, block_id, revision_id),
+        "INSERT INTO block_heads (generation_id, height, finality, block_id, block_revision_id, "
+        "verified_run_id) VALUES (?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT (generation_id, height, finality) DO UPDATE SET "
+        "block_id = excluded.block_id, block_revision_id = excluded.block_revision_id, "
+        "verified_run_id = excluded.verified_run_id",
+        (candidate.generation_id, candidate.height, finality.value, block_id, revision_id, run_id),
+    )
+
+
+def mark_verified(
+    connection: sqlite3.Connection,
+    generation_id: bytes,
+    finality: Finality,
+    heights: Iterable[int],
+    run_id: str,
+) -> None:
+    """採用headのhashを、この実行で取得元と照合したことを記録する。"""
+    connection.executemany(
+        "UPDATE block_heads SET verified_run_id = ? "
+        "WHERE generation_id = ? AND height = ? AND finality = ?",
+        [(run_id, generation_id, height, finality.value) for height in heights],
     )
 
 
@@ -759,31 +799,33 @@ def _decide(
     """候補の採否と、実際に採用する内容を決める。
 
     手数料の照合は値の採否と分けて判定する。候補が不一致を示せば、値を採用しない場合でも記録する。一致を
-    確認できない候補では、判明している不一致を解除しない。
+    確認できない候補では、判明している不一致を解除しない。既知の項目が欠けて採用しない候補でも、読み直せて
+    採用値と一致した項目の矛盾は解消する（欠けた項目の矛盾は残す）。
     """
     if current is not None and current.content_digest == candidate.content_digest:
         return BlockOutcome.UNCHANGED, candidate
+    carried: set[str] = set()
+    observed: dict[str, object] = {}
     if current is not None and current.block_hash == candidate.block_hash:
-        found, lost = _compare(connection, current, candidate)
+        compared = _compare(connection, current, candidate)
+        found, unresolved = compared.conflicts, _unresolved(current, candidate, compared)
         fee = _fee_verified(candidate.evidence)
         broken = fee is False and _fee_verified(current.evidence) is not False
         if found and finality is Finality.FINALIZED:
             if broken:
                 found |= {FEE_RECONCILIATION}
-            return BlockOutcome.CONFLICT, _conflicted(connection, current, candidate, found)
-        if lost and not found:
+            adopted = _conflicted(connection, current, candidate, found, unresolved)
+            return BlockOutcome.CONFLICT, adopted
+        if compared.lost and not found:
             if broken:
                 found = frozenset({FEE_RECONCILIATION})
-                return BlockOutcome.CONFLICT, _conflicted(connection, current, candidate, found)
+                adopted = _conflicted(connection, current, candidate, found, unresolved)
+                return BlockOutcome.CONFLICT, adopted
             kept = _kept_candidate(connection, current, candidate)
-            if fee is True and FEE_RECONCILIATION in current.conflicts:
-                remaining = current.conflicts - {FEE_RECONCILIATION}
-                kept = _with_conflict(kept, remaining, _observed(current.evidence, remaining))
+            if unresolved != current.conflicts:
+                kept = _with_conflict(kept, unresolved, _observed(current.evidence, unresolved))
             return BlockOutcome.KEPT, kept
-    carried: set[str] = set()
-    observed: dict[str, object] = {}
-    if current is not None and current.block_hash == candidate.block_hash:
-        carried = {name for name in current.conflicts if not _verified_again(name, candidate)}
+        carried = set(unresolved)
         observed = _observed(current.evidence, carried)
     if (
         latest is not None
@@ -909,7 +951,9 @@ def apply_block(connection: sqlite3.Connection, plan: BlockPlan, run_id: str, no
             revision_id = _insert_revision(
                 connection, candidate, finality, block_id, plan.revision, run_id, now_ms
             )
-        _set_head(connection, candidate, finality, block_id, revision_id)
+        _set_head(connection, candidate, finality, block_id, revision_id, run_id)
+    else:
+        mark_verified(connection, gen, finality, (height,), run_id)
     if finality is Finality.FINALIZED and plan.provisional_revision_id is not None:
         release_provisional(connection, gen, (height,))
 
@@ -1098,22 +1142,42 @@ class HeadReader:
     """採用headから統計入力を読む。採用を計画したheadを、保存前に重ねて読むことができる。
 
     `used` は読み出した保存済みheadの改訂で、書込み開始後に入力が変わっていないことの照合に使う。
+    `unverified` は、実行 `run_id` で取得元と照合していない暫定headの高さ。
     """
 
-    def __init__(self, connection: sqlite3.Connection, generation_id: bytes) -> None:
+    def __init__(self, connection: sqlite3.Connection, generation_id: bytes, run_id: str) -> None:
         self.connection = connection
         self.generation_id = generation_id
         self.used: dict[tuple[int, Finality], int] = {}
+        self.unverified: set[int] = {
+            row[0]
+            for row in connection.execute(
+                "SELECT height FROM block_heads WHERE generation_id = ? "
+                "AND finality = 'provisional' AND verified_run_id <> ?",
+                (generation_id, run_id),
+            )
+        }
         self._planned: dict[tuple[int, Finality], _PlannedHead | None] = {}
 
     def plan(self, plan: BlockPlan) -> None:
+        if plan.finality is Finality.PROVISIONAL:
+            self.unverified.discard(plan.height)
         if plan.replaces:
             self._planned[(plan.height, plan.finality)] = _planned_head(plan)
         if plan.finality is Finality.FINALIZED and plan.provisional_revision_id is not None:
             self.release(plan.height)
 
     def release(self, height: int) -> None:
+        self.unverified.discard(height)
         self._planned[(height, Finality.PROVISIONAL)] = None
+
+    def unverified_in(self, view: HeadView, start: int, end: int) -> list[int]:
+        """高さ範囲内で `view` に含まれる、この実行で未照合の暫定headの高さ（昇順）。"""
+        return sorted(
+            height
+            for height in self.unverified
+            if start <= height <= end and view.includes(height, Finality.PROVISIONAL)
+        )
 
     def _planned_facts(self, view: HeadView) -> list[BlockFact]:
         return [

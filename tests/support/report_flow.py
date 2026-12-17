@@ -42,6 +42,8 @@ def settings_candidate(chain: FakeChain, **overrides: object) -> SettingsCandida
         epoch_adjustment_seconds=EPOCH_ADJUSTMENT,
         currency_mosaic_id=CURRENCY,
         currency_divisibility=6,
+        currency_start_height=1,
+        currency_duration=0,
         enable_verifiable_receipts=True,
         block_generation_target_seconds=30,
         max_transactions_per_block=MAX_TRANSACTIONS,

@@ -24,7 +24,7 @@ from .errors import SchemaMismatch
 
 RELEASE_APPLICATION_ID = 0x534E5250  # "SNRP"
 DEVELOPMENT_APPLICATION_ID = 0x534E5244  # "SNRD"
-DEVELOPMENT_SCHEMA_VERSION = 6
+DEVELOPMENT_SCHEMA_VERSION = 7
 DDL_RESOURCES: tuple[str, ...] = ("common.sql", "chain.sql", "aggregate.sql")
 
 

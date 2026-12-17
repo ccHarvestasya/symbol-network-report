@@ -422,6 +422,24 @@ def _decode_settings(row: sqlite3.Row | tuple) -> dict[str, int | bool | str | N
     return values
 
 
+# 通貨のMosaic定義が持つ項目。定義の開始高・有効期間の中だけで使う。
+_CURRENCY_DEFINITION_ITEMS = ("currency_divisibility", "currency_start_height", "currency_duration")
+
+
+def _currency_definition_applies(
+    values: Mapping[str, int | bool | str | None], height: int, *, administered: bool
+) -> bool:
+    """通貨のMosaic定義をこの高さに適用できるか（取得設計6.3）。
+
+    定義の開始高・有効期間（0は無期限）が分かれば、その範囲だけに適用する。不明なら、管理者が登録した
+    適用範囲に限り使う。収集で得た現在の定義だけから、過去の適用を推測しない。
+    """
+    start, duration = values["currency_start_height"], values["currency_duration"]
+    if start is None or duration is None:
+        return administered and (start is None or height >= int(start))
+    return height >= int(start) and (duration == 0 or height < int(start) + int(duration))
+
+
 def settings_ranges(connection: sqlite3.Connection, generation_id: bytes) -> list[SettingsRange]:
     return [
         SettingsRange(generation_id, row[0], row[1], row[2])
@@ -436,10 +454,13 @@ def settings_ranges(connection: sqlite3.Connection, generation_id: bytes) -> lis
 def settings_at(
     connection: sqlite3.Connection, generation_id: bytes, height: int
 ) -> AppliedSettings | None:
-    """高さに採用された設定版。適用根拠のある項目だけに値を渡す。採用範囲がなければNone。"""
+    """高さに採用された設定版。適用根拠のある項目だけに値を渡す。採用範囲がなければNone。
+
+    通貨のMosaic定義の項目は、採用範囲の中でも、定義の開始高・有効期間の外では渡さない。
+    """
     columns = ", ".join(f"s.{name}" for name in SETTING_ITEMS)
     row = connection.execute(
-        f"SELECT r.settings_version, r.evidence_json, {columns} FROM settings_ranges r "
+        f"SELECT r.settings_version, r.evidence_json, r.action_id, {columns} FROM settings_ranges r "
         "JOIN chain_settings s ON s.generation_id = r.generation_id "
         "AND s.settings_version = r.settings_version "
         "WHERE r.generation_id = ? AND r.start_height <= ? "
@@ -450,9 +471,12 @@ def settings_at(
         return None
     evidence = load_json(row[1])
     assert isinstance(evidence, dict)
-    values = _decode_settings(row[2:])
+    values = _decode_settings(row[3:])
+    usable = set(evidence["items"])
+    if not _currency_definition_applies(values, height, administered=row[2] is not None):
+        usable.difference_update(_CURRENCY_DEFINITION_ITEMS)
     return AppliedSettings(
-        row[0], {name: values[name] if name in evidence["items"] else None for name in values}
+        row[0], {name: value if name in usable else None for name, value in values.items()}
     )
 
 

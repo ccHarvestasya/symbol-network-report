@@ -291,17 +291,16 @@ def test_shrunk_progress_is_saved_and_cleared(writer, flow):
     )
     save_shrunk_progress(writer, progress)
     restored = load_progress(writer, flow.generation_id, "blocks", Finality.FINALIZED, b"\x01" * 32)
-    assert restored == progress
+    assert restored == (progress,)
     result = flow.acquire(HeightRange(1, 10), Finality.FINALIZED)
     remaining = after_success(progress, HeightRange(1, 10), flow.context.run_id, LIMITS)
     adopt_chunk(writer, flow.context, result, 1, progress=(progress, remaining))
     restored = load_progress(writer, flow.generation_id, "blocks", Finality.FINALIZED, b"\x01" * 32)
-    assert restored == remaining and restored.pending == HeightRange(11, 20)
+    assert restored == (remaining,) and remaining.pending == HeightRange(11, 20)
     result = flow.acquire(HeightRange(11, 20), Finality.FINALIZED)
     adopt_chunk(writer, flow.context, result, 1, progress=(remaining, None))
     assert (
-        load_progress(writer, flow.generation_id, "blocks", Finality.FINALIZED, b"\x01" * 32)
-        is None
+        load_progress(writer, flow.generation_id, "blocks", Finality.FINALIZED, b"\x01" * 32) == ()
     )
 
 

@@ -4,7 +4,8 @@
 採否を決める。読取りだけで、書込みトランザクションの外で行う。`apply_recomputation` は書込みトランザクション内で、
 計画時の採用先が変わっていないことを照合し、候補の採用と再計算待ちの登録・解除をまとめて行う。確定系列は
 確定headだけ、暫定系列は実行境界のmin(F,P)以下の確定headとF+1..Pの暫定headを重複なく合成する。
-暫定値を確定へ昇格させない。
+暫定値を確定へ昇格させない。別の実行で採用し、この実行で取得元と照合していない暫定headに依存する窓は計算せず、
+照合が済むまで再計算待ちにする。
 """
 
 import sqlite3
@@ -127,6 +128,16 @@ def window_input(reader: HeadReader, view: HeadView, start_ms: int) -> WindowInp
     )
 
 
+def _depends_on_unverified(reader: HeadReader, view: HeadView, window: WindowInput) -> bool:
+    """窓の入力（前後の境界と、時刻不明の有無を調べた高さを含む）に、未照合の暫定headがあるか。"""
+    if window.blocks:
+        low, high = window.blocks[0].height - 1, window.blocks[-1].height + 1
+    else:
+        low = 1 if window.previous is None else window.previous.height
+        high = low if window.following is None else window.following.height
+    return bool(reader.unverified_in(view, low, high))
+
+
 def _manifest(window: WindowInput) -> list[list[object]]:
     return [[b.height, b.block_hash, b.revision, b.finality.value] for b in window.blocks]
 
@@ -183,13 +194,18 @@ def plan_base_window(
     boundary: tuple[int, int] | None,
     start_ms: int,
     evidence: Mapping[str, object],
-) -> BaseWindowPlan:
-    """基礎窓1個を現行headから再構成し、中間値ごとの候補を作る（同一内容なら改訂しない）。"""
+) -> BaseWindowPlan | None:
+    """基礎窓1個を現行headから再構成し、中間値ごとの候補を作る（同一内容なら改訂しない）。
+
+    この実行で未照合の暫定headに依存する窓は計算できないため `None` を返す。
+    """
     if start_ms % BASE_WINDOW_MS:
         raise ValueError("window start not aligned")
     generation_id = reader.generation_id
     view = view_for(finality, boundary)
     window = window_input(reader, view, start_ms)
+    if _depends_on_unverified(reader, view, window):
+        return None
     if (
         not window.blocks
         and window.previous is None
@@ -392,10 +408,14 @@ def standard_periods(base_starts: Iterable[int]) -> list[int]:
 
 @dataclass(frozen=True, slots=True)
 class RecomputationPlan:
-    """再計算1回分の候補。`deferred` は今回処理しない窓で、再計算待ちにする。"""
+    """再計算1回分の候補。`deferred` は今回処理しない窓で、再計算待ちにする。
+
+    `unverified` は `deferred` のうち、未照合の暫定headに依存するため計算できない窓。
+    """
 
     windows: tuple[BaseWindowPlan, ...]
     deferred: tuple[WindowKey, ...]
+    unverified: frozenset[WindowKey]
     periods: tuple[PeriodPlan, ...]
 
 
@@ -429,17 +449,25 @@ def plan_recomputation(
 ) -> RecomputationPlan:
     """基礎窓 `targets` を順に再計算し、依存する30分統計の候補を作る（読取りだけ）。
 
-    `limit` を超える窓は計算せず、再計算待ちにする。`periods` は追加で計算し直す30分統計。基礎窓の
+    `limit` を超える窓は計算せず、再計算待ちにする。未照合の暫定headに依存する窓も待ちにし、`limit` には
+    数えない（照合待ちの窓が、計算できる窓の処理を妨げない）。`periods` は追加で計算し直す30分統計。基礎窓の
     再計算待ちが残る30分統計は採用しない（未修復の値を現行の正常値にしない）。
     """
     connection, generation_id = reader.connection, reader.generation_id
     ordered = tuple(dict.fromkeys(targets))
-    count = len(ordered) if limit is None else limit
-    windows = {
-        (finality, start): plan_base_window(reader, finality, boundary, start, evidence)
-        for finality, start in ordered[:count]
-    }
-    deferred = ordered[count:]
+    windows: dict[WindowKey, BaseWindowPlan] = {}
+    deferred: list[WindowKey] = []
+    unverified: set[WindowKey] = set()
+    for target in ordered:
+        if limit is not None and len(windows) >= limit:
+            deferred.append(target)
+            continue
+        planned = plan_base_window(reader, target[0], boundary, target[1], evidence)
+        if planned is None:
+            deferred.append(target)
+            unverified.add(target)
+        else:
+            windows[target] = planned
     waiting = (
         set(pending_windows(connection, generation_id, "base_window")) - windows.keys()
     ) | set(deferred)
@@ -456,7 +484,9 @@ def plan_recomputation(
             plans.append(
                 plan_standard_period(connection, generation_id, finality, start, evidence, windows)
             )
-    return RecomputationPlan(tuple(windows.values()), deferred, tuple(plans))
+    return RecomputationPlan(
+        tuple(windows.values()), tuple(deferred), frozenset(unverified), tuple(plans)
+    )
 
 
 def apply_recomputation(
@@ -477,7 +507,9 @@ def apply_recomputation(
             "base_window",
             _window_target(finality, start),
             run_id,
-            "budget_exhausted",
+            "provisional_unverified"
+            if (finality, start) in plan.unverified
+            else "budget_exhausted",
             now_ms,
         )
     for window in plan.windows:

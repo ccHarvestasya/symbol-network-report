@@ -8,13 +8,13 @@ coverage_intervalsは世代・データ種別・確定区分・scope_key別の�
 """
 
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, replace
 
 from ..acquisition.acquire import Coverage
 from ..acquisition.boundary import ChunkProgress
 from ..core.canonical import domain_digest
-from ..core.numeric import require_int
+from ..core.numeric import HEIGHT_MAX, HEIGHT_MIN, require_int
 from ..core.quality import Acquisition, Completeness, Finality
 from ..core.ranges import HeightRange, normalize_ranges
 from .codec import dump_json, load_json
@@ -22,6 +22,7 @@ from .codec import dump_json, load_json
 CHAIN_SCOPE_KEY = domain_digest("scope_key", ["chain", "all", 1])
 """オンチェーン明細（条件なし）のscope_key。条件付き取得は別の正準キーにする。"""
 
+_ALL_HEIGHTS = HeightRange(HEIGHT_MIN, HEIGHT_MAX)
 DATA_KINDS = ("blocks", "transactions", "statements")
 _PROTECTED = Completeness.COMPLETE.value
 _OVERRIDING = frozenset({Completeness.COMPLETE.value, Completeness.MISMATCH.value})
@@ -426,16 +427,11 @@ def update_cursor(
 # ---- 縮小チャンク継続状態 ---------------------------------------------------------------------
 
 
-def save_progress(connection: sqlite3.Connection, progress: ChunkProgress) -> None:
-    """縮小を決めた時点・成功採用時に継続状態を保存する（短いトランザクション）。"""
+def _insert_progress(connection: sqlite3.Connection, progress: ChunkProgress) -> None:
     connection.execute(
         "INSERT INTO chunk_progress (generation_id, data_kind, scope_key, finality, pending_start, "
         "pending_end, width, reason, min_width_failed, updated_run_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-        "ON CONFLICT (generation_id, data_kind, scope_key, finality) DO UPDATE SET "
-        "pending_start = excluded.pending_start, pending_end = excluded.pending_end, "
-        "width = excluded.width, reason = excluded.reason, "
-        "min_width_failed = excluded.min_width_failed, updated_run_id = excluded.updated_run_id",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             progress.generation_id,
             progress.data_kind,
@@ -451,45 +447,75 @@ def save_progress(connection: sqlite3.Connection, progress: ChunkProgress) -> No
     )
 
 
+def _outside(
+    progress: ChunkProgress, processed: HeightRange, allowed: HeightRange
+) -> Iterator[ChunkProgress]:
+    """未処理範囲のうち、`processed` の外で `allowed` に含まれる部分。"""
+    pending = progress.pending
+    for start, end in (
+        (pending.start, min(pending.end, processed.start - 1)),
+        (max(pending.start, processed.end + 1), pending.end),
+    ):
+        start, end = max(start, allowed.start), min(end, allowed.end)
+        if start <= end:
+            yield replace(progress, pending=HeightRange(start, end))
+
+
+def replace_progress(
+    connection: sqlite3.Connection,
+    current: ChunkProgress,
+    remaining: Iterable[ChunkProgress],
+    allowed: HeightRange = _ALL_HEIGHTS,
+) -> None:
+    """`current` の未処理範囲の継続状態を `remaining` に置き換える。
+
+    同じ対象の他の未処理範囲は残す。ただし `allowed`（今回の固定境界で取得できる高さ）の外は除く。
+    """
+    target = (current.generation_id, current.data_kind, current.finality, current.scope_key)
+    stored = load_progress(connection, *target)
+    connection.execute(
+        "DELETE FROM chunk_progress WHERE generation_id = ? AND data_kind = ? AND finality = ? "
+        "AND scope_key = ?",
+        (target[0], target[1], target[2].value, target[3]),
+    )
+    for item in stored:
+        for kept in _outside(item, current.pending, allowed):
+            _insert_progress(connection, kept)
+    for item in remaining:
+        _insert_progress(connection, item)
+
+
+def save_progress(connection: sqlite3.Connection, progress: ChunkProgress) -> None:
+    """縮小を決めた時点の継続状態を保存する（短いトランザクション）。"""
+    replace_progress(connection, progress, (progress,))
+
+
 def load_progress(
     connection: sqlite3.Connection,
     generation_id: bytes,
     data_kind: str,
     finality: Finality,
     scope_key: bytes = CHAIN_SCOPE_KEY,
-) -> ChunkProgress | None:
-    row = connection.execute(
-        "SELECT pending_start, pending_end, width, reason, min_width_failed, updated_run_id "
-        "FROM chunk_progress WHERE generation_id = ? AND data_kind = ? AND scope_key = ? "
-        "AND finality = ?",
-        (generation_id, data_kind, scope_key, finality.value),
-    ).fetchone()
-    if row is None:
-        return None
-    return ChunkProgress(
-        generation_id=generation_id,
-        data_kind=data_kind,
-        scope_key=scope_key,
-        finality=finality,
-        pending=HeightRange(row[0], row[1]),
-        width=row[2],
-        reason=row[3],
-        updated_run_id=row[5],
-        min_width_failed=bool(row[4]),
-    )
-
-
-def clear_progress(
-    connection: sqlite3.Connection,
-    generation_id: bytes,
-    data_kind: str,
-    finality: Finality,
-    scope_key: bytes = CHAIN_SCOPE_KEY,
-) -> None:
-    connection.execute(
-        "DELETE FROM chunk_progress WHERE generation_id = ? AND data_kind = ? AND scope_key = ? "
-        "AND finality = ?",
-        (generation_id, data_kind, scope_key, finality.value),
+) -> tuple[ChunkProgress, ...]:
+    """同じ対象の未処理範囲ごとの継続状態（高さの昇順）。"""
+    return tuple(
+        ChunkProgress(
+            generation_id=generation_id,
+            data_kind=data_kind,
+            scope_key=scope_key,
+            finality=finality,
+            pending=HeightRange(row[0], row[1]),
+            width=row[2],
+            reason=row[3],
+            updated_run_id=row[5],
+            min_width_failed=bool(row[4]),
+        )
+        for row in connection.execute(
+            "SELECT pending_start, pending_end, width, reason, min_width_failed, updated_run_id "
+            "FROM chunk_progress WHERE generation_id = ? AND data_kind = ? AND scope_key = ? "
+            "AND finality = ? ORDER BY pending_start",
+            (generation_id, data_kind, scope_key, finality.value),
+        )
     )
 
 

@@ -11,6 +11,7 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import NamedTuple
 
 from ..core.canonical import canonical_json, domain_digest
 from ..core.quality import Acquisition, Completeness, Finality
@@ -469,16 +470,23 @@ def period_starts(
 # ---- 暫定系列の固定境界 -----------------------------------------------------------------------
 
 
+class SeriesBoundary(NamedTuple):
+    """現行の暫定系列を構成した固定境界 (F, P) と、その実行。"""
+
+    heights: tuple[int, int]
+    run_id: str
+
+
 def load_series_boundary(
     connection: sqlite3.Connection, generation_id: bytes
-) -> tuple[int, int] | None:
-    """現行の暫定系列を構成した固定境界 (F, P)。暫定系列がまだなければNone。"""
+) -> SeriesBoundary | None:
+    """現行の暫定系列の固定境界。暫定系列がまだなければNone。"""
     row = connection.execute(
-        "SELECT finalized_height, provisional_ceiling FROM provisional_series_boundaries "
+        "SELECT finalized_height, provisional_ceiling, run_id FROM provisional_series_boundaries "
         "WHERE generation_id = ?",
         (generation_id,),
     ).fetchone()
-    return None if row is None else (row[0], row[1])
+    return None if row is None else SeriesBoundary((row[0], row[1]), row[2])
 
 
 def save_series_boundary(
