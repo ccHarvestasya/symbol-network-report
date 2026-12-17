@@ -22,6 +22,7 @@ from ..acquisition.boundary import ChunkProgress
 from ..core.numeric import HEIGHT_MAX, require_int
 from ..core.quality import Finality, IdentityStatus
 from ..core.ranges import HeightRange
+from ..statistics.basic import BlockFact
 from ..statistics.metrics import ACC_BLOCK
 from ..statistics.windows import BASE_WINDOW_MS, base_window_start
 from ..storage.aggregates import (
@@ -329,30 +330,52 @@ def _changed_head_windows(
 def _boundary_windows(reader: HeadReader, rng: HeightRange) -> set[int]:
     """境界の変化で系列への出入りがあり得る高さと、その隣接高の窓。"""
     result: set[int] = set()
-    previous: tuple[int, int] | None = None
+    previous: tuple[int, int, int] | None = None
     for height, times in sorted(reader.head_times(max(1, rng.start - 1), rng.end + 1).items()):
         for time in times:
             result.add(base_window_start(time))
+        first, last = min(times), max(times)
         if previous is not None and previous[0] + 1 == height:
-            result.update(_windows_between(previous[1], max(times)))
-        previous = (height, min(times))
+            # 時刻順と高さ順が逆転していても、2つの高の間の窓をすべて含める。
+            result.update(_windows_between(min(previous[1], first), max(previous[2], last)))
+        previous = (height, first, last)
     return result
 
 
 def _existing_windows(
-    reader: HeadReader, view: HeadView, finality: Finality, rng: HeightRange
+    reader: HeadReader,
+    view: HeadView,
+    finality: Finality,
+    rng: HeightRange,
+    changed_times: Iterable[int] = (),
 ) -> list[int]:
     """範囲の前後で系列に含まれるheadまでの間にある、採用済みの窓。
 
-    欠損・空の窓は離れた高のheadを境界の根拠にするため、隣接高の窓だけでは足りない。
+    欠損・空の窓は離れた高のheadを境界の根拠にするため、隣接高の窓だけでは足りない。空の窓の境界は時刻で
+    選ぶので、高さの前後に加えて、範囲内のheadと時刻で隣り合うheadまでを含める（時刻順が高さ順と逆転した
+    場合にも、影響する窓を落とさない）。`changed_times` は変化したheadの新旧の時刻。
     """
     before, after = reader.surrounding_times(view, rng.start, rng.end)
+    times = {t for found in reader.head_times(rng.start, rng.end).values() for t in found}
+    times.update(changed_times)
+    if times:
+        earlier = reader.before_time(view, min(times))
+        later = reader.at_or_after_time(view, max(times) + 1)
+        if before is not None:
+            before = None if earlier is None else min(before, _time(earlier), *times)
+        if after is not None:
+            after = None if later is None else max(after, _time(later), *times)
     return period_starts(
         reader.connection,
         base_series(reader.generation_id, ACC_BLOCK, finality),
         None if before is None else base_window_start(before),
         after,
     )
+
+
+def _time(fact: BlockFact) -> int:
+    assert fact.timestamp_utc_ms is not None
+    return fact.timestamp_utc_ms
 
 
 def _targets(
@@ -374,11 +397,18 @@ def _targets(
         ranges = list(boundary.ranges) if provisional else []
         for rng in ranges:
             starts |= _boundary_windows(reader, rng)
-        if selected:
-            heights = [change.height for change in selected]
-            ranges.append(HeightRange(min(heights), max(heights)))
         for rng in ranges:
             starts.update(_existing_windows(reader, view, finality, rng))
+        if selected:
+            heights = [change.height for change in selected]
+            times = [
+                time
+                for change in selected
+                for time in (change.old_timestamp_utc_ms, change.new_timestamp_utc_ms)
+                if time is not None
+            ]
+            rng = HeightRange(min(heights), max(heights))
+            starts.update(_existing_windows(reader, view, finality, rng, times))
         targets.extend((finality, start) for start in sorted(starts))
     return targets, unassigned
 
@@ -523,15 +553,26 @@ def _verify_progress(
             raise AdoptionConflict("progress_mismatch")
 
 
+def _adopted(plan: BlockPlan, data_kind: str) -> bool:
+    """候補の対象データを採用した（同一内容を含む）か。採用値と矛盾した・項目が欠けた候補は採用していない。"""
+    if plan.outcome in (BlockOutcome.ADOPTED, BlockOutcome.UNCHANGED):
+        return True
+    if data_kind == "blocks":
+        return False
+    # 別のデータのために候補を採用しなくても、対象の明細が採用値と一致すれば処理済みとする。
+    return data_kind not in plan.conflicts and data_kind not in plan.incomplete
+
+
 def _missed_heights(
-    result: AcquisitionResult, chunk: HeightRange, data_kind: str, adopted: Iterable[int]
+    result: AcquisitionResult, chunk: HeightRange, data_kind: str, blocks: Mapping[int, BlockPlan]
 ) -> set[int]:
     """採用したチャンクのうち、対象データを実際には採用できなかった高さ。
 
-    ブロックは改訂を採用した高さ、取引・Statementは加えて明細の照合が揃った高さだけを採用済みとする。
+    欠損した高さと、採用値との矛盾・項目の欠落のため候補を採用しなかった高さ。取引・Statementは、取得時の
+    明細の照合が揃わなかった高さも含む。
     """
     requested = set(range(chunk.start, chunk.end + 1))
-    done = set(adopted)
+    done = {height for height, plan in blocks.items() if _adopted(plan, data_kind)}
     for coverage in result.coverage:
         if coverage.data_kind == data_kind and data_kind != "blocks":
             done &= {
@@ -549,12 +590,16 @@ def _apply_progress(
     after: ChunkProgress | None,
     missed: Iterable[int],
 ) -> None:
-    """採用できた高さだけを未処理範囲から除く。採用できなかった高さは、次回読み直す範囲として残す。"""
+    """採用できた高さだけを未処理範囲から除く。採用できなかった高さは、次回読み直す範囲として残す。
+
+    今回のPを超える未処理範囲は、取得せずに保持する（Pが戻れば再開する）。F以下へ移った暫定の範囲は、確定系で
+    独立に取得するため除く（取得設計3.5）。
+    """
     remaining = [
         replace(
             current,
             pending=item,
-            reason="heights_missing",
+            reason="heights_not_adopted",
             updated_run_id=context.run_id,
             min_width_failed=False,
         )
@@ -562,8 +607,8 @@ def _apply_progress(
     ]
     if after is not None:
         remaining.append(after)
-    allowed = HeightRange(*_allowed_heights(context, current.finality))
-    replace_progress(connection, current, remaining, allowed)
+    low, _ = _allowed_heights(context, current.finality)
+    replace_progress(connection, current, remaining, low)
 
 
 def adopt_chunk(
@@ -578,9 +623,10 @@ def adopt_chunk(
     """採用可能な取得結果を1トランザクションで採用する。
 
     `progress` は (採用前の継続状態, 成功後の状態または完了時None)。成功採用と同時に、実際に採用できた高さ
-    だけを除いて保存・解除し、チャンク内の欠損高は別の未処理範囲として残す。`window_limit` を超える影響窓は無効化して再計算待ちに登録する（旧headを現行正常値に
-    しない）。候補の計算後に保存済みの入力が変わっていれば `AdoptionConflict("input_changed")` とし、何も
-    変えない（呼出側は同じ取得結果から計算し直せる）。
+    だけを除いて保存・解除し、チャンク内の採用できなかった高は別の未処理範囲として残す。`window_limit` を
+    超える影響窓は無効化して再計算待ちに登録する（旧headを現行正常値にしない）。候補の計算後に保存済みの
+    入力が変わっていれば `AdoptionConflict("input_changed")` とし、何も変えない（呼出側は同じ取得結果から
+    計算し直せる）。
     """
     require_int(now_ms, 0)
     if window_limit is not None:
@@ -638,7 +684,8 @@ def _coverage_heights(data_kind: str, adoptions: Mapping[int, BlockPlan]) -> dic
     """採用改訂の内容とcoverageを一致させるための高さの区分。
 
     ブロックの区間は存在とhash連結を示すので、hashが置き換わった高さだけ以前の状態を破棄する（項目の
-    矛盾は改訂の根拠と指標の品質で示す）。取引・Statementの区間は採用改訂が持つ内容を示す。
+    矛盾は改訂の根拠と指標の品質で示す）。取引・Statementの区間は採用改訂が持つ内容を示す。値を採用しない
+    候補でも、読み直して以前の矛盾を解消した高さは、改訂と同じく新しい状態にする。
     """
     if data_kind == "blocks":
         return {
@@ -653,7 +700,7 @@ def _coverage_heights(data_kind: str, adoptions: Mapping[int, BlockPlan]) -> dic
         }
     result: dict[str, list[int]] = {"replaced": [], "kept": [], "conflicting": []}
     for height, adoption in adoptions.items():
-        if adoption.outcome is BlockOutcome.ADOPTED:
+        if adoption.outcome is BlockOutcome.ADOPTED or data_kind in adoption.resolved:
             result["replaced"].append(height)
         elif adoption.outcome is BlockOutcome.CONFLICT and data_kind in adoption.conflicts:
             result["conflicting"].append(height)

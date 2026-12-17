@@ -350,6 +350,10 @@ class BlockPlan:
     finality: Finality
     outcome: BlockOutcome
     conflicts: frozenset[str]
+    resolved: frozenset[str]
+    """同じブロックの現行headにあった矛盾のうち、読み直して採用値と一致し、解消した項目。"""
+    incomplete: frozenset[str]
+    """候補で既知の項目が欠け、採用値との一致を確認できなかった明細（`transactions`）。"""
     replaces: bool
     finalized_revision_id: int | None
     provisional_revision_id: int | None
@@ -795,36 +799,39 @@ def _decide(
     latest: _Latest | None,
     candidate: BlockCandidate,
     finality: Finality,
-) -> tuple[BlockOutcome, BlockCandidate]:
-    """候補の採否と、実際に採用する内容を決める。
+) -> tuple[BlockOutcome, BlockCandidate, frozenset[str]]:
+    """候補の採否、実際に採用する内容、既知の項目が欠けて一致を確認できなかった明細を決める。
 
     手数料の照合は値の採否と分けて判定する。候補が不一致を示せば、値を採用しない場合でも記録する。一致を
     確認できない候補では、判明している不一致を解除しない。既知の項目が欠けて採用しない候補でも、読み直せて
     採用値と一致した項目の矛盾は解消する（欠けた項目の矛盾は残す）。
     """
     if current is not None and current.content_digest == candidate.content_digest:
-        return BlockOutcome.UNCHANGED, candidate
+        return BlockOutcome.UNCHANGED, candidate, frozenset()
+    incomplete: frozenset[str] = frozenset()
     carried: set[str] = set()
     observed: dict[str, object] = {}
     if current is not None and current.block_hash == candidate.block_hash:
         compared = _compare(connection, current, candidate)
         found, unresolved = compared.conflicts, _unresolved(current, candidate, compared)
+        if compared.rows_lost:
+            incomplete = frozenset({"transactions"})
         fee = _fee_verified(candidate.evidence)
         broken = fee is False and _fee_verified(current.evidence) is not False
         if found and finality is Finality.FINALIZED:
             if broken:
                 found |= {FEE_RECONCILIATION}
             adopted = _conflicted(connection, current, candidate, found, unresolved)
-            return BlockOutcome.CONFLICT, adopted
+            return BlockOutcome.CONFLICT, adopted, incomplete
         if compared.lost and not found:
             if broken:
                 found = frozenset({FEE_RECONCILIATION})
                 adopted = _conflicted(connection, current, candidate, found, unresolved)
-                return BlockOutcome.CONFLICT, adopted
+                return BlockOutcome.CONFLICT, adopted, incomplete
             kept = _kept_candidate(connection, current, candidate)
             if unresolved != current.conflicts:
                 kept = _with_conflict(kept, unresolved, _observed(current.evidence, unresolved))
-            return BlockOutcome.KEPT, kept
+            return BlockOutcome.KEPT, kept, incomplete
         carried = set(unresolved)
         observed = _observed(current.evidence, carried)
     if (
@@ -836,7 +843,7 @@ def _decide(
         observed[FEE_RECONCILIATION] = False
     if carried:
         candidate = _with_conflict(candidate, carried, observed)
-    return BlockOutcome.ADOPTED, candidate
+    return BlockOutcome.ADOPTED, candidate, incomplete
 
 
 def plan_block(
@@ -865,7 +872,7 @@ def plan_block(
             raise AdoptionConflict("height_already_finalized")
         current = provisional
     latest = _latest_revision(connection, candidate)
-    outcome, adopted = _decide(connection, current, latest, candidate, finality)
+    outcome, adopted, incomplete = _decide(connection, current, latest, candidate, finality)
     replaces = current is None or current.content_digest != adopted.content_digest
     if not replaces and outcome is BlockOutcome.ADOPTED:
         outcome = BlockOutcome.UNCHANGED
@@ -911,6 +918,10 @@ def plan_block(
         conflicts=_conflict_fields(adopted.evidence)
         if outcome is BlockOutcome.CONFLICT
         else frozenset(),
+        resolved=current.conflicts - _conflict_fields(adopted.evidence)
+        if current is not None and current.block_hash == adopted.block_hash
+        else frozenset(),
+        incomplete=incomplete,
         replaces=replaces,
         finalized_revision_id=None if finalized is None else finalized.block_revision_id,
         provisional_revision_id=None if provisional is None else provisional.block_revision_id,

@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from ..acquisition.acquire import Coverage
 from ..acquisition.boundary import ChunkProgress
 from ..core.canonical import domain_digest
-from ..core.numeric import HEIGHT_MAX, HEIGHT_MIN, require_int
+from ..core.numeric import HEIGHT_MIN, require_int
 from ..core.quality import Acquisition, Completeness, Finality
 from ..core.ranges import HeightRange, normalize_ranges
 from .codec import dump_json, load_json
@@ -22,7 +22,6 @@ from .codec import dump_json, load_json
 CHAIN_SCOPE_KEY = domain_digest("scope_key", ["chain", "all", 1])
 """オンチェーン明細（条件なし）のscope_key。条件付き取得は別の正準キーにする。"""
 
-_ALL_HEIGHTS = HeightRange(HEIGHT_MIN, HEIGHT_MAX)
 DATA_KINDS = ("blocks", "transactions", "statements")
 _PROTECTED = Completeness.COMPLETE.value
 _OVERRIDING = frozenset({Completeness.COMPLETE.value, Completeness.MISMATCH.value})
@@ -447,16 +446,14 @@ def _insert_progress(connection: sqlite3.Connection, progress: ChunkProgress) ->
     )
 
 
-def _outside(
-    progress: ChunkProgress, processed: HeightRange, allowed: HeightRange
-) -> Iterator[ChunkProgress]:
-    """未処理範囲のうち、`processed` の外で `allowed` に含まれる部分。"""
+def _outside(progress: ChunkProgress, processed: HeightRange, low: int) -> Iterator[ChunkProgress]:
+    """未処理範囲のうち、`processed` の外で `low` 以上の部分。"""
     pending = progress.pending
     for start, end in (
         (pending.start, min(pending.end, processed.start - 1)),
         (max(pending.start, processed.end + 1), pending.end),
     ):
-        start, end = max(start, allowed.start), min(end, allowed.end)
+        start = max(start, low)
         if start <= end:
             yield replace(progress, pending=HeightRange(start, end))
 
@@ -465,11 +462,11 @@ def replace_progress(
     connection: sqlite3.Connection,
     current: ChunkProgress,
     remaining: Iterable[ChunkProgress],
-    allowed: HeightRange = _ALL_HEIGHTS,
+    low: int = HEIGHT_MIN,
 ) -> None:
     """`current` の未処理範囲の継続状態を `remaining` に置き換える。
 
-    同じ対象の他の未処理範囲は残す。ただし `allowed`（今回の固定境界で取得できる高さ）の外は除く。
+    同じ対象の他の未処理範囲は、次回幅を含めて残す。ただし `low` 未満（確定系へ移った暫定高）は除く。
     """
     target = (current.generation_id, current.data_kind, current.finality, current.scope_key)
     stored = load_progress(connection, *target)
@@ -479,7 +476,7 @@ def replace_progress(
         (target[0], target[1], target[2].value, target[3]),
     )
     for item in stored:
-        for kept in _outside(item, current.pending, allowed):
+        for kept in _outside(item, current.pending, low):
             _insert_progress(connection, kept)
     for item in remaining:
         _insert_progress(connection, item)

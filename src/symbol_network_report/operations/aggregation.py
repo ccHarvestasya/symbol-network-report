@@ -101,6 +101,13 @@ def view_for(finality: Finality, boundary: tuple[int, int] | None) -> HeadView:
     return HeadView(boundary[0], boundary[1])
 
 
+def _empty_span(previous: BlockFact | None, following: BlockFact | None) -> tuple[int, int]:
+    """空の窓の前後の境界が挟む高さ。時刻順と高さ順が逆転していても、低い方から高い方までとする。"""
+    start = 1 if previous is None else previous.height
+    end = start if following is None else following.height
+    return min(start, end), max(start, end)
+
+
 def window_input(reader: HeadReader, view: HeadView, start_ms: int) -> WindowInput:
     end_ms = start_ms + BASE_WINDOW_MS
     blocks = reader.in_time(view, start_ms, end_ms)
@@ -114,9 +121,7 @@ def window_input(reader: HeadReader, view: HeadView, start_ms: int) -> WindowInp
     else:
         previous = reader.before_time(view, start_ms)
         following = reader.at_or_after_time(view, end_ms)
-        low = 1 if previous is None else previous.height
-        high = following.height if following is not None else low
-        unassigned = reader.unassigned(view, low, high)
+        unassigned = reader.unassigned(view, *_empty_span(previous, following))
     return WindowInput(
         start_ms=start_ms,
         end_ms=end_ms,
@@ -130,11 +135,17 @@ def window_input(reader: HeadReader, view: HeadView, start_ms: int) -> WindowInp
 
 def _depends_on_unverified(reader: HeadReader, view: HeadView, window: WindowInput) -> bool:
     """窓の入力（前後の境界と、時刻不明の有無を調べた高さを含む）に、未照合の暫定headがあるか。"""
+    if any(
+        block is not None
+        and block.finality is Finality.PROVISIONAL
+        and block.height in reader.unverified
+        for block in (window.previous, *window.blocks, window.following)
+    ):
+        return True
     if window.blocks:
         low, high = window.blocks[0].height - 1, window.blocks[-1].height + 1
     else:
-        low = 1 if window.previous is None else window.previous.height
-        high = low if window.following is None else window.following.height
+        low, high = _empty_span(window.previous, window.following)
     return bool(reader.unverified_in(view, low, high))
 
 

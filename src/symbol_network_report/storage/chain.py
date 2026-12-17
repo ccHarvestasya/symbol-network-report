@@ -426,18 +426,26 @@ def _decode_settings(row: sqlite3.Row | tuple) -> dict[str, int | bool | str | N
 _CURRENCY_DEFINITION_ITEMS = ("currency_divisibility", "currency_start_height", "currency_duration")
 
 
-def _currency_definition_applies(
-    values: Mapping[str, int | bool | str | None], height: int, *, administered: bool
-) -> bool:
-    """通貨のMosaic定義をこの高さに適用できるか（取得設計6.3）。
+# 通貨の現在のMosaic定義を読んだことだけを示す根拠（取得層の確認元）。適用範囲の根拠にはならない。
+_CURRENT_DEFINITION = "rest_mosaic"
 
-    定義の開始高・有効期間（0は無期限）が分かれば、その範囲だけに適用する。不明なら、管理者が登録した
-    適用範囲に限り使う。収集で得た現在の定義だけから、過去の適用を推測しない。
+
+def _currency_definition_applies(
+    values: Mapping[str, int | bool | str | None], height: int, *, range_confirmed: bool
+) -> bool:
+    """通貨のMosaic定義の項目をこの高さに適用できるか（取得設計6.3、保存設計3.1）。
+
+    定義の開始高・有効期間（0は無期限）が分かれば、必ずその範囲に限る。どちらかが不明なら、採用範囲そのものの
+    根拠（世代の設定資料、管理者の登録など）が確認されている場合だけ使う。現在の定義を読んだことだけから、
+    過去の適用を推測しない。
     """
     start, duration = values["currency_start_height"], values["currency_duration"]
-    if start is None or duration is None:
-        return administered and (start is None or height >= int(start))
-    return height >= int(start) and (duration == 0 or height < int(start) + int(duration))
+    if start is not None:
+        if height < int(start):
+            return False
+        if duration:
+            return height < int(start) + int(duration)
+    return (start is not None and duration is not None) or range_confirmed
 
 
 def settings_ranges(connection: sqlite3.Connection, generation_id: bytes) -> list[SettingsRange]:
@@ -472,9 +480,17 @@ def settings_at(
     evidence = load_json(row[1])
     assert isinstance(evidence, dict)
     values = _decode_settings(row[3:])
-    usable = set(evidence["items"])
-    if not _currency_definition_applies(values, height, administered=row[2] is not None):
-        usable.difference_update(_CURRENCY_DEFINITION_ITEMS)
+    items = evidence["items"]
+    usable = {
+        name
+        for name, reason in items.items()
+        if name not in _CURRENCY_DEFINITION_ITEMS
+        or _currency_definition_applies(
+            values,
+            height,
+            range_confirmed=row[2] is not None or reason != _CURRENT_DEFINITION,
+        )
+    }
     return AppliedSettings(
         row[0], {name: value if name in usable else None for name, value in values.items()}
     )
