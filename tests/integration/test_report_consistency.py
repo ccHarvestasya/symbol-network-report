@@ -407,6 +407,60 @@ def test_distant_empty_windows_follow_new_height_without_time(writer):
     assert distant_windows(writer, flow, FINALIZED) == ([True] * 3, [False] * 3)
 
 
+def chain_with_minutes(minutes, finalized=30):
+    """`minutes` の高はその分数（FIRSTの開始から）、それ以外は通常の時刻を持つチェーン。"""
+    chain = FakeChain(height=30, finalized=finalized)
+    for height, value in minutes.items():
+        chain.blocks[height]["block"]["timestamp"] = Int64(round(value * 60_000))
+    return chain
+
+
+def spread(start, end, minute):
+    return {height: minute + height / 60 for height in range(start, end + 1)}
+
+
+@pytest.mark.parametrize("finality", [FINALIZED, PROVISIONAL])
+@pytest.mark.parametrize(
+    ("minutes", "late", "count", "known"),
+    [
+        # 空の窓の直前（高23）が直後（高18）より高い。
+        ({**spread(18, 30, 120), 18: 61, 23: 11}, (21, 25), 0, None),
+        # 空の窓の前後（高17と高23）の間に、時刻が窓の後の高（高18〜22）がある。
+        ({**spread(18, 30, 120), 23: 61}, (21, 25), 0, None),
+        # 空だった窓に入る高（高23）が、直後の高（高18）より高い。隣の高22は未取得。
+        ({**spread(18, 30, 61), 23: 40}, (23, 23), 0, 1),
+        # 窓に加わる高（高24）と窓内の高の間に、時刻が窓の後の高（高22）がある。
+        ({**spread(18, 21, 31), **spread(22, 30, 90), 24: 50}, (24, 24), 4, 5),
+    ],
+)
+def test_complete_window_is_withdrawn_when_time_order_contradicts(
+    writer, finality, minutes, late, count, known
+):
+    """完全と採用した窓でも、後から時刻順の逆転が分かれば、取得順によらず完全のままにしない。"""
+    provisional = finality is PROVISIONAL
+    flow = begin(writer, chain_with_minutes(minutes, 17 if provisional else 30))
+    first_end = 22 if count else 18
+    if provisional:
+        flow.adopt(HeightRange(1, 17), FINALIZED)
+    flow.adopt(HeightRange(18 if provisional else 1, first_end), finality)
+    before = metric(writer, flow, "block.count", finality, SECOND)
+    assert (before.completeness, before.value) == (Completeness.COMPLETE, count)
+    flow.adopt(HeightRange(*late), finality)
+    after = metric(writer, flow, "block.count", finality, SECOND)
+    assert (after.completeness, after.value) == (Completeness.MISMATCH, known)
+    assert "timestamp_order_mismatch" in after.codes
+    assert not after.pending
+
+
+def test_missing_heights_do_not_withdraw_complete_window(writer):
+    """時刻順の矛盾がない欠損では、完全な確定値を維持する。"""
+    flow = begin(writer, chain_with_minutes(spread(18, 30, 61)))
+    flow.adopt(HeightRange(1, 18), FINALIZED)
+    flow.adopt(HeightRange(21, 25), FINALIZED)
+    value = metric(writer, flow, "block.count", FINALIZED, SECOND)
+    assert (value.completeness, value.value) == (Completeness.COMPLETE, 0)
+
+
 def test_unverified_windows_do_not_consume_recomputation_budget(writer):
     flow = provisional_flow(writer)
     later = start(writer, FakeChain(height=70, finalized=25))

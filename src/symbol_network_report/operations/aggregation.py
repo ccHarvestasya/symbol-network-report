@@ -113,22 +113,36 @@ def window_input(reader: HeadReader, view: HeadView, start_ms: int) -> WindowInp
     blocks = reader.in_time(view, start_ms, end_ms)
     previous: BlockFact | None
     following: BlockFact | None
+    reversed_neighbours: list[BlockFact] = []
     if blocks:
         first, last = blocks[0].height, blocks[-1].height
         previous = reader.at(view, first - 1) if first > 1 else None
         following = reader.at(view, last + 1)
-        unassigned = reader.unassigned(view, first, last + 1)
+        span = reader.in_heights(view, first, last + 1)
+        if previous is None or following is None or last - first + 1 != len(blocks):
+            # 高さの隣接で境界を確認できない窓だけ、時刻で隣り合うheadとの順序を確かめる。
+            earlier = reader.before_time(view, start_ms)
+            later = reader.at_or_after_time(view, end_ms)
+            if earlier is not None and earlier.height > first:
+                reversed_neighbours.append(earlier)
+            if later is not None and later.height < last:
+                reversed_neighbours.append(later)
     else:
         previous = reader.before_time(view, start_ms)
         following = reader.at_or_after_time(view, end_ms)
-        unassigned = reader.unassigned(view, *_empty_span(previous, following))
+        span = reader.in_heights(view, *_empty_span(previous, following))
+    edges = {block.height for block in (previous, *blocks, following) if block is not None}
     return WindowInput(
         start_ms=start_ms,
         end_ms=end_ms,
         blocks=tuple(blocks),
         previous=previous,
         following=following,
-        span_unassigned=unassigned,
+        span_unassigned=sum(fact.timestamp_utc_ms is None for fact in span),
+        span_outside=sum(
+            fact.timestamp_utc_ms is not None and fact.height not in edges for fact in span
+        ),
+        reversed_neighbours=tuple(reversed_neighbours),
         transactions=reader.transactions(blocks),
     )
 
@@ -139,7 +153,12 @@ def _depends_on_unverified(reader: HeadReader, view: HeadView, window: WindowInp
         block is not None
         and block.finality is Finality.PROVISIONAL
         and block.height in reader.unverified
-        for block in (window.previous, *window.blocks, window.following)
+        for block in (
+            window.previous,
+            *window.blocks,
+            window.following,
+            *window.reversed_neighbours,
+        )
     ):
         return True
     if window.blocks:

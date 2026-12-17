@@ -1280,10 +1280,6 @@ class HeadReader:
         found.extend(islice(self._stored(rows), 1))
         return min(found, key=_time_order, default=None)
 
-    def unassigned(self, view: HeadView, start: int, end: int) -> int:
-        """高さ範囲内で、UTC時刻が不明なためどの窓にも帰属できないheadの数。"""
-        return sum(fact.timestamp_utc_ms is None for fact in self.in_heights(view, start, end))
-
     def transactions(self, blocks: Iterable[BlockFact]) -> dict[int, tuple[TxFact, ...]]:
         """明細を保存したブロック改訂の取引（統計入力）。"""
         result: dict[int, tuple[TxFact, ...]] = {}

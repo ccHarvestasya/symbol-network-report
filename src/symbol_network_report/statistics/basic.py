@@ -77,7 +77,9 @@ class WindowInput:
     """基礎窓1個の入力。`blocks` は時刻が窓内の採用head（高さ順）。
 
     `previous`/`following` は窓の直前・直後の高さのhead（空の窓では時刻境界の前後）。`span_unassigned`
-    は窓の高さ範囲内でUTC時刻が不明なheadの数。
+    は窓の高さ範囲内でUTC時刻が不明なheadの数、`span_outside` は同じ範囲内で時刻が窓の外にあるheadの数。
+    `reversed_neighbours` は、窓と時刻で隣り合う窓外のheadのうち、窓内の高と高さの順が逆転しているもの
+    （高さの隣接で境界を確認できない窓だけ調べる）。
     """
 
     start_ms: int
@@ -86,6 +88,8 @@ class WindowInput:
     previous: BlockFact | None
     following: BlockFact | None
     span_unassigned: int = 0
+    span_outside: int = 0
+    reversed_neighbours: tuple[BlockFact, ...] = ()
     transactions: Mapping[int, tuple[TxFact, ...]] = field(default_factory=dict)
 
 
@@ -146,7 +150,8 @@ def window_quality(window: WindowInput) -> WindowQuality:
     """時刻境界の前後の隣接高・時刻・ハッシュ連結から窓の完全性を決める（取得設計4.5と同じ規則）。
 
     直後の高のheadがない場合は、さらに窓へ入るブロックがあり得るため `awaiting_finalization`（部分）。
-    欠損高・時刻不明は `gap`、時刻順・連結の矛盾は `mismatch`。
+    欠損高・時刻不明は `gap`、時刻順・連結の矛盾は `mismatch`。高さが連続しない場合も、既知のheadの時刻順が
+    高さ順と矛盾すれば、欠損ではなく矛盾とする。
     """
     codes: list[str] = []
     blocks = window.blocks
@@ -192,6 +197,8 @@ def window_quality(window: WindowInput) -> WindowQuality:
             codes.append("coverage_unverified")
         elif following.previous_block_hash != previous.block_hash:
             codes.append("block_link_mismatch")
+    if _order_contradicted(window):
+        codes.append("timestamp_order_mismatch")
     if window.span_unassigned:
         codes.append("time_unassigned")
     if any(
@@ -222,6 +229,19 @@ def window_quality(window: WindowInput) -> WindowQuality:
         provisional_heights=_height_range(provisional),
         previous=_ref(previous),
         following=_ref(following),
+    )
+
+
+def _order_contradicted(window: WindowInput) -> bool:
+    """窓の時刻境界の前後にあるheadの高さが、時刻順と逆転しているか。"""
+    if window.span_outside or window.reversed_neighbours:
+        return True
+    previous, following = window.previous, window.following
+    return (
+        not window.blocks
+        and previous is not None
+        and following is not None
+        and previous.height >= following.height
     )
 
 
