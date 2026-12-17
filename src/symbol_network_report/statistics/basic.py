@@ -78,7 +78,7 @@ class WindowInput:
 
     `previous`/`following` は窓の直前・直後の高さのhead（空の窓では時刻境界の前後）。`span_unassigned`
     は窓の高さ範囲内でUTC時刻が不明なheadの数。`order_evidence` は、高さ順では窓の範囲内なのに時刻が窓の外に
-    あるなど、時刻順が高さ順と矛盾することを示す窓外のheadか採用前の固定F（矛盾を示すのに足りるものだけ）。
+    あるなど、時刻順が高さ順と矛盾することを示す窓外のheadか固定F（矛盾を示すのに足りるものだけ）。
     """
 
     start_ms: int

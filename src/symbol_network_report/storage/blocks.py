@@ -56,7 +56,7 @@ from .errors import AdoptionConflict
 _ADOPTABLE = (Finality.FINALIZED, Finality.PROVISIONAL)
 
 FIXED_FINALIZED_REVISION = 0
-"""時刻順の矛盾の根拠にした、採用前の固定Fの改訂番号（採用した改訂は1から始まる）。"""
+"""時刻順の矛盾の根拠にした固定Fの改訂番号（採用した改訂は1から始まる）。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1170,7 +1170,7 @@ def _planned_head(plan: BlockPlan) -> _PlannedHead:
 
 
 def fixed_finalized_fact(height: int, block_hash: bytes, timestamp_utc_ms: int) -> BlockFact:
-    """実行開始時に照合した固定F。採用前でも時刻順の照合に使う。改訂はないので0とする。"""
+    """実行開始時に照合した固定F。採用した明細とは別の根拠なので、改訂は0とする。"""
     return BlockFact(
         height=height,
         block_hash=block_hash,
@@ -1239,7 +1239,7 @@ class HeadReader:
 
     `used` は読み出した保存済みheadの改訂で、書込み開始後に入力が変わっていないことの照合に使う。
     `unverified` は、実行 `run_id` で取得元と照合していない暫定headの高さ。`fixed` は、この実行で照合した
-    固定F。時刻が分かる高Fの確定headがない間だけ、時刻順の照合に加える（窓のブロックや境界には使わない）。
+    固定F。高Fの確定headで同じ時刻を確認できるまで、時刻順の照合に加える（窓のブロックや境界には使わない）。
     """
 
     def __init__(
@@ -1398,12 +1398,15 @@ class HeadReader:
         return result
 
     def fixed(self, view: HeadView) -> BlockFact | None:
-        """`view` の範囲にあり、時刻が分かる確定headをまだ採用していない固定F。"""
+        """`view` の範囲にあり、同じ時刻の確定headをまだ採用していない固定F。
+
+        高Fを採用しても時刻が不明か異なれば、明細の時刻だけで固定Fとの矛盾を打ち消さない。
+        """
         fixed = self._fixed
         if fixed is None or not view.includes(fixed.height, Finality.FINALIZED):
             return None
         head = self.at(view, fixed.height)
-        return fixed if head is None or head.timestamp_utc_ms is None else None
+        return fixed if head is None or head.timestamp_utc_ms != fixed.timestamp_utc_ms else None
 
     def _time_order(self, view: HeadView) -> _TimeOrder:
         """`view` の全headの時刻の索引。計画したheadを含む。計画が変わるまで使い回す。"""
@@ -1438,8 +1441,9 @@ class HeadReader:
     ) -> tuple[BlockFact, ...]:
         """窓（高 `low`〜`high`）より低いのに時刻が窓の後のhead、高いのに窓の前のhead。
 
-        それぞれ最も低い高の1件。どちらもなければ、採用前の固定Fと、窓の時刻境界を挟んで順序が逆転する
+        それぞれ最も低い高の1件。どちらもなければ、固定Fと、窓の時刻境界を挟んで順序が逆転する
         headの組を返す（なければ空）。固定Fは、逆転がなければ窓の中の時刻でも矛盾ではない（未取得の高）。
+        高Fのheadの時刻が固定Fと異なり、その間に境界がある場合も、境界の前後を決められないので矛盾とする。
         """
         if view in self._ordered:
             return ()
@@ -1451,9 +1455,9 @@ class HeadReader:
         time = _time_order(fixed)[0]
         for boundary_ms in (start_ms, end_ms):
             other = (
-                order.lowest_late(fixed.height, boundary_ms)
+                order.lowest_late(fixed.height + 1, boundary_ms)
                 if time < boundary_ms
-                else order.lowest_early(fixed.height, boundary_ms)
+                else order.lowest_early(fixed.height - 1, boundary_ms)
             )
             if other is not None:
                 return (*self._facts_at(view, (other,)), fixed)
@@ -1464,10 +1468,16 @@ class HeadReader:
         return tuple(sorted((f for f in facts if f is not None), key=lambda fact: fact.height))
 
     def fixed_in_order(self, view: HeadView) -> bool:
-        """採用前の固定Fの時刻が、高さで前後のheadの時刻の間にあるか（固定Fを除く順序は別に確かめる）。"""
+        """固定Fの時刻が、高Fの明細と食い違わず、高さで前後のheadの時刻の間にあるか。
+
+        固定Fを除く順序は別に確かめる。
+        """
         fixed = self.fixed(view)
         if fixed is None:
             return True
+        head = self.at(view, fixed.height)
+        if head is not None and head.timestamp_utc_ms is not None:
+            return False
         before, after = self.surrounding_times(view, fixed.height, fixed.height)
         time = _time_order(fixed)[0]
         return (
@@ -1492,7 +1502,7 @@ class HeadReader:
         return all(a < b for a, b in zip(sequence, sequence[1:], strict=False))
 
     def reversed_times(self, view: HeadView, start: int, end: int) -> set[int]:
-        """`start` 以上の高の最も早い時刻と、`end` 以下の高の最も遅い時刻。採用前の固定Fの時刻も含む。"""
+        """`start` 以上の高の最も早い時刻と、`end` 以下の高の最も遅い時刻。照合に使う固定Fの時刻も含む。"""
         fixed = self.fixed(view)
         times = self._time_order(view).extremes(start, end)
         return times if fixed is None else times | {_time_order(fixed)[0]}

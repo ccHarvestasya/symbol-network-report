@@ -241,7 +241,7 @@ class _BoundaryChange:
 def _head_reader(
     connection: sqlite3.Connection, generation_id: bytes, context: RunContext
 ) -> HeadReader:
-    """保存済みheadの読取り。実行開始時に照合した固定Fの時刻を、高Fの採用前でも順序の照合に使う。"""
+    """保存済みheadの読取り。実行開始時に照合した固定Fの時刻も、順序の照合に使う。"""
     boundary, check = context.boundary, context.finalization
     epoch = generation_epoch(connection, generation_id).epoch_adjustment_seconds
     fixed = None
@@ -441,7 +441,7 @@ def _disordered(
 def _fixed_windows(reader: HeadReader, view: HeadView, finality: Finality) -> set[int]:
     """固定Fが替わった実行で計算し直す、採用済みの窓。
 
-    前の固定Fを採用前のまま時刻順の矛盾の根拠にした窓と、今回の固定Fと時刻順が矛盾し得る窓。
+    前の固定Fを時刻順の矛盾の根拠にした窓と、今回の固定Fと時刻順が矛盾し得る窓。
     """
     series = base_series(reader.generation_id, ACC_BLOCK, finality)
     result: set[int] = set()

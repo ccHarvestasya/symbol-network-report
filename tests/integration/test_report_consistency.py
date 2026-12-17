@@ -623,7 +623,12 @@ def test_windows_recover_when_no_order_contradiction_remains(writer):
         assert "order_evidence" not in head.coverage
 
 
-# 固定Fの時刻は実行開始時の照合で分かる。採用前の固定Fは改訂0として根拠に残す。
+# 固定Fの時刻は実行開始時の照合で分かる。採用した高Fで確認できない時刻は、改訂0として時刻とともに根拠に残す。
+
+
+def fixed_reference(chain, height, minute):
+    timestamp = EPOCH_ADJUSTMENT * 1000 + round(minute * 60_000)
+    return [str(height), chain.hash(height).hex(), "0", "finalized", str(timestamp)]
 
 
 def fixed_evidence(writer, flow, start_ms, finality=FINALIZED):
@@ -641,8 +646,7 @@ def test_window_after_fixed_finalized_time_is_never_complete(writer, minute):
     value = metric(writer, flow, "block.count", FINALIZED, SECOND)
     assert value.completeness is Completeness.MISMATCH
     late = SECOND + HALF_HOUR // 2
-    reference = ["30", chain.hash(30).hex(), "0", "finalized"]
-    assert fixed_evidence(writer, flow, late) == [reference]
+    assert fixed_evidence(writer, flow, late) == [fixed_reference(chain, 30, minute)]
     flow.adopt(HeightRange(30, 30), FINALIZED)
     value = metric(writer, flow, "block.count", FINALIZED, SECOND)
     assert value.completeness is Completeness.MISMATCH
@@ -659,12 +663,44 @@ def test_fixed_finalized_time_is_used_while_adopted_height_has_no_time(writer):
     chain.blocks[30]["block"]["timestamp"] = Int64(-1)
     flow.adopt(HeightRange(30, 30), FINALIZED)
     for half in (SECOND, SECOND + HALF_HOUR // 2):
-        assert fixed_evidence(writer, flow, half) == [
-            ["30", chain.hash(30).hex(), "0", "finalized"]
-        ]
+        assert fixed_evidence(writer, flow, half) == [fixed_reference(chain, 30, 12)]
     chain.blocks[30]["block"]["timestamp"] = original
     flow.adopt(HeightRange(30, 30), FINALIZED)
     assert_contradicted(writer, flow, FINALIZED, [(30, 2)])
+
+
+@pytest.mark.parametrize("parts", ["together", "later", "pending"])
+@pytest.mark.parametrize("minute", [80, None])
+@pytest.mark.parametrize("fixed", [30, 22])
+def test_adopted_time_does_not_hide_contradicting_fixed_finalized_time(
+    writer, fixed, minute, parts
+):
+    """同じ高Fの明細の時刻が固定Fの時刻と違う、または読めなくても、確認済みの逆転を落とさない。"""
+    chain = bracketed_chain(FINALIZED, {fixed: 12}, finalized=fixed)
+    flow = begin(writer, chain)
+    chain.blocks[fixed]["block"]["timestamp"] = Int64(-1 if minute is None else minute * 60_000)
+    if parts == "later":
+        flow.adopt(HeightRange(1, 21), FINALIZED)
+        flow.adopt(HeightRange(22, fixed), FINALIZED)
+    else:
+        flow.adopt(HeightRange(1, fixed), FINALIZED, window_limit=0 if parts == "pending" else None)
+        while recompute_pending(writer, flow.context, 1, 100):
+            pass
+    for half in (SECOND, SECOND + HALF_HOUR // 2):
+        assert fixed_evidence(writer, flow, half) == [fixed_reference(chain, fixed, 12)]
+    value = metric(writer, flow, "block.count", FINALIZED, SECOND)
+    assert (value.completeness, value.value) == (Completeness.MISMATCH, 2)
+    assert "timestamp_order_mismatch" in value.codes
+
+
+def test_empty_window_before_disputed_fixed_finalized_height_is_not_complete(writer):
+    """空の窓の直後の高が固定Fでも、固定Fの時刻が窓より前なら、その後の期間を完全としない。"""
+    chain = chain_with_minutes({**spread(1, 19, 5), 20: 12}, finalized=20)
+    flow = begin(writer, chain)
+    chain.blocks[20]["block"]["timestamp"] = Int64(70 * 60_000)
+    flow.adopt(HeightRange(1, 20), FINALIZED)
+    for half in (SECOND, SECOND + HALF_HOUR // 2):
+        assert fixed_evidence(writer, flow, half) == [fixed_reference(chain, 20, 12)]
 
 
 def test_unacquired_fixed_finalized_height_in_window_is_not_a_contradiction(writer):
@@ -698,9 +734,7 @@ def test_complete_window_follows_fixed_finalized_height_of_each_run(writer, limi
 
     chain = run(28).chain
     for half in (SECOND, SECOND + HALF_HOUR // 2):
-        assert fixed_evidence(writer, flow, half) == [
-            ["28", chain.hash(28).hex(), "0", "finalized"]
-        ]
+        assert fixed_evidence(writer, flow, half) == [fixed_reference(chain, 28, 12)]
     assert metric(writer, flow, "block.count", FINALIZED, SECOND).completeness is (
         Completeness.MISMATCH
     )

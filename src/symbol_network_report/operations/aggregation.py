@@ -55,7 +55,7 @@ from ..storage.aggregates import (
     plan_aggregate,
     read_head,
 )
-from ..storage.blocks import HeadReader, HeadView
+from ..storage.blocks import FIXED_FINALIZED_REVISION, HeadReader, HeadView
 from ..storage.progress import is_pending, list_pending, register_pending, resolve_pending
 from ..storage.transaction import consistent_read
 
@@ -135,7 +135,8 @@ def window_input(reader: HeadReader, view: HeadView, start_ms: int) -> WindowInp
         order_evidence = tuple(
             fact
             for fact in reader.out_of_order(view, first, last, start_ms, end_ms)
-            if fact.height not in edges
+            # 固定Fは、同じ高の明細とは別の根拠として残す。
+            if fact.revision == FIXED_FINALIZED_REVISION or fact.height not in edges
         )
     return WindowInput(
         start_ms=start_ms,
@@ -183,11 +184,18 @@ def _ref(block: BlockFact | None) -> list[object] | None:
 def _order_evidence(window: WindowInput) -> dict[str, object]:
     """時刻順の矛盾を示す窓外の高（高・hash・改訂・確定区分）。矛盾がなければ項目を作らない。
 
-    採用前の固定Fは改訂0とする。
+    固定Fは改訂0とし、採用した明細から分からない時刻を加える。
     """
     if not window.order_evidence:
         return {}
-    return {"order_evidence": [_ref(block) for block in window.order_evidence]}
+    refs = []
+    for block in window.order_evidence:
+        ref = _ref(block)
+        assert ref is not None
+        if block.revision == FIXED_FINALIZED_REVISION:
+            ref.append(block.timestamp_utc_ms)
+        refs.append(ref)
+    return {"order_evidence": refs}
 
 
 def _window_coverage(window: WindowInput, result: BaseWindow) -> dict[str, object]:
