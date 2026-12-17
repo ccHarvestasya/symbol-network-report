@@ -12,9 +12,11 @@ import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
+from itertools import islice
 from typing import NamedTuple
 
 from ..core.canonical import domain_digest
+from ..core.numeric import HEIGHT_MAX
 from ..core.quality import Acquisition, Completeness, Finality
 from ..statistics.basic import (
     BaseWindow,
@@ -22,6 +24,7 @@ from ..statistics.basic import (
     WindowInput,
     WindowQuality,
     accumulate_window,
+    halves_contradicted,
 )
 from ..statistics.metrics import (
     ACC_BLOCK,
@@ -113,25 +116,31 @@ def window_input(reader: HeadReader, view: HeadView, start_ms: int) -> WindowInp
     blocks = reader.in_time(view, start_ms, end_ms)
     previous: BlockFact | None
     following: BlockFact | None
-    reversed_neighbours: list[BlockFact] = []
     if blocks:
         first, last = blocks[0].height, blocks[-1].height
         previous = reader.at(view, first - 1) if first > 1 else None
         following = reader.at(view, last + 1)
         span = reader.in_heights(view, first, last + 1)
-        if previous is None or following is None or last - first + 1 != len(blocks):
-            # 高さの隣接で境界を確認できない窓だけ、時刻で隣り合うheadとの順序を確かめる。
-            earlier = reader.before_time(view, start_ms)
-            later = reader.at_or_after_time(view, end_ms)
-            if earlier is not None and earlier.height > first:
-                reversed_neighbours.append(earlier)
-            if later is not None and later.height < last:
-                reversed_neighbours.append(later)
+        confirmed = (
+            last - first + 1 == len(blocks)
+            and (first == 1 or (previous is not None and previous.timestamp_utc_ms is not None))
+            and following is not None
+            and following.timestamp_utc_ms is not None
+        )
     else:
         previous = reader.before_time(view, start_ms)
         following = reader.at_or_after_time(view, end_ms)
         span = reader.in_heights(view, *_empty_span(previous, following))
+        first = 0 if previous is None else previous.height
+        last = HEIGHT_MAX if following is None else following.height
+        confirmed = last <= first + 1
     edges = {block.height for block in (previous, *blocks, following) if block is not None}
+    # 範囲内にあるのに時刻が窓の外の高。1件で矛盾を示せるので、最も低い高だけを根拠にする。
+    outside = (f for f in span if f.timestamp_utc_ms is not None and f.height not in edges)
+    order_evidence = tuple(islice(outside, 1))
+    if not order_evidence and not confirmed:
+        # 高さの隣接で境界を確認できない窓だけ、範囲外の高との順序も確かめる。
+        order_evidence = reader.out_of_order(view, first, last, start_ms, end_ms)
     return WindowInput(
         start_ms=start_ms,
         end_ms=end_ms,
@@ -139,10 +148,7 @@ def window_input(reader: HeadReader, view: HeadView, start_ms: int) -> WindowInp
         previous=previous,
         following=following,
         span_unassigned=sum(fact.timestamp_utc_ms is None for fact in span),
-        span_outside=sum(
-            fact.timestamp_utc_ms is not None and fact.height not in edges for fact in span
-        ),
-        reversed_neighbours=tuple(reversed_neighbours),
+        order_evidence=order_evidence,
         transactions=reader.transactions(blocks),
     )
 
@@ -157,7 +163,7 @@ def _depends_on_unverified(reader: HeadReader, view: HeadView, window: WindowInp
             window.previous,
             *window.blocks,
             window.following,
-            *window.reversed_neighbours,
+            *window.order_evidence,
         )
     ):
         return True
@@ -178,6 +184,13 @@ def _ref(block: BlockFact | None) -> list[object] | None:
     return [block.height, block.block_hash, block.revision, block.finality.value]
 
 
+def _order_evidence(window: WindowInput) -> dict[str, object]:
+    """時刻順の矛盾を示す窓外の高（高・hash・改訂・確定区分）。矛盾がなければ項目を作らない。"""
+    if not window.order_evidence:
+        return {}
+    return {"order_evidence": [_ref(block) for block in window.order_evidence]}
+
+
 def _window_coverage(window: WindowInput, result: BaseWindow) -> dict[str, object]:
     quality = result.quality
     return {
@@ -193,6 +206,7 @@ def _window_coverage(window: WindowInput, result: BaseWindow) -> dict[str, objec
         else list(quality.provisional_heights),
         "previous": _ref(window.previous),
         "following": _ref(window.following),
+        **_order_evidence(window),
         # 時刻境界だけの品質。30分統計は、これと中間値から指標ごとの品質を求める。
         "boundary": {"completeness": quality.completeness.value, "codes": list(quality.codes)},
     }
@@ -259,6 +273,7 @@ def plan_base_window(
                 "blocks": manifest,
                 "previous": _ref(window.previous),
                 "following": _ref(window.following),
+                **_order_evidence(window),
             },
         ),
         range={"blocks": manifest},
@@ -308,13 +323,14 @@ def _encode_value(value: object) -> object:
 
 @dataclass(frozen=True, slots=True)
 class _Half:
-    """基礎窓1個の採用中間値。`completeness`/`codes` は時刻境界の品質。"""
+    """基礎窓1個の採用中間値。`completeness`/`codes` は時刻境界の品質、`heights` は最低・最高の高。"""
 
     start_ms: int
     revision: int | None
     content_digest: bytes | None
     completeness: Completeness
     codes: tuple[str, ...]
+    heights: tuple[int, int] | None
     value: object | None
 
 
@@ -335,20 +351,22 @@ def _half(
             aggregate.candidate.content_digest,
             planned.quality.completeness,
             planned.quality.codes,
+            planned.quality.heights,
             planned.values[accumulator],
         )
     period_id = find_period(connection, key, start_ms, start_ms + BASE_WINDOW_MS, PERIOD_BASE)
     head = None if period_id is None else read_head(connection, period_id)
     if head is None:
-        return _Half(start_ms, None, None, Completeness.GAP, ("block_missing",), None)
-    boundary = head.coverage["boundary"]
-    assert isinstance(boundary, dict)
+        return _Half(start_ms, None, None, Completeness.GAP, ("block_missing",), None, None)
+    boundary, heights = head.coverage["boundary"], head.coverage["heights"]
+    assert isinstance(boundary, dict) and (heights is None or isinstance(heights, list))
     return _Half(
         start_ms,
         head.revision,
         head.content_digest,
         Completeness(boundary["completeness"]),
         tuple(str(code) for code in boundary["codes"]),
+        None if heights is None else (int(heights[0]), int(heights[1])),
         decode_accumulator(accumulator, head.value, head.bins),
     )
 
@@ -392,6 +410,9 @@ def plan_standard_period(
             merged = merged.merge(other)  # type: ignore[attr-defined]
         states = tuple(part.completeness for part in parts)
         codes = tuple(dict.fromkeys(code for part in parts for code in part.codes))
+        if halves_contradicted((part.completeness, part.heights) for part in parts):
+            states = (*states, Completeness.MISMATCH)
+            codes = tuple(dict.fromkeys((*codes, "timestamp_order_mismatch")))
         inputs = tuple(
             AggregateInput(
                 input_kind="base_window",

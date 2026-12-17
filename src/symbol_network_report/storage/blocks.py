@@ -1311,6 +1311,77 @@ class HeadReader:
             result.setdefault(height, set()).add(item.fact.timestamp_utc_ms)
         return result
 
+    def out_of_order(
+        self, view: HeadView, low: int, high: int, start_ms: int, end_ms: int
+    ) -> tuple[BlockFact, ...]:
+        """高 `low` より低いのに時刻が `end_ms` 以後のhead、`high` より高いのに `start_ms` より前のhead。
+
+        それぞれ最も低い高の1件（なければ空）。
+        """
+        where, params = view.predicate()
+        query = _FACT_SELECT + f"WHERE h.generation_id = ? AND {where} AND "
+        planned = [f for f in self._planned_facts(view) if f.timestamp_utc_ms is not None]
+        late = self.connection.execute(
+            query + "h.height < ? AND r.timestamp_utc_ms >= ? ORDER BY h.height",
+            (self.generation_id, *params, low, end_ms),
+        )
+        early = self.connection.execute(
+            query + "h.height > ? AND r.timestamp_utc_ms < ? ORDER BY h.height",
+            (self.generation_id, *params, high, start_ms),
+        )
+        found = (
+            (
+                *islice(self._stored(late), 1),
+                *(f for f in planned if f.height < low and f.timestamp_utc_ms >= end_ms),  # type: ignore[operator]
+            ),
+            (
+                *islice(self._stored(early), 1),
+                *(f for f in planned if f.height > high and f.timestamp_utc_ms < start_ms),  # type: ignore[operator]
+            ),
+        )
+        return tuple(min(side, key=lambda fact: fact.height) for side in found if side)
+
+    def ordered(self, view: HeadView, start: int, end: int) -> bool:
+        """高さ範囲と、その外側で最も近い高のheadの時刻が、高さ順に増えているか。"""
+        before, after = self.surrounding_times(view, start, end)
+        times = [
+            fact.timestamp_utc_ms
+            for fact in self.in_heights(view, start, end)
+            if fact.timestamp_utc_ms is not None
+        ]
+        sequence = [t for t in (before, *times, after) if t is not None]
+        return all(a < b for a, b in zip(sequence, sequence[1:], strict=False))
+
+    def reversed_times(self, view: HeadView, start: int, end: int) -> set[int]:
+        """`start` 以上の高の最も早い時刻と、`end` 以下の高の最も遅い時刻。全headを読む。"""
+        where, params = view.predicate()
+        result: set[int] = set()
+        for choose, condition, height in (
+            (min, "h.height >= ?", start),
+            (max, "h.height <= ?", end),
+        ):
+            stored = (
+                row[0]
+                for row in self.connection.execute(
+                    "SELECT r.timestamp_utc_ms, h.height, h.finality FROM block_heads h "
+                    "JOIN block_revisions r ON r.block_revision_id = h.block_revision_id "
+                    f"WHERE h.generation_id = ? AND {where} AND {condition} "
+                    "AND r.timestamp_utc_ms IS NOT NULL",
+                    (self.generation_id, *params, height),
+                )
+                if (row[1], Finality(row[2])) not in self._planned
+            )
+            planned = (
+                fact.timestamp_utc_ms
+                for fact in self._planned_facts(view)
+                if fact.timestamp_utc_ms is not None
+                and (fact.height >= start if choose is min else fact.height <= end)
+            )
+            found = choose((*stored, *planned), default=None)
+            if found is not None:
+                result.add(found)
+        return result
+
     def spans_crossing(
         self, view: HeadView, ranges: Iterable[HeightRange]
     ) -> list[tuple[int | None, int | None]]:

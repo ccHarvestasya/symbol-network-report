@@ -77,9 +77,8 @@ class WindowInput:
     """基礎窓1個の入力。`blocks` は時刻が窓内の採用head（高さ順）。
 
     `previous`/`following` は窓の直前・直後の高さのhead（空の窓では時刻境界の前後）。`span_unassigned`
-    は窓の高さ範囲内でUTC時刻が不明なheadの数、`span_outside` は同じ範囲内で時刻が窓の外にあるheadの数。
-    `reversed_neighbours` は、窓と時刻で隣り合う窓外のheadのうち、窓内の高と高さの順が逆転しているもの
-    （高さの隣接で境界を確認できない窓だけ調べる）。
+    は窓の高さ範囲内でUTC時刻が不明なheadの数。`order_evidence` は、高さ順では窓の範囲内なのに時刻が窓の外に
+    あるなど、時刻順が高さ順と矛盾することを示す窓外のhead（高さ順、矛盾を示すのに足りるものだけ）。
     """
 
     start_ms: int
@@ -88,8 +87,7 @@ class WindowInput:
     previous: BlockFact | None
     following: BlockFact | None
     span_unassigned: int = 0
-    span_outside: int = 0
-    reversed_neighbours: tuple[BlockFact, ...] = ()
+    order_evidence: tuple[BlockFact, ...] = ()
     transactions: Mapping[int, tuple[TxFact, ...]] = field(default_factory=dict)
 
 
@@ -112,6 +110,12 @@ class WindowQuality:
     provisional_heights: tuple[int, int] | None
     previous: BlockRef | None
     following: BlockRef | None
+
+    @property
+    def heights(self) -> tuple[int, int] | None:
+        if self.first_height is None or self.last_height is None:
+            return None
+        return self.first_height, self.last_height
 
 
 _SEVERITY = {
@@ -162,18 +166,18 @@ def window_quality(window: WindowInput) -> WindowQuality:
         if last.height - first.height + 1 != len(blocks):
             codes.append("block_missing")
         for earlier, later in zip(blocks, blocks[1:], strict=False):
-            if later.height != earlier.height + 1:
-                continue
-            if later.previous_block_hash is None:
-                codes.append("coverage_unverified")
-            elif later.previous_block_hash != earlier.block_hash:
-                codes.append("block_link_mismatch")
             if (
                 later.timestamp_utc_ms is not None
                 and earlier.timestamp_utc_ms is not None
                 and later.timestamp_utc_ms <= earlier.timestamp_utc_ms
             ):
                 codes.append("timestamp_order_mismatch")
+            if later.height != earlier.height + 1:
+                continue
+            if later.previous_block_hash is None:
+                codes.append("coverage_unverified")
+            elif later.previous_block_hash != earlier.block_hash:
+                codes.append("block_link_mismatch")
         if first.height != 1:
             codes.extend(_bracket(previous, first, before=True, start=start, end=end))
         codes.extend(_bracket(following, last, before=False, start=start, end=end))
@@ -234,7 +238,7 @@ def window_quality(window: WindowInput) -> WindowQuality:
 
 def _order_contradicted(window: WindowInput) -> bool:
     """窓の時刻境界の前後にあるheadの高さが、時刻順と逆転しているか。"""
-    if window.span_outside or window.reversed_neighbours:
+    if window.order_evidence:
         return True
     previous, following = window.previous, window.following
     return (
@@ -242,6 +246,26 @@ def _order_contradicted(window: WindowInput) -> bool:
         and previous is not None
         and following is not None
         and previous.height >= following.height
+    )
+
+
+def halves_contradicted(
+    parts: Iterable[tuple[Completeness, tuple[int, int] | None]],
+) -> bool:
+    """時刻順に続く窓の高さ（品質、最低・最高。空の窓はNone）が、時刻順と矛盾するか。
+
+    窓ごとには確認できても、合わせた期間では高さが逆転している、または完全な窓同士の高さが続いていない場合
+    （間の高の時刻は期間の外にある）。欠損のある窓の間が空いているだけなら矛盾としない。
+    """
+    filled = [(state, heights) for state, heights in parts if heights is not None]
+    return any(
+        later[0] <= earlier[1]
+        or (
+            later[0] != earlier[1] + 1
+            and state is Completeness.COMPLETE
+            and next_state is Completeness.COMPLETE
+        )
+        for (state, earlier), (next_state, later) in zip(filled, filled[1:], strict=False)
     )
 
 

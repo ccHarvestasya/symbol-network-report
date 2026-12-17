@@ -467,6 +467,18 @@ def period_starts(
     return [row[0] for row in connection.execute(query + " ORDER BY p.start_ms", params)]
 
 
+def has_mismatched_period(connection: sqlite3.Connection, key: SeriesKey) -> bool:
+    """採用先が不一致の期間が系列にあるか。"""
+    row = connection.execute(
+        "SELECT 1 FROM aggregate_series s JOIN aggregate_periods p ON p.series_id = s.series_id "
+        "JOIN aggregate_heads h ON h.period_id = p.period_id "
+        "JOIN aggregate_revisions r ON r.aggregate_revision_id = h.aggregate_revision_id "
+        "WHERE s.series_key = ? AND r.completeness = 'mismatch' LIMIT 1",
+        (key.digest,),
+    ).fetchone()
+    return row is not None
+
+
 # ---- 暫定系列の固定境界 -----------------------------------------------------------------------
 
 

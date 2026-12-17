@@ -28,6 +28,7 @@ from ..statistics.windows import BASE_WINDOW_MS, base_window_start
 from ..storage.aggregates import (
     AdoptOutcome,
     SeriesBoundary,
+    has_mismatched_period,
     load_series_boundary,
     period_starts,
     save_series_boundary,
@@ -348,16 +349,22 @@ def _existing_windows(
     finality: Finality,
     rng: HeightRange,
     changed_times: Iterable[int] = (),
+    *,
+    disordered: bool,
 ) -> list[int]:
     """範囲の前後で系列に含まれるheadまでの間にある、採用済みの窓。
 
     欠損・空の窓は離れた高のheadを境界の根拠にするため、隣接高の窓だけでは足りない。空の窓の境界は時刻で
     選ぶので、高さの前後に加えて、範囲内のheadと時刻で隣り合うheadまでを含める（時刻順が高さ順と逆転した
     場合にも、影響する窓を落とさない）。`changed_times` は変化したheadの新旧の時刻。
+    `disordered` なら、範囲より高いのに早い高・低いのに遅い高まで広げる（離れた窓が、範囲のheadを時刻順の
+    矛盾の根拠にし得るため）。
     """
     before, after = reader.surrounding_times(view, rng.start, rng.end)
     times = {t for found in reader.head_times(rng.start, rng.end).values() for t in found}
     times.update(changed_times)
+    if disordered:
+        times |= reader.reversed_times(view, rng.start, rng.end)
     if times:
         earlier = reader.before_time(view, min(times))
         later = reader.at_or_after_time(view, max(times) + 1)
@@ -390,6 +397,22 @@ def _crossing_windows(
     }
 
 
+def _disordered(
+    reader: HeadReader, view: HeadView, finality: Finality, ranges: Iterable[HeightRange]
+) -> bool:
+    """時刻順の逆転があり得るか。なければ、影響する窓を探すために全headを読まない。
+
+    逆転したheadを含む窓は、不一致か再計算待ちになっている。今回の採用で初めて生じる逆転は、範囲の前後の
+    高との順序で分かる。
+    """
+    series = base_series(reader.generation_id, ACC_BLOCK, finality)
+    return (
+        has_mismatched_period(reader.connection, series)
+        or bool(pending_windows(reader.connection, reader.generation_id, "base_window"))
+        or not all(reader.ordered(view, rng.start, rng.end) for rng in ranges)
+    )
+
+
 def _time(fact: BlockFact) -> int:
     assert fact.timestamp_utc_ms is not None
     return fact.timestamp_utc_ms
@@ -412,21 +435,22 @@ def _targets(
         starts, unknown = _changed_head_windows(reader, view, selected)
         unassigned |= unknown
         ranges = list(boundary.ranges) if provisional else []
+        changed = _span(change.height for change in selected)
+        disordered = _disordered(reader, view, finality, (*ranges, *changed))
         for rng in ranges:
             starts |= _boundary_windows(reader, rng)
-        for rng in ranges:
-            starts.update(_existing_windows(reader, view, finality, rng))
-        if selected:
-            heights = [change.height for change in selected]
+            starts.update(_existing_windows(reader, view, finality, rng, disordered=disordered))
+        for rng in changed:
             times = [
                 time
                 for change in selected
                 for time in (change.old_timestamp_utc_ms, change.new_timestamp_utc_ms)
                 if time is not None
             ]
-            rng = HeightRange(min(heights), max(heights))
-            starts.update(_existing_windows(reader, view, finality, rng, times))
-            ranges.extend(_span(c.height for c in selected if c.assignment_changed))
+            starts.update(
+                _existing_windows(reader, view, finality, rng, times, disordered=disordered)
+            )
+        ranges.extend(_span(c.height for c in selected if c.assignment_changed))
         starts |= _crossing_windows(reader, view, finality, ranges)
         targets.extend((finality, start) for start in sorted(starts))
     return targets, unassigned

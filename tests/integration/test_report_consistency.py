@@ -408,7 +408,10 @@ def test_distant_empty_windows_follow_new_height_without_time(writer):
 
 
 def chain_with_minutes(minutes, finalized=30):
-    """`minutes` の高はその分数（FIRSTの開始から）、それ以外は通常の時刻を持つチェーン。"""
+    """`minutes` の高はその分数（チェーンのepochから）、それ以外は通常の時刻を持つチェーン。
+
+    epochはFIRSTの開始の約7.8分後なので、SECONDの2つの15分窓は約22.2分と約37.2分に始まる。
+    """
     chain = FakeChain(height=30, finalized=finalized)
     for height, value in minutes.items():
         chain.blocks[height]["block"]["timestamp"] = Int64(round(value * 60_000))
@@ -429,6 +432,8 @@ def spread(start, end, minute):
         ({**spread(18, 30, 120), 23: 61}, (21, 25), 0, None),
         # 空だった窓に入る高（高23）が、直後の高（高18）より高い。隣の高22は未取得。
         ({**spread(18, 30, 61), 23: 40}, (23, 23), 0, 1),
+        # 上と同じで、時刻で次の高（高24）は順に並び、離れた高（高18）だけが逆転している。
+        ({**spread(18, 30, 61), 23: 40, 24: 56}, (23, 24), 0, 1),
         # 窓に加わる高（高24）と窓内の高の間に、時刻が窓の後の高（高22）がある。
         ({**spread(18, 21, 31), **spread(22, 30, 90), 24: 50}, (24, 24), 4, 5),
     ],
@@ -450,6 +455,121 @@ def test_complete_window_is_withdrawn_when_time_order_contradicts(
     assert (after.completeness, after.value) == (Completeness.MISMATCH, known)
     assert "timestamp_order_mismatch" in after.codes
     assert not after.pending
+
+
+def adopt_parts(writer, flow, finality, *chunks):
+    """確定系列では `chunks` をそのまま、暫定系列では高1〜9を確定として先に採用する。"""
+    if finality is PROVISIONAL:
+        flow.adopt(HeightRange(1, 9), FINALIZED)
+    for start_height, end_height in chunks:
+        if finality is PROVISIONAL:
+            start_height = max(start_height, 10)
+        if start_height <= end_height:
+            flow.adopt(HeightRange(start_height, end_height), finality)
+
+
+@pytest.mark.parametrize("finality", [FINALIZED, PROVISIONAL])
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [((20, 21), (10, 11)), ((10, 11), (20, 21))],  # 高さの逆転、離れた高の混在
+)
+def test_period_is_not_complete_when_halves_are_not_consecutive(writer, finality, first, second):
+    """それぞれ完全な2つの15分窓でも、高さが続いていなければ30分統計を完全としない。"""
+    minutes = {**spread(1, 9, 10), **spread(12, 12, 70), **spread(13, 19, 15), **spread(22, 30, 90)}
+    minutes |= dict(zip((*first, *second), (27, 32, 42, 47), strict=True))
+    flow = begin(writer, chain_with_minutes(minutes, 9 if finality is PROVISIONAL else 30))
+    adopt_parts(writer, flow, finality, (1, 12))
+    assert (
+        metric(writer, flow, "block.count", finality, SECOND).completeness is Completeness.COMPLETE
+    )
+    flow.adopt(HeightRange(13, 22), finality)
+    for half, heights in ((SECOND, first), (SECOND + HALF_HOUR // 2, second)):
+        head = base(writer, flow, finality=finality, start_ms=half).head
+        assert head.completeness is Completeness.COMPLETE
+        assert head.coverage["heights"] == [str(height) for height in heights]
+    for name in ("block.count", "transaction.total_count", "fee.total", "difficulty.latest"):
+        value = metric(writer, flow, name, finality, SECOND)
+        assert value.completeness is Completeness.MISMATCH, name
+        assert "timestamp_order_mismatch" in value.codes
+    assert list_pending(writer, flow.generation_id) == []
+
+
+@pytest.mark.parametrize("finality", [FINALIZED, PROVISIONAL])
+def test_reversed_times_inside_window_are_a_contradiction(writer, finality):
+    """窓内の高の時刻順が逆転していれば、間の高が未取得でも欠損ではなく矛盾とする。"""
+    minutes = {**spread(10, 30, 90), 20: 32, 23: 27}
+    flow = begin(writer, chain_with_minutes(minutes, 9 if finality is PROVISIONAL else 30))
+    adopt_parts(writer, flow, finality, (1, 9), (20, 20), (23, 23))
+    stored = base(writer, flow, finality=finality, start_ms=SECOND).head
+    assert stored.completeness is Completeness.MISMATCH
+    assert "timestamp_order_mismatch" in stored.coverage["codes"]
+
+
+def order_evidence(writer, flow, finality, start_ms):
+    """15分窓に残した順序の矛盾の根拠（高、改訂）。hashと確定区分も採用中のheadと一致すること。"""
+    stored = base(writer, flow, finality=finality, start_ms=start_ms).head
+    assert stored.completeness is Completeness.MISMATCH
+    result = []
+    for height, block_hash, revision, kind in stored.coverage["order_evidence"]:
+        row = writer.execute(
+            "SELECT lower(hex(b.block_hash)), r.revision, h.finality FROM block_heads h "
+            "JOIN blocks b ON b.block_id = h.block_id "
+            "JOIN block_revisions r ON r.block_revision_id = h.block_revision_id "
+            "WHERE h.height = ?",
+            (int(height),),
+        ).fetchone()
+        assert row == (block_hash, int(revision), kind)
+        result.append((int(height), int(revision)))
+    return result
+
+
+@pytest.mark.parametrize("finality", [FINALIZED, PROVISIONAL])
+def test_order_contradiction_keeps_its_evidence(writer, finality):
+    """時刻順の矛盾と判定した窓外の高を、hash・改訂とともに根拠に残す。"""
+    minutes = {**spread(10, 17, 12), **spread(18, 30, 61), 23: 40}
+    flow = begin(writer, chain_with_minutes(minutes, 9 if finality is PROVISIONAL else 30))
+    adopt_parts(writer, flow, finality, (1, 18), (23, 23))
+    # 後半の窓の高23より低い高18が、時刻では窓の後にある。前半の空の窓は高17と高23の間に高18がある。
+    assert order_evidence(writer, flow, finality, SECOND + HALF_HOUR // 2) == [(18, 1)]
+    assert order_evidence(writer, flow, finality, SECOND) == [(18, 1)]
+
+
+@pytest.mark.parametrize("finality", [FINALIZED, PROVISIONAL])
+def test_empty_window_between_distant_heights_remembers_lower_late_height(writer, finality):
+    """空の窓の前後が離れた高でも、それより低い高の時刻が窓の後にあれば矛盾とする。"""
+    minutes = {**spread(10, 17, 12), **spread(18, 30, 61), 22: 13, 24: 56}
+    flow = begin(writer, chain_with_minutes(minutes, 9 if finality is PROVISIONAL else 30))
+    adopt_parts(writer, flow, finality, (1, 18), (22, 22), (24, 24))
+    for half in (SECOND, SECOND + HALF_HOUR // 2):
+        coverage = base(writer, flow, finality=finality, start_ms=half).head.coverage
+        assert (coverage["previous"][0], coverage["following"][0]) == ("22", "24")
+        assert order_evidence(writer, flow, finality, half) == [(18, 1)]
+
+
+def test_windows_without_contradiction_have_no_order_evidence(writer, chain):
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    assert "order_evidence" not in base(writer, flow).head.coverage
+
+
+@pytest.mark.parametrize("limit", [None, 0])
+@pytest.mark.parametrize("finality", [FINALIZED, PROVISIONAL])
+def test_distant_windows_follow_revised_order_evidence(writer, finality, limit):
+    """矛盾の根拠の高が改訂されたら、その高と時刻が離れた窓の根拠も同じ採用で改める。"""
+    chain = distant_chain(30 if finality is FINALIZED else 9)
+    block = chain.blocks[20]["block"]
+    flow = begin(writer, chain)
+    size = block.pop("size")
+    adopt_parts(writer, flow, finality, (1, 18), (20, 20), (23, 25))
+    assert order_evidence(writer, flow, finality, SECOND) == [(20, 1)]
+    block["size"] = size
+    flow.adopt(HeightRange(20, 20), finality, window_limit=limit)
+    if limit == 0:
+        assert base(writer, flow, finality=finality, start_ms=SECOND).pending
+        while recompute_pending(writer, flow.context, 1, 100):
+            pass
+    assert order_evidence(writer, flow, finality, SECOND) == [(20, 2)]
+    assert list_pending(writer, flow.generation_id) == []
 
 
 def test_missing_heights_do_not_withdraw_complete_window(writer):
