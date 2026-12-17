@@ -8,7 +8,7 @@
 """
 
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import NamedTuple
@@ -467,16 +467,21 @@ def period_starts(
     return [row[0] for row in connection.execute(query + " ORDER BY p.start_ms", params)]
 
 
-def has_mismatched_period(connection: sqlite3.Connection, key: SeriesKey) -> bool:
-    """採用先が不一致の期間が系列にあるか。"""
-    row = connection.execute(
-        "SELECT 1 FROM aggregate_series s JOIN aggregate_periods p ON p.series_id = s.series_id "
+def mismatched_periods(
+    connection: sqlite3.Connection, key: SeriesKey
+) -> Iterator[tuple[int, Mapping[str, object]]]:
+    """採用先が不一致の期間の開始時刻とcoverage。"""
+    for start_ms, coverage_json in connection.execute(
+        "SELECT p.start_ms, r.coverage_json FROM aggregate_series s "
+        "JOIN aggregate_periods p ON p.series_id = s.series_id "
         "JOIN aggregate_heads h ON h.period_id = p.period_id "
         "JOIN aggregate_revisions r ON r.aggregate_revision_id = h.aggregate_revision_id "
-        "WHERE s.series_key = ? AND r.completeness = 'mismatch' LIMIT 1",
+        "WHERE s.series_key = ? AND r.completeness = 'mismatch' ORDER BY p.start_ms",
         (key.digest,),
-    ).fetchone()
-    return row is not None
+    ):
+        coverage = load_json(coverage_json)
+        assert isinstance(coverage, dict)
+        yield start_ms, coverage
 
 
 # ---- 暫定系列の固定境界 -----------------------------------------------------------------------

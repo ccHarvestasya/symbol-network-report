@@ -78,7 +78,7 @@ class WindowInput:
 
     `previous`/`following` は窓の直前・直後の高さのhead（空の窓では時刻境界の前後）。`span_unassigned`
     は窓の高さ範囲内でUTC時刻が不明なheadの数。`order_evidence` は、高さ順では窓の範囲内なのに時刻が窓の外に
-    あるなど、時刻順が高さ順と矛盾することを示す窓外のhead（高さ順、矛盾を示すのに足りるものだけ）。
+    あるなど、時刻順が高さ順と矛盾することを示す窓外のheadか採用前の固定F（矛盾を示すのに足りるものだけ）。
     """
 
     start_ms: int
@@ -110,12 +110,6 @@ class WindowQuality:
     provisional_heights: tuple[int, int] | None
     previous: BlockRef | None
     following: BlockRef | None
-
-    @property
-    def heights(self) -> tuple[int, int] | None:
-        if self.first_height is None or self.last_height is None:
-            return None
-        return self.first_height, self.last_height
 
 
 _SEVERITY = {
@@ -246,26 +240,6 @@ def _order_contradicted(window: WindowInput) -> bool:
         and previous is not None
         and following is not None
         and previous.height >= following.height
-    )
-
-
-def halves_contradicted(
-    parts: Iterable[tuple[Completeness, tuple[int, int] | None]],
-) -> bool:
-    """時刻順に続く窓の高さ（品質、最低・最高。空の窓はNone）が、時刻順と矛盾するか。
-
-    窓ごとには確認できても、合わせた期間では高さが逆転している、または完全な窓同士の高さが続いていない場合
-    （間の高の時刻は期間の外にある）。欠損のある窓の間が空いているだけなら矛盾としない。
-    """
-    filled = [(state, heights) for state, heights in parts if heights is not None]
-    return any(
-        later[0] <= earlier[1]
-        or (
-            later[0] != earlier[1] + 1
-            and state is Completeness.COMPLETE
-            and next_state is Completeness.COMPLETE
-        )
-        for (state, earlier), (next_state, later) in zip(filled, filled[1:], strict=False)
     )
 
 

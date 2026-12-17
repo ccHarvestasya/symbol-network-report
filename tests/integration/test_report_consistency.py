@@ -474,7 +474,7 @@ def adopt_parts(writer, flow, finality, *chunks):
     [((20, 21), (10, 11)), ((10, 11), (20, 21))],  # 高さの逆転、離れた高の混在
 )
 def test_period_is_not_complete_when_halves_are_not_consecutive(writer, finality, first, second):
-    """それぞれ完全な2つの15分窓でも、高さが続いていなければ30分統計を完全としない。"""
+    """2つの15分窓の高さが続いていなければ、それぞれの隣接高が揃っていても完全としない。"""
     minutes = {**spread(1, 9, 10), **spread(12, 12, 70), **spread(13, 19, 15), **spread(22, 30, 90)}
     minutes |= dict(zip((*first, *second), (27, 32, 42, 47), strict=True))
     flow = begin(writer, chain_with_minutes(minutes, 9 if finality is PROVISIONAL else 30))
@@ -485,7 +485,7 @@ def test_period_is_not_complete_when_halves_are_not_consecutive(writer, finality
     flow.adopt(HeightRange(13, 22), finality)
     for half, heights in ((SECOND, first), (SECOND + HALF_HOUR // 2, second)):
         head = base(writer, flow, finality=finality, start_ms=half).head
-        assert head.completeness is Completeness.COMPLETE
+        assert head.completeness is Completeness.MISMATCH
         assert head.coverage["heights"] == [str(height) for height in heights]
     for name in ("block.count", "transaction.total_count", "fee.total", "difficulty.latest"):
         value = metric(writer, flow, name, finality, SECOND)
@@ -544,6 +544,172 @@ def test_empty_window_between_distant_heights_remembers_lower_late_height(writer
         coverage = base(writer, flow, finality=finality, start_ms=half).head.coverage
         assert (coverage["previous"][0], coverage["following"][0]) == ("22", "24")
         assert order_evidence(writer, flow, finality, half) == [(18, 1)]
+
+
+def bracketed_chain(finality, extra, finalized=30):
+    """SECONDの2つの窓に高20・21だけがあり、隣接する高19・22で境界を確認できるチェーン。"""
+    minutes = {**spread(10, 18, 12), 19: 21, 20: 27, 21: 42, 22: 62, **spread(23, 30, 70), **extra}
+    return chain_with_minutes(minutes, 9 if finality is PROVISIONAL else finalized)
+
+
+def assert_contradicted(writer, flow, finality, expected):
+    """SECONDの2つの15分窓と30分統計が、根拠 `expected`（高、改訂）とともに不一致であること。"""
+    for half in (SECOND, SECOND + HALF_HOUR // 2):
+        assert order_evidence(writer, flow, finality, half) == expected
+    for name in ("block.count", "transaction.total_count", "fee.total", "difficulty.latest"):
+        value = metric(writer, flow, name, finality, SECOND)
+        assert value.completeness is Completeness.MISMATCH, name
+        assert "timestamp_order_mismatch" in value.codes
+        assert not value.pending
+
+
+@pytest.mark.parametrize("finality", [FINALIZED, PROVISIONAL])
+@pytest.mark.parametrize("limit", [None, 0])
+@pytest.mark.parametrize("parts", ["together", "later"])
+@pytest.mark.parametrize(("height", "minute"), [(5, 53), (5, 500), (25, 12)])
+def test_confirmed_window_is_contradicted_by_distant_height(
+    writer, finality, limit, parts, height, minute
+):
+    """隣接高で境界を確認できる窓でも、離れた高の時刻が逆転していれば完全としない。"""
+    if finality is PROVISIONAL and height == 5:
+        height = 12
+    chain = bracketed_chain(finality, {height: minute})
+    flow = begin(writer, chain)
+    if parts == "together":
+        chunks = [(1, 25)]
+    else:
+        chunks = [(1, height - 1), (height + 1, 22), (height, height)]
+        if height == 25:
+            chunks = [(1, 22), (25, 25)]
+    adopt_parts(writer, flow, finality, *chunks[:-1])
+    if parts == "later":
+        before = metric(writer, flow, "block.count", finality, SECOND)
+        assert (before.completeness, before.value) == (Completeness.COMPLETE, 2)
+    if finality is PROVISIONAL and parts == "together":
+        flow.adopt(HeightRange(1, 9), FINALIZED)
+    last = chunks[-1]
+    start_height = max(last[0], 10) if finality is PROVISIONAL else last[0]
+    flow.adopt(HeightRange(start_height, last[1]), finality, window_limit=limit)
+    if limit == 0:
+        assert metric(writer, flow, "block.count", finality, SECOND) is None or (
+            metric(writer, flow, "block.count", finality, SECOND).pending
+        )
+        while recompute_pending(writer, flow.context, 1, 100):
+            pass
+    assert_contradicted(writer, flow, finality, [(height, 1)])
+    assert metric(writer, flow, "block.count", finality, SECOND).value == 2
+
+
+def test_windows_recover_when_no_order_contradiction_remains(writer):
+    """逆転していた暫定の高が時刻の正しいブロックに替われば、離れた窓も完全に戻る。"""
+    flow = begin(writer, bracketed_chain(PROVISIONAL, {12: 53}))
+    adopt_parts(writer, flow, PROVISIONAL, (1, 25))
+    assert_contradicted(writer, flow, PROVISIONAL, [(12, 1)])
+    fixed = bracketed_chain(PROVISIONAL, {})
+    for number in range(12, 31):
+        fixed.blocks[number]["meta"]["hash"] = type(fixed.blocks[number]["meta"]["hash"])(
+            bytes([0xEE, number]) * 16
+        )
+        if number > 12:
+            fixed.blocks[number]["block"]["previousBlockHash"] = fixed.blocks[number - 1]["meta"][
+                "hash"
+            ]
+    later = start(writer, fixed)
+    later.adopt(HeightRange(10, 25), PROVISIONAL)
+    value = metric(writer, later, "block.count", PROVISIONAL, SECOND)
+    assert (value.completeness, value.value) == (Completeness.COMPLETE, 2)
+    for half in (SECOND, SECOND + HALF_HOUR // 2):
+        head = base(writer, later, finality=PROVISIONAL, start_ms=half).head
+        assert "order_evidence" not in head.coverage
+
+
+# 固定Fの時刻は実行開始時の照合で分かる。採用前の固定Fは改訂0として根拠に残す。
+
+
+def fixed_evidence(writer, flow, start_ms, finality=FINALIZED):
+    stored = base(writer, flow, finality=finality, start_ms=start_ms).head
+    assert stored.completeness is Completeness.MISMATCH
+    return stored.coverage["order_evidence"]
+
+
+@pytest.mark.parametrize("minute", [12, 30, 45])
+def test_window_after_fixed_finalized_time_is_never_complete(writer, minute):
+    """固定Fの時刻より後の期間は、高Fを採用する前でも後でも完全としない。"""
+    chain = bracketed_chain(FINALIZED, {30: minute})
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 22), FINALIZED)
+    value = metric(writer, flow, "block.count", FINALIZED, SECOND)
+    assert value.completeness is Completeness.MISMATCH
+    late = SECOND + HALF_HOUR // 2
+    reference = ["30", chain.hash(30).hex(), "0", "finalized"]
+    assert fixed_evidence(writer, flow, late) == [reference]
+    flow.adopt(HeightRange(30, 30), FINALIZED)
+    value = metric(writer, flow, "block.count", FINALIZED, SECOND)
+    assert value.completeness is Completeness.MISMATCH
+    if minute == 12:
+        assert_contradicted(writer, flow, FINALIZED, [(30, 1)])
+
+
+def test_fixed_finalized_time_is_used_while_adopted_height_has_no_time(writer):
+    """高Fを採用しても時刻を読めなければ、実行開始時に照合した固定Fの時刻との矛盾を残す。"""
+    chain = bracketed_chain(FINALIZED, {30: 12})
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 22), FINALIZED)
+    original = chain.blocks[30]["block"]["timestamp"]
+    chain.blocks[30]["block"]["timestamp"] = Int64(-1)
+    flow.adopt(HeightRange(30, 30), FINALIZED)
+    for half in (SECOND, SECOND + HALF_HOUR // 2):
+        assert fixed_evidence(writer, flow, half) == [
+            ["30", chain.hash(30).hex(), "0", "finalized"]
+        ]
+    chain.blocks[30]["block"]["timestamp"] = original
+    flow.adopt(HeightRange(30, 30), FINALIZED)
+    assert_contradicted(writer, flow, FINALIZED, [(30, 2)])
+
+
+def test_unacquired_fixed_finalized_height_in_window_is_not_a_contradiction(writer):
+    """固定Fの時刻が窓の中にあっても、順序が逆転していなければ、未取得の高があるだけとする。"""
+    flow = begin(writer, FakeChain(height=120, finalized=50))
+    for end, completeness, codes in (
+        (47, Completeness.PARTIAL, ["awaiting_finalization"]),
+        (50, Completeness.PARTIAL, ["awaiting_finalization"]),
+    ):
+        flow.adopt(HeightRange(1 if end == 47 else 48, end), FINALIZED)
+        head = base(writer, flow, start_ms=SECOND).head
+        assert (head.completeness, head.coverage["codes"]) == (completeness, codes)
+        assert "order_evidence" not in head.coverage
+        assert metric(writer, flow, "block.count").completeness is Completeness.COMPLETE
+
+
+@pytest.mark.parametrize("limit", [None, 1])
+def test_complete_window_follows_fixed_finalized_height_of_each_run(writer, limit):
+    """完全と採用した窓も、次の実行の固定Fと矛盾すれば取り消し、根拠がなくなれば計算し直す。"""
+    flow = begin(writer, bracketed_chain(FINALIZED, {28: 12}, finalized=25))
+    flow.adopt(HeightRange(1, 22), FINALIZED)
+    for finality in (FINALIZED, PROVISIONAL):
+        value = metric(writer, flow, "block.count", finality, SECOND)
+        assert value.completeness is Completeness.COMPLETE
+
+    def run(finalized):
+        later = start(writer, bracketed_chain(FINALIZED, {28: 12}, finalized=finalized))
+        while recompute_pending(writer, later.context, 1, limit or 100):
+            pass
+        return later
+
+    chain = run(28).chain
+    for half in (SECOND, SECOND + HALF_HOUR // 2):
+        assert fixed_evidence(writer, flow, half) == [
+            ["28", chain.hash(28).hex(), "0", "finalized"]
+        ]
+    assert metric(writer, flow, "block.count", FINALIZED, SECOND).completeness is (
+        Completeness.MISMATCH
+    )
+    # 次の実行の固定Fとは矛盾せず、高28はまだ採用していない。
+    later = run(30)
+    value = metric(writer, flow, "block.count", FINALIZED, SECOND)
+    assert (value.completeness, value.value) == (Completeness.COMPLETE, 2)
+    later.adopt(HeightRange(23, 30), FINALIZED)
+    assert_contradicted(writer, flow, FINALIZED, [(28, 1)])
 
 
 def test_windows_without_contradiction_have_no_order_evidence(writer, chain):

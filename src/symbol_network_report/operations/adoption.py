@@ -28,12 +28,13 @@ from ..statistics.windows import BASE_WINDOW_MS, base_window_start
 from ..storage.aggregates import (
     AdoptOutcome,
     SeriesBoundary,
-    has_mismatched_period,
     load_series_boundary,
+    mismatched_periods,
     period_starts,
     save_series_boundary,
 )
 from ..storage.blocks import (
+    FIXED_FINALIZED_REVISION,
     BlockOutcome,
     BlockPlan,
     HeadChange,
@@ -41,6 +42,7 @@ from ..storage.blocks import (
     HeadView,
     apply_block,
     build_block_candidate,
+    fixed_finalized_fact,
     head_hash,
     mark_verified,
     plan_block,
@@ -236,6 +238,28 @@ class _BoundaryChange:
     ranges: tuple[HeightRange, ...]
 
 
+def _head_reader(
+    connection: sqlite3.Connection, generation_id: bytes, context: RunContext
+) -> HeadReader:
+    """保存済みheadの読取り。実行開始時に照合した固定Fの時刻を、高Fの採用前でも順序の照合に使う。"""
+    boundary, check = context.boundary, context.finalization
+    epoch = generation_epoch(connection, generation_id).epoch_adjustment_seconds
+    fixed = None
+    if (
+        boundary is not None
+        and check is not None
+        and check.verified
+        and check.finalized_timestamp_ms is not None
+        and epoch is not None
+    ):
+        fixed = fixed_finalized_fact(
+            boundary.finalized_height,
+            boundary.finalized_hash,
+            epoch * 1000 + check.finalized_timestamp_ms,
+        )
+    return HeadReader(connection, generation_id, context.run_id, fixed)
+
+
 def _plan_boundary(reader: HeadReader, context: RunContext) -> _BoundaryChange:
     """今回の固定境界の外になった暫定headを外し、前回の境界との差から影響する高さを求める。
 
@@ -407,10 +431,32 @@ def _disordered(
     """
     series = base_series(reader.generation_id, ACC_BLOCK, finality)
     return (
-        has_mismatched_period(reader.connection, series)
+        next(mismatched_periods(reader.connection, series), None) is not None
         or bool(pending_windows(reader.connection, reader.generation_id, "base_window"))
         or not all(reader.ordered(view, rng.start, rng.end) for rng in ranges)
+        or not reader.fixed_in_order(view)
     )
+
+
+def _fixed_windows(reader: HeadReader, view: HeadView, finality: Finality) -> set[int]:
+    """固定Fが替わった実行で計算し直す、採用済みの窓。
+
+    前の固定Fを採用前のまま時刻順の矛盾の根拠にした窓と、今回の固定Fと時刻順が矛盾し得る窓。
+    """
+    series = base_series(reader.generation_id, ACC_BLOCK, finality)
+    result: set[int] = set()
+    for start, coverage in mismatched_periods(reader.connection, series):
+        evidence = coverage.get("order_evidence", ())
+        assert isinstance(evidence, list | tuple)
+        if any(int(item[2]) == FIXED_FINALIZED_REVISION for item in evidence):
+            result.add(start)
+    fixed = reader.fixed(view)
+    if fixed is not None and not reader.fixed_in_order(view):
+        rng = HeightRange(fixed.height, fixed.height)
+        result.update(
+            _existing_windows(reader, view, finality, rng, (_time(fixed),), disordered=True)
+        )
+    return result
 
 
 def _time(fact: BlockFact) -> int:
@@ -437,6 +483,10 @@ def _targets(
         ranges = list(boundary.ranges) if provisional else []
         changed = _span(change.height for change in selected)
         disordered = _disordered(reader, view, finality, (*ranges, *changed))
+        if not disordered:
+            reader.mark_ordered(view)
+        elif boundary.changed:
+            starts |= _fixed_windows(reader, view, finality)
         for rng in ranges:
             starts |= _boundary_windows(reader, rng)
             starts.update(_existing_windows(reader, view, finality, rng, disordered=disordered))
@@ -531,7 +581,7 @@ def _plan_chunk(
     with read_transaction(connection):
         generation_id, chunk, finality = _verify_context(connection, context, result)
         blocks = _plan_blocks(connection, generation_id, chunk, finality, result)
-        reader = HeadReader(connection, generation_id, context.run_id)
+        reader = _head_reader(connection, generation_id, context)
         boundary = _plan_boundary(reader, context)
         if finality is Finality.PROVISIONAL:
             # 内容が同じでも、この実行で照合したことで使えるようになる高さ。
@@ -849,7 +899,7 @@ def recompute_pending(
     run_id = context.run_id
     with read_transaction(connection):
         generation_id = _verify_run(connection, context)
-        reader = HeadReader(connection, generation_id, context.run_id)
+        reader = _head_reader(connection, generation_id, context)
         boundary = _plan_boundary(reader, context)
         matched = _confirm_provisional(reader, context, confirmed or {})
         boundary = replace(boundary, ranges=(*boundary.ranges, *_span(matched)))

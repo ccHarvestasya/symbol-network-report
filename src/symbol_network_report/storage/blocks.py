@@ -12,11 +12,13 @@ headを重ねた `HeadReader` から入力を読む。
 """
 
 import sqlite3
+from array import array
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from heapq import merge
-from itertools import islice
+from itertools import accumulate, islice
 from typing import Any
 
 from ..acquisition.blocks import (
@@ -52,6 +54,9 @@ from .codec import big_text, big_value, dump_json, load_json, u64_text, u64_valu
 from .errors import AdoptionConflict
 
 _ADOPTABLE = (Finality.FINALIZED, Finality.PROVISIONAL)
+
+FIXED_FINALIZED_REVISION = 0
+"""時刻順の矛盾の根拠にした、採用前の固定Fの改訂番号（採用した改訂は1から始まる）。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1164,14 +1169,86 @@ def _planned_head(plan: BlockPlan) -> _PlannedHead:
     return _PlannedHead(fact, transactions)
 
 
+def fixed_finalized_fact(height: int, block_hash: bytes, timestamp_utc_ms: int) -> BlockFact:
+    """実行開始時に照合した固定F。採用前でも時刻順の照合に使う。改訂はないので0とする。"""
+    return BlockFact(
+        height=height,
+        block_hash=block_hash,
+        finality=Finality.FINALIZED,
+        block_revision_id=0,
+        revision=FIXED_FINALIZED_REVISION,
+        timestamp_utc_ms=timestamp_utc_ms,
+        previous_block_hash=None,
+        block_type=None,
+        size=None,
+        difficulty=None,
+        fee_multiplier=None,
+        total_fee=None,
+        top_level_count=None,
+        total_transaction_count=None,
+        tx_counts_verified=None,
+        tx_stored=False,
+        tx_fee_verified=None,
+        capacity_status=CAPACITY_UNVERIFIED,
+        capacity_used=None,
+        capacity_limit=None,
+    )
+
+
+class _TimeOrder:
+    """headの時刻を高さ順に並べ、ある高より低い高の最も遅い時刻と、高い高の最も早い時刻を引く索引。"""
+
+    def __init__(self, items: Iterable[tuple[int, int]]) -> None:
+        self.heights, self.times = array("q"), array("q")
+        for height, time in items:
+            self.heights.append(height)
+            self.times.append(time)
+        self._latest = array("q", accumulate(self.times, max))
+        self._earliest = array("q", accumulate(reversed(self.times), min))
+        self._earliest.reverse()
+
+    def lowest_late(self, below: int, start_ms: int) -> int | None:
+        """`below` より低く、時刻が `start_ms` 以後の最も低い高。"""
+        index = bisect_left(self._latest, start_ms)
+        if index < len(self.heights) and self.heights[index] < below:
+            return self.heights[index]
+        return None
+
+    def lowest_early(self, above: int, end_ms: int) -> int | None:
+        """`above` より高く、時刻が `end_ms` より前の最も低い高。"""
+        index = bisect_right(self.heights, above)
+        if index == len(self.heights) or self._earliest[index] >= end_ms:
+            return None
+        while self.times[index] >= end_ms:
+            index += 1
+        return self.heights[index]
+
+    def extremes(self, start: int, end: int) -> set[int]:
+        """`start` 以上の高の最も早い時刻と、`end` 以下の高の最も遅い時刻。"""
+        first, last = bisect_left(self.heights, start), bisect_right(self.heights, end)
+        result = set()
+        if first < len(self.heights):
+            result.add(self._earliest[first])
+        if last:
+            result.add(self._latest[last - 1])
+        return result
+
+
 class HeadReader:
     """採用headから統計入力を読む。採用を計画したheadを、保存前に重ねて読むことができる。
 
     `used` は読み出した保存済みheadの改訂で、書込み開始後に入力が変わっていないことの照合に使う。
-    `unverified` は、実行 `run_id` で取得元と照合していない暫定headの高さ。
+    `unverified` は、実行 `run_id` で取得元と照合していない暫定headの高さ。`fixed` は、この実行で照合した
+    固定F。時刻が分かる高Fの確定headがない間だけ、時刻順の照合に加える（窓のブロックや境界には使わない）。
     """
 
-    def __init__(self, connection: sqlite3.Connection, generation_id: bytes, run_id: str) -> None:
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        generation_id: bytes,
+        run_id: str,
+        fixed: BlockFact | None = None,
+    ) -> None:
         self.connection = connection
         self.generation_id = generation_id
         self.used: dict[tuple[int, Finality], int] = {}
@@ -1184,8 +1261,16 @@ class HeadReader:
             )
         }
         self._planned: dict[tuple[int, Finality], _PlannedHead | None] = {}
+        self._fixed = fixed
+        self._orders: dict[HeadView, _TimeOrder] = {}
+        self._ordered: set[HeadView] = set()
+
+    def _planned_changed(self) -> None:
+        self._orders.clear()
+        self._ordered.clear()
 
     def plan(self, plan: BlockPlan) -> None:
+        self._planned_changed()
         if plan.finality is Finality.PROVISIONAL:
             self.unverified.discard(plan.height)
         if plan.replaces:
@@ -1194,6 +1279,7 @@ class HeadReader:
             self.release(plan.height)
 
     def release(self, height: int) -> None:
+        self._planned_changed()
         self.unverified.discard(height)
         self._planned[(height, Finality.PROVISIONAL)] = None
 
@@ -1311,35 +1397,88 @@ class HeadReader:
             result.setdefault(height, set()).add(item.fact.timestamp_utc_ms)
         return result
 
+    def fixed(self, view: HeadView) -> BlockFact | None:
+        """`view` の範囲にあり、時刻が分かる確定headをまだ採用していない固定F。"""
+        fixed = self._fixed
+        if fixed is None or not view.includes(fixed.height, Finality.FINALIZED):
+            return None
+        head = self.at(view, fixed.height)
+        return fixed if head is None or head.timestamp_utc_ms is None else None
+
+    def _time_order(self, view: HeadView) -> _TimeOrder:
+        """`view` の全headの時刻の索引。計画したheadを含む。計画が変わるまで使い回す。"""
+        order = self._orders.get(view)
+        if order is None:
+            where, params = view.predicate()
+            stored = (
+                (row[0], row[1])
+                for row in self.connection.execute(
+                    "SELECT h.height, r.timestamp_utc_ms, h.finality FROM block_heads h "
+                    "JOIN block_revisions r ON r.block_revision_id = h.block_revision_id "
+                    f"WHERE h.generation_id = ? AND {where} AND r.timestamp_utc_ms IS NOT NULL "
+                    "ORDER BY h.height",
+                    (self.generation_id, *params),
+                )
+                if (row[0], Finality(row[2])) not in self._planned
+            )
+            planned = sorted(
+                (fact.height, fact.timestamp_utc_ms)
+                for fact in self._planned_facts(view)
+                if fact.timestamp_utc_ms is not None
+            )
+            order = self._orders[view] = _TimeOrder(merge(stored, planned))
+        return order
+
+    def mark_ordered(self, view: HeadView) -> None:
+        """`view` の全headの時刻が高さ順に増えていると確認できた。以後の照合で全headを読まない。"""
+        self._ordered.add(view)
+
     def out_of_order(
         self, view: HeadView, low: int, high: int, start_ms: int, end_ms: int
     ) -> tuple[BlockFact, ...]:
-        """高 `low` より低いのに時刻が `end_ms` 以後のhead、`high` より高いのに `start_ms` より前のhead。
+        """窓（高 `low`〜`high`）より低いのに時刻が窓の後のhead、高いのに窓の前のhead。
 
-        それぞれ最も低い高の1件（なければ空）。
+        それぞれ最も低い高の1件。どちらもなければ、採用前の固定Fと、窓の時刻境界を挟んで順序が逆転する
+        headの組を返す（なければ空）。固定Fは、逆転がなければ窓の中の時刻でも矛盾ではない（未取得の高）。
         """
-        where, params = view.predicate()
-        query = _FACT_SELECT + f"WHERE h.generation_id = ? AND {where} AND "
-        planned = [f for f in self._planned_facts(view) if f.timestamp_utc_ms is not None]
-        late = self.connection.execute(
-            query + "h.height < ? AND r.timestamp_utc_ms >= ? ORDER BY h.height",
-            (self.generation_id, *params, low, end_ms),
+        if view in self._ordered:
+            return ()
+        order = self._time_order(view)
+        heights = {order.lowest_late(low, end_ms), order.lowest_early(high, start_ms)} - {None}
+        fixed = self.fixed(view)
+        if heights or fixed is None:
+            return self._facts_at(view, heights)
+        time = _time_order(fixed)[0]
+        for boundary_ms in (start_ms, end_ms):
+            other = (
+                order.lowest_late(fixed.height, boundary_ms)
+                if time < boundary_ms
+                else order.lowest_early(fixed.height, boundary_ms)
+            )
+            if other is not None:
+                return (*self._facts_at(view, (other,)), fixed)
+        return ()
+
+    def _facts_at(self, view: HeadView, heights: Iterable[int | None]) -> tuple[BlockFact, ...]:
+        facts = (self.at(view, height) for height in heights if height is not None)
+        return tuple(sorted((f for f in facts if f is not None), key=lambda fact: fact.height))
+
+    def fixed_in_order(self, view: HeadView) -> bool:
+        """採用前の固定Fの時刻が、高さで前後のheadの時刻の間にあるか（固定Fを除く順序は別に確かめる）。"""
+        fixed = self.fixed(view)
+        if fixed is None:
+            return True
+        before, after = self.surrounding_times(view, fixed.height, fixed.height)
+        time = _time_order(fixed)[0]
+        return (
+            (before is None or before < time)
+            and (after is None or time < after)
+            and all(
+                fact.timestamp_utc_ms is None
+                or (fact.height < fixed.height) is (fact.timestamp_utc_ms < time)
+                for fact in self._planned_facts(view)
+            )
         )
-        early = self.connection.execute(
-            query + "h.height > ? AND r.timestamp_utc_ms < ? ORDER BY h.height",
-            (self.generation_id, *params, high, start_ms),
-        )
-        found = (
-            (
-                *islice(self._stored(late), 1),
-                *(f for f in planned if f.height < low and f.timestamp_utc_ms >= end_ms),  # type: ignore[operator]
-            ),
-            (
-                *islice(self._stored(early), 1),
-                *(f for f in planned if f.height > high and f.timestamp_utc_ms < start_ms),  # type: ignore[operator]
-            ),
-        )
-        return tuple(min(side, key=lambda fact: fact.height) for side in found if side)
 
     def ordered(self, view: HeadView, start: int, end: int) -> bool:
         """高さ範囲と、その外側で最も近い高のheadの時刻が、高さ順に増えているか。"""
@@ -1353,34 +1492,10 @@ class HeadReader:
         return all(a < b for a, b in zip(sequence, sequence[1:], strict=False))
 
     def reversed_times(self, view: HeadView, start: int, end: int) -> set[int]:
-        """`start` 以上の高の最も早い時刻と、`end` 以下の高の最も遅い時刻。全headを読む。"""
-        where, params = view.predicate()
-        result: set[int] = set()
-        for choose, condition, height in (
-            (min, "h.height >= ?", start),
-            (max, "h.height <= ?", end),
-        ):
-            stored = (
-                row[0]
-                for row in self.connection.execute(
-                    "SELECT r.timestamp_utc_ms, h.height, h.finality FROM block_heads h "
-                    "JOIN block_revisions r ON r.block_revision_id = h.block_revision_id "
-                    f"WHERE h.generation_id = ? AND {where} AND {condition} "
-                    "AND r.timestamp_utc_ms IS NOT NULL",
-                    (self.generation_id, *params, height),
-                )
-                if (row[1], Finality(row[2])) not in self._planned
-            )
-            planned = (
-                fact.timestamp_utc_ms
-                for fact in self._planned_facts(view)
-                if fact.timestamp_utc_ms is not None
-                and (fact.height >= start if choose is min else fact.height <= end)
-            )
-            found = choose((*stored, *planned), default=None)
-            if found is not None:
-                result.add(found)
-        return result
+        """`start` 以上の高の最も早い時刻と、`end` 以下の高の最も遅い時刻。採用前の固定Fの時刻も含む。"""
+        fixed = self.fixed(view)
+        times = self._time_order(view).extremes(start, end)
+        return times if fixed is None else times | {_time_order(fixed)[0]}
 
     def spans_crossing(
         self, view: HeadView, ranges: Iterable[HeightRange]
