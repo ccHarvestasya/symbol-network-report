@@ -22,6 +22,7 @@ from .basic import (
 )
 
 DEFINITION_VERSION = 1
+COMPOSITION_ENDPOINT = "endpoint"
 
 # 基礎窓の中間値（accumulator）。値は統計設計の分類に対応する。
 ACC_BLOCK = "block.base"
@@ -380,12 +381,13 @@ def _multipliers(kind: str) -> Callable[[FeeWindow], Computed]:
             state, codes = _subset(w.multiplier_valid_count, w.block_count, "field_missing")
             population = {"blocks": w.block_count, "valid": w.multiplier_valid_count}
             return dict(w.multipliers_all), state, codes, population
-        state, codes = Completeness.COMPLETE, ()
+        state, codes = _subset(w.nonempty_valid_count, w.nonempty_count, "field_missing")
         if w.nonempty_unknown_count:
             # 空判定不明な高は非空分布の確定件数に入れない（部分）。
-            state, codes = Completeness.PARTIAL, ("empty_judgement_unknown",)
+            state, codes = Completeness.PARTIAL, (*codes, "empty_judgement_unknown")
         population = {
             "blocks": w.block_count,
+            "nonempty": w.nonempty_count,
             "valid": w.nonempty_valid_count,
             "unknown": w.nonempty_unknown_count,
         }
@@ -429,7 +431,12 @@ METRICS: tuple[MetricDefinition, ...] = (
         _interval("distribution"),
     ),
     _definition(
-        "block.interval_within_period_mean", B, "s", "rational", "endpoint", _interval_within_period
+        "block.interval_within_period_mean",
+        B,
+        "s",
+        "rational",
+        COMPOSITION_ENDPOINT,
+        _interval_within_period,
     ),
     _definition(
         "difficulty.latest", D, "difficulty_raw", "integer", "latest", _difficulty("latest")
@@ -538,9 +545,17 @@ def compute_metric(
     window_states: tuple[Completeness, ...],
     window_codes: tuple[str, ...],
 ) -> MetricValue:
-    """合成済み中間値と窓の品質から指標値を計算する。窓が不完全なら値は部分値として扱う。"""
+    """合成済み中間値と窓の品質から指標値を計算する。窓が不完全なら値は部分値として扱う。
+
+    端点差から求める指標（`endpoint`）は部分値が成立しないため、期間の完全性・連続性・時刻順を
+    確認できなければNoneにする（統計設計3.2）。
+    """
     value, state, codes, population = definition.compute(accumulated)
     completeness = worst((state, *window_states))
+    if definition.composition_kind == COMPOSITION_ENDPOINT and (
+        completeness is not Completeness.COMPLETE
+    ):
+        value = None
     return MetricValue(
         metric_id=definition.metric_id,
         value=value,

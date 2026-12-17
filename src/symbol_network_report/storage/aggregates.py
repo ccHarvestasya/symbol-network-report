@@ -209,6 +209,16 @@ class AggregateInput:
         }
 
 
+def _canonical_bins(bins: Mapping[str, Mapping[str, int]]) -> dict[str, dict[str, int]]:
+    """度数の正準形。子表には0件の度数を保存しないため、0件と空の区分を除いて同一視する。"""
+    result: dict[str, dict[str, int]] = {}
+    for kind, items in sorted(bins.items()):
+        present = {key: count for key, count in sorted(items.items()) if count}
+        if present:
+            result[kind] = present
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class AggregateCandidate:
     acquisition: Acquisition
@@ -231,9 +241,7 @@ class AggregateCandidate:
             "value": self.value,
             "coverage": dict(self.coverage),
             "input_digest": self.input_digest,
-            "bins": {
-                kind: dict(sorted(items.items())) for kind, items in sorted(self.bins.items())
-            },
+            "bins": _canonical_bins(self.bins),
         }
 
     @property
@@ -303,7 +311,7 @@ def _same_content(head: AggregateHead, candidate: AggregateCandidate) -> bool:
         "completeness": head.completeness.value,
         "value": head.value,
         "coverage": head.coverage,
-        "bins": {kind: dict(items) for kind, items in head.bins.items()},
+        "bins": _canonical_bins(head.bins),
     }
     expected = candidate.content()
     expected.pop("input_digest")
@@ -369,14 +377,13 @@ def adopt_aggregate(
                 dump_json(dict(item.range)),
             ),
         )
-    for kind, items in candidate.bins.items():
+    for kind, items in _canonical_bins(candidate.bins).items():
         for key, count in items.items():
-            if count:
-                connection.execute(
-                    "INSERT INTO aggregate_bins (aggregate_revision_id, bin_kind, bin_key, count) "
-                    "VALUES (?, ?, ?, ?)",
-                    (revision_id, kind, key, str(count)),
-                )
+            connection.execute(
+                "INSERT INTO aggregate_bins (aggregate_revision_id, bin_kind, bin_key, count) "
+                "VALUES (?, ?, ?, ?)",
+                (revision_id, kind, key, str(count)),
+            )
     connection.execute(
         "INSERT INTO aggregate_heads (period_id, aggregate_revision_id) VALUES (?, ?) "
         "ON CONFLICT (period_id) DO UPDATE SET aggregate_revision_id = excluded.aggregate_revision_id",

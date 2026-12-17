@@ -16,7 +16,13 @@ from symbol_network_report.operations.adoption import (
     record_attempt,
     save_shrunk_progress,
 )
-from symbol_network_report.operations.aggregation import read_standard_metric
+from symbol_network_report.operations.aggregation import (
+    read_base_window,
+    read_standard_metric,
+    recompute_base_window,
+)
+from symbol_network_report.statistics.metrics import ACC_BLOCK
+from symbol_network_report.storage.aggregates import AdoptOutcome
 from symbol_network_report.storage.chain import adopt_settings_range, save_settings_candidate
 from symbol_network_report.storage.errors import AdoptionConflict
 from symbol_network_report.storage.progress import (
@@ -112,6 +118,35 @@ def test_rerun_does_not_add_revisions(writer, flow, chain):
     after = snapshot(writer)
     for table in ("block_revisions", "aggregate_revisions", "transactions"):
         assert after[table] == before[table], table
+
+
+def test_recompute_of_window_with_empty_bins_is_unchanged(writer, flow):
+    # 高1だけの基礎窓は生成間隔が適用外で、値別度数 `intervals` が空になる。
+    flow.adopt(HeightRange(1, 1), Finality.FINALIZED)
+    head, blocks = read_base_window(
+        writer, flow.generation_id, ACC_BLOCK, Finality.FINALIZED, FIRST
+    )
+    assert blocks.block_count == 1 and blocks.intervals == {}
+    before = snapshot(writer)["aggregate_revisions"]
+    with write_transaction(writer):
+        outcome = recompute_base_window(
+            writer,
+            flow.generation_id,
+            Finality.FINALIZED,
+            None,
+            FIRST,
+            flow.context.run_id,
+            flow.clock.utc_ms(),
+            head.evidence,
+        )
+    assert set(outcome.outcomes.values()) == {AdoptOutcome.UNCHANGED}
+    assert snapshot(writer)["aggregate_revisions"] == before
+
+
+def test_interval_within_period_mean_is_null_for_incomplete_period(writer, flow):
+    flow.adopt(HeightRange(1, 20), Finality.FINALIZED)
+    stored = metric(writer, flow, "block.interval_within_period_mean", Finality.FINALIZED)
+    assert stored.completeness is Completeness.PARTIAL and stored.value is None
 
 
 def test_failure_in_transaction_rolls_back_everything(writer, flow, monkeypatch):

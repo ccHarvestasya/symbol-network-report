@@ -18,23 +18,36 @@
 | P03-08 | 確定系列は確定headだけ、暫定系列は実行境界のF以下の確定head＋F+1..Pの暫定headを重複なく合成（`HeadView`）。確定headの変化は両系列、暫定headの変化は暫定系列だけを再計算。暫定値を確定系列へ昇格しない | `storage/blocks.py`、`operations/aggregation.py`、`operations/adoption.py` |
 | P03-09 | `adopt_chunk`: 1つの書込みトランザクション（BEGIN IMMEDIATE）で、世代・network・実行・実行境界の照合 → epochの整合確認 → 明細改訂とhead → coverage・接続確定・カーソル・縮小状態 → 影響する基礎窓（変化したheadの旧/新時刻と隣接高の窓）と30分統計 → 再計算待ち → `data_revision` を更新。途中失敗で全体をROLLBACK。採用しない結果は `record_attempt` で別の短いトランザクションに記録。窓数上限超過分・時刻未帰属の高さは再計算待ちに登録し、`recompute_pending` が採用と解除を同一トランザクションで行う。未修復の待ちがある30分統計は内部参照で `pending` とする | `operations/adoption.py`、`storage/progress.py` |
 
-DDLは `DEVELOPMENT_SCHEMA_VERSION = 2`、`DDL_RESOURCES = ("common.sql", "chain.sql", "aggregate.sql")`。開発DBは移行せず再初期化する（Phase 01の方針どおり）。正準digestのドメインに `scope_key`、`settings_content`、`block_revision`、`transaction_set`、`metric_definition`、`accumulator_definition`、`aggregate_series`、`aggregate_period`、`aggregate_input`、`aggregate_content`、`pending_target` を追加し、品質理由コードに統計用（`capacity_limit_mismatch`、`capacity_unverified`、`time_unassigned`、`recomputation_pending`、`interval_invalid`、`empty_judgement_unknown`）を追加した。
+DDLは `DEVELOPMENT_SCHEMA_VERSION = 3`（PR #4の指摘対応で中間値の保存形式を変更し、2から更新）、`DDL_RESOURCES = ("common.sql", "chain.sql", "aggregate.sql")`。開発DBは移行せず再初期化する（Phase 01の方針どおり）。正準digestのドメインに `scope_key`、`settings_content`、`block_revision`、`transaction_set`、`metric_definition`、`accumulator_definition`、`aggregate_series`、`aggregate_period`、`aggregate_input`、`aggregate_content`、`pending_target` を追加し、品質理由コードに統計用（`capacity_limit_mismatch`、`capacity_unverified`、`time_unassigned`、`recomputation_pending`、`interval_invalid`、`empty_judgement_unknown`）を追加した。
 
 ## 試験結果
 
 | コマンド | 結果 |
 | --- | --- |
 | `uv sync --locked` | 成功 |
-| `uv run ruff format --check .` | 97 files already formatted |
+| `uv run ruff format --check .` | 98 files already formatted |
 | `uv run ruff check .` | All checks passed |
-| `uv run pytest` | 439 passed（Phase 02時点397件＋42件） |
+| `uv run pytest` | 448 passed（Phase 02時点397件＋51件） |
 | `git diff --check` | 問題なし |
 
 追加した試験:
 
-- `tests/unit/test_basic_statistics.py`（24件）: 窓境界（境界時刻は次の窓）、前後ブロックによる完全性・待機・欠損・連結不一致・時刻順不一致・時刻未帰属、空窓の0と未定義のnull、生成間隔の適用外/無効/有効、2窓合成の正確な平均（窓平均の平均にならない）・latestの合成順非依存・正確な中央値、空判定不明、種別の不明コード保持、64bit超のDifficulty合計と保存形式の往復、M03件数・容量使用率の状態別扱い、M09の手数料・multiplier分布、中間値の保存形式の往復と未知フィールド拒否。
+- `tests/unit/test_basic_statistics.py`（30件）: 窓境界（境界時刻は次の窓）、前後ブロックによる完全性・待機・欠損・連結不一致・時刻順不一致・時刻未帰属、空窓の0と未定義のnull、生成間隔の適用外/無効/有効、2窓合成の正確な平均（窓平均の平均にならない）・latestの合成順非依存・正確な中央値、空判定不明、種別の不明コード保持、64bit超のDifficulty合計と保存形式の往復、M03件数・容量使用率の状態別扱い、M09の手数料・multiplier分布、中間値の保存形式の往復と未知フィールド拒否。
 - `tests/unit/test_storage_progress.py`（4件）: coverageの分割置換・隣接結合・劣化防止・重複拒否。
-- `tests/integration/test_report_flow.py`（14件、模擬チェーン＋一時ディレクトリの実SQLite）: 確定/暫定系列の分離と期待値、再実行・別runでの再取得で改訂が増えないこと、途中失敗の全体ROLLBACK、採用不能な結果の拒否と試行記録、欠損越しの区間とカーソル非前進・補完後の接続確定とカーソル前進、確定採用による暫定headの置換と二重計上なし、暫定による確定上書きの拒否、epoch不明時の時刻未帰属pending、epoch不一致の拒否、窓数上限による再計算待ちと修復、縮小状態の保存・復元・解除、世代・networkの混在拒否、設定適用範囲の重複拒否、定義表の登録。
+- `tests/integration/test_report_flow.py`（16件、模擬チェーン＋一時ディレクトリの実SQLite）: 確定/暫定系列の分離と期待値、再実行・別runでの再取得で改訂が増えないこと、途中失敗の全体ROLLBACK、採用不能な結果の拒否と試行記録、欠損越しの区間とカーソル非前進・補完後の接続確定とカーソル前進、確定採用による暫定headの置換と二重計上なし、暫定による確定上書きの拒否、epoch不明時の時刻未帰属pending、epoch不一致の拒否、窓数上限による再計算待ちと修復、縮小状態の保存・復元・解除、世代・networkの混在拒否、設定適用範囲の重複拒否、定義表の登録。
+- `tests/integration/test_storage_schema.py`（1件追加）: 保存形式変更前の版2の開発DBを、DDLが同じでも非互換と判定し、DBを変更せず参照・書込みを拒否すること。
+
+## PR #4レビュー指摘への対応（2026-12-17）
+
+いずれも凍結設計への不適合の修正で、設計の変更はない。
+
+| 指摘 | 対応 | 根拠 |
+| --- | --- | --- |
+| 空の度数区分を持つ窓の再計算が `aggregate content digest collision` になる | 内容digest・保持内容との照合・子表への保存で、0件の度数と空の区分を除いた同じ正準形を使う | 統計設計2.6（同一内容の再実行で改訂を増やさない） |
+| 非空ブロックのmultiplier欠損が非空分布の品質に出ない | 中間値 `fee.base` に非空と判定できた対象数 `nonempty_count` を追加し、有効数が不足すれば `field_missing` の部分とする。空判定不明の高は、multiplierの有無によらず `empty_judgement_unknown` に数える | 統計設計3.5（対象数・有効数を別々に保存） |
+| 期間が不完全でも `block.interval_within_period_mean` が端点差の値を返す | 期間の品質が完全でなければ値をnullにし、品質と理由コードは維持する | 統計設計3.2（互換指標） |
+
+中間値 `fee.base` の保存形式と、空の度数区分を含む内容digestが変わる。DDLは変わらないが保存形式に互換性がないため、`DEVELOPMENT_SCHEMA_VERSION` を2から3に上げた。版2の開発DBは `development_incompatible` と判定して参照・書込みとも拒否する。既存の開発DBの削除・再初期化は本対応では実施していない。
 
 ## 設計との差異・作業者判断
 

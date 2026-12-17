@@ -601,12 +601,17 @@ def accumulate_transactions(window: WindowInput) -> TransactionWindow:
 
 @dataclass(frozen=True, slots=True)
 class FeeWindow:
-    """M09の中間値。ブロック手数料（meta.totalFee）と取引別実支払（size×multiplier）を分ける。"""
+    """M09の中間値。ブロック手数料（meta.totalFee）と取引別実支払（size×multiplier）を分ける。
+
+    非空分布の母数は、非空と判定できた `nonempty_count`、うちmultiplierが有効な
+    `nonempty_valid_count`、空判定が不明な `nonempty_unknown_count` に分ける。
+    """
 
     block_count: int = 0
     fee_valid_count: int = 0
     fee_total: int = 0
     multiplier_valid_count: int = 0
+    nonempty_count: int = 0
     nonempty_valid_count: int = 0
     nonempty_unknown_count: int = 0
     detail_block_count: int = 0
@@ -626,6 +631,7 @@ class FeeWindow:
             fee_valid_count=self.fee_valid_count + other.fee_valid_count,
             fee_total=self.fee_total + other.fee_total,
             multiplier_valid_count=self.multiplier_valid_count + other.multiplier_valid_count,
+            nonempty_count=self.nonempty_count + other.nonempty_count,
             nonempty_valid_count=self.nonempty_valid_count + other.nonempty_valid_count,
             nonempty_unknown_count=self.nonempty_unknown_count + other.nonempty_unknown_count,
             detail_block_count=self.detail_block_count + other.detail_block_count,
@@ -648,19 +654,19 @@ def accumulate_fees(window: WindowInput) -> FeeWindow:
     multipliers_nonempty: Counter[str] = Counter()
     paid_by_type: Counter[str] = Counter()
     paid_count_by_type: Counter[str] = Counter()
-    nonempty_unknown = detail = paid_count = paid_total = paid_missing = 0
+    nonempty = nonempty_unknown = detail = paid_count = paid_total = paid_missing = 0
     mismatch = unverified = 0
     for block in window.blocks:
         if block.total_fee is not None:
             fees.append(block.total_fee)
         if block.fee_multiplier is not None:
-            key = str(block.fee_multiplier)
-            multipliers_all[key] += 1
-            if empty_judgement_known(block):
-                if block.top_level_count:
-                    multipliers_nonempty[key] += 1
-            else:
-                nonempty_unknown += 1
+            multipliers_all[str(block.fee_multiplier)] += 1
+        if not empty_judgement_known(block):
+            nonempty_unknown += 1
+        elif block.top_level_count:
+            nonempty += 1
+            if block.fee_multiplier is not None:
+                multipliers_nonempty[str(block.fee_multiplier)] += 1
         if block.tx_stored:
             detail += 1
             if block.tx_fee_verified is False:
@@ -683,6 +689,7 @@ def accumulate_fees(window: WindowInput) -> FeeWindow:
         fee_valid_count=len(fees),
         fee_total=sum(fees),
         multiplier_valid_count=sum(multipliers_all.values()),
+        nonempty_count=nonempty,
         nonempty_valid_count=sum(multipliers_nonempty.values()),
         nonempty_unknown_count=nonempty_unknown,
         detail_block_count=detail,

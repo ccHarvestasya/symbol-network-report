@@ -365,6 +365,33 @@ def test_fees_and_multiplier_distributions():
     assert state is Completeness.PARTIAL
 
 
+def test_nonempty_multiplier_distribution_tracks_missing_multiplier():
+    blocks = chain(10, 12, 1_000)
+    blocks[0] = replace(blocks[0], fee_multiplier=None)  # 非空と判定できるがmultiplier不明
+    blocks[1] = replace(
+        blocks[1], top_level_count=0, total_transaction_count=0, fee_multiplier=None
+    )  # 空ブロックの欠損は非空分布に影響しない
+    acc = accumulate_window(window(blocks, previous=block(9, 0), following=block(13, W))).fees
+    nonempty, state, codes, population = value("fee.multiplier_distribution_nonempty", acc)
+    assert nonempty == {"100": 1}
+    assert state is Completeness.PARTIAL and codes == ("field_missing",)
+    assert population == {"blocks": 3, "nonempty": 2, "valid": 1, "unknown": 0}
+    # 合成後も欠損を引き継ぐ。
+    merged = value("fee.multiplier_distribution_nonempty", acc, acc)
+    assert merged[1] is Completeness.PARTIAL and merged[3]["nonempty"] == 4
+    # 空判定もmultiplierも不明な高は、非空の可能性があるため不明に数える。
+    blocks[0] = replace(blocks[0], top_level_count=None)
+    acc = accumulate_window(window(blocks, previous=block(9, 0), following=block(13, W))).fees
+    _, state, codes, population = value("fee.multiplier_distribution_nonempty", acc)
+    assert state is Completeness.PARTIAL and codes == ("empty_judgement_unknown",)
+    assert population == {"blocks": 3, "nonempty": 1, "valid": 1, "unknown": 1}
+    # 空ブロックだけが欠損なら非空分布は完全。
+    blocks[0] = block(10, 1_000)
+    acc = accumulate_window(window(blocks, previous=block(9, 0), following=block(13, W))).fees
+    assert value("fee.multiplier_distribution_nonempty", acc)[1] is Completeness.COMPLETE
+    assert value("fee.multiplier_distribution_all", acc)[1] is Completeness.PARTIAL
+
+
 def test_fee_mismatch_is_reported():
     blocks = chain(10, 10, 1_000)
     blocks[0] = replace(blocks[0], tx_fee_verified=False)
@@ -422,3 +449,27 @@ def test_window_quality_propagates_to_metric():
     )
     assert result.value == 2 and result.completeness is Completeness.PARTIAL
     assert result.codes == ("awaiting_finalization",)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        Completeness.PARTIAL,
+        Completeness.GAP,
+        Completeness.UNVERIFIED,
+        Completeness.MISMATCH,
+        Completeness.NOT_COMPUTABLE,
+    ],
+)
+def test_interval_within_period_mean_is_null_when_period_is_incomplete(state):
+    definition = METRICS_BY_ID["block.interval_within_period_mean"]
+    acc = accumulate_window(window(chain(10, 13, 1_000), previous=block(9, -29_000))).blocks
+    complete = compute_metric(definition, acc, (Completeness.COMPLETE, Completeness.COMPLETE), ())
+    assert complete.value == Fraction(30) and complete.completeness is Completeness.COMPLETE
+    # 期間の完全性・連続性・時刻順を確認できなければ端点差を返さない（統計設計3.2）。
+    result = compute_metric(definition, acc, (Completeness.COMPLETE, state), ("block_missing",))
+    assert result.value is None and result.completeness is state
+    assert result.codes == ("block_missing",) and result.population == {"blocks": 4}
+    # 通常の生成間隔は有効部分の値を返す。
+    mean = compute_metric(METRICS_BY_ID["block.interval_mean"], acc, (state,), ())
+    assert mean.value == 30_000 and mean.completeness is state

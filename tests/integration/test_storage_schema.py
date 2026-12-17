@@ -281,6 +281,34 @@ def test_schema_mismatch_blocks_reader_and_writer(database, locks_dir, mutate, s
         open_writer(database, lock)
 
 
+def test_previous_development_version_is_incompatible(report_paths, locks_dir, monkeypatch):
+    """`fee.base` の保存形式変更前の開発DB（版2）を、DDLが同じでも非互換として拒否すること。"""
+    path = report_paths.database_file
+    current_schema.cache_clear()
+    try:
+        with monkeypatch.context() as patch, maintenance_session(locks_dir) as lock:
+            patch.setattr(schema_module, "DEVELOPMENT_SCHEMA_VERSION", 2)
+            initialize_database(path, lock)
+    finally:
+        current_schema.cache_clear()
+    before = path.read_bytes()
+    connection = raw(path)
+    try:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        # 表・索引の定義は現行と同じなので、版だけが保存形式の違いを示す。
+        assert schema_module._schema_objects(connection) == schema_module.expected_schema_objects()
+        assert inspect_schema(connection) is SchemaState.DEVELOPMENT_INCOMPATIBLE
+    finally:
+        connection.close()
+    with pytest.raises(SchemaMismatch) as caught:
+        open_reader(path)
+    assert caught.value.state == SchemaState.DEVELOPMENT_INCOMPATIBLE.value
+    with writer_session(locks_dir) as lock, pytest.raises(SchemaMismatch) as caught:
+        open_writer(path, lock)
+    assert caught.value.state == SchemaState.DEVELOPMENT_INCOMPATIBLE.value
+    assert path.read_bytes() == before  # 判定だけで、削除・再初期化・移行をしない
+
+
 def test_checksum_covers_ddl_text(monkeypatch):
     """DDL本文が変われば開発スキーマのチェックサムも変わること。"""
     original = current_schema().checksum
