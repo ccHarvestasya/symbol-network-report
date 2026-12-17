@@ -526,13 +526,20 @@ def _verify_progress(
 def _missed_heights(
     result: AcquisitionResult, chunk: HeightRange, data_kind: str, adopted: Iterable[int]
 ) -> set[int]:
-    """採用したチャンクのうち、実際には採用できなかった高さ（欠損、不正、対象データの未取得）。"""
-    missed = set(range(chunk.start, chunk.end + 1)) - set(adopted)
+    """採用したチャンクのうち、対象データを実際には採用できなかった高さ。
+
+    ブロックは改訂を採用した高さ、取引・Statementは加えて明細の照合が揃った高さだけを採用済みとする。
+    """
+    requested = set(range(chunk.start, chunk.end + 1))
+    done = set(adopted)
     for coverage in result.coverage:
-        if coverage.data_kind == data_kind:
-            for item in coverage.missing_height_ranges:
-                missed.update(range(item.start, item.end + 1))
-    return missed
+        if coverage.data_kind == data_kind and data_kind != "blocks":
+            done &= {
+                height
+                for item in coverage.validated_height_ranges
+                for height in range(item.start, item.end + 1)
+            }
+    return requested - done
 
 
 def _apply_progress(

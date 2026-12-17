@@ -793,6 +793,26 @@ def test_progress_keeps_heights_missing_in_adopted_chunk(writer):
     assert metric(writer, later, "block.count").value == 20
 
 
+@pytest.mark.parametrize("field", ["index", "totalTransactionsCount"])
+def test_transaction_progress_keeps_heights_without_adopted_details(writer, field):
+    """取引を対象とする進捗では、ブロックを採用しても、明細を採用できなかった高は未処理のまま残す。"""
+    chain = FakeChain()
+    document = (top_level(chain, 4) if field == "index" else chain.blocks[4])["meta"]
+    original = document.pop(field)
+    if field == "totalTransactionsCount":
+        document[field] = original + 1
+    flow = begin(writer, chain)
+    current = replace(progress_of(flow, HeightRange(1, 10)), data_kind="transactions")
+    save_shrunk_progress(writer, current)
+    flow.adopt(HeightRange(1, 10), FINALIZED, progress=(current, None))
+    stored = load_progress(writer, flow.generation_id, "transactions", FINALIZED, b"\x01" * 32)
+    assert [item.pending for item in stored] == [HeightRange(4, 4)]
+    document[field] = original
+    later = start(writer, chain)
+    later.adopt(HeightRange(4, 4), FINALIZED, progress=(stored[0], None))
+    assert not load_progress(writer, flow.generation_id, "transactions", FINALIZED, b"\x01" * 32)
+
+
 def test_progress_outside_current_chunk_is_not_lost(writer):
     """同じ対象の別の未処理範囲は、縮小の記録でもチャンクの採用でも失わない。"""
     flow = begin(writer, FakeChain())
