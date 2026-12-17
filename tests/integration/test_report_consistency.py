@@ -943,8 +943,16 @@ def test_transaction_progress_keeps_heights_without_adopted_details(writer, fiel
     assert [item.pending for item in stored] == [HeightRange(4, 4)]
     document[field] = original
     later = start(writer, chain)
-    later.adopt(HeightRange(4, 4), FINALIZED, progress=(stored[0], None))
-    assert not load_progress(writer, flow.generation_id, "transactions", FINALIZED, b"\x01" * 32)
+    adoption = later.adopt(HeightRange(4, 4), FINALIZED, progress=(stored[0], None))
+    left = load_progress(writer, flow.generation_id, "transactions", FINALIZED, b"\x01" * 32)
+    if field == "index":
+        assert (4, 4, "complete") in transaction_coverage(writer, flow)
+        assert not left
+    else:
+        # 確定済みの件数は訂正の承認まで変えられず、明細も保存していないので、未処理のまま残す。
+        assert adoption.conflict_heights == (4,)
+        assert (4, 4, "mismatch") in transaction_coverage(writer, flow)
+        assert [item.pending for item in left] == [HeightRange(4, 4)]
 
 
 @pytest.mark.parametrize("kind", ["transactions", "blocks"])
@@ -970,6 +978,52 @@ def test_progress_keeps_heights_contradicting_adopted_values(writer, kind):
     target[field] = original
     start(writer, chain).adopt(HeightRange(4, 4), FINALIZED, progress=(stored[0], None))
     assert not load_progress(writer, flow.generation_id, kind, FINALIZED, b"\x01" * 32)
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("other", ["missing", "conflict"])
+@pytest.mark.parametrize("kind", ["transactions", "statements"])
+def test_progress_follows_details_held_by_adopted_revision(writer, kind, other, held):
+    """別の項目のために候補を採用しない高は、採用中の改訂が照合済みの明細を持つ場合だけ処理済みとする。"""
+    chain = FakeChain()
+    block, meta = chain.blocks[4]["block"], chain.blocks[4]["meta"]
+    details, name = (
+        (top_level(chain, 4)["meta"], "index")
+        if kind == "transactions"
+        else (meta, "statementsCount")
+    )
+    original = details[name]
+    if not held:
+        del details[name]
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 10), FINALIZED)
+
+    def complete():
+        segments = current_coverage(writer, flow.generation_id, kind, FINALIZED)
+        return any(s.start <= 4 <= s.end and s.completeness == "complete" for s in segments)
+
+    def stored():
+        return load_progress(writer, flow.generation_id, kind, FINALIZED, b"\x01" * 32)
+
+    assert complete() is held
+    details[name] = original
+    field = "difficulty" if other == "missing" else "size"
+    value = block[field]
+    if other == "missing":
+        del block[field]
+    else:
+        block[field] = 1
+    later = start(writer, chain)
+    current = replace(progress_of(later, HeightRange(1, 10)), data_kind=kind)
+    save_shrunk_progress(writer, current)
+    later.adopt(HeightRange(1, 10), FINALIZED, progress=(current, None))
+    assert complete() is held
+    assert [item.pending for item in stored()] == ([] if held else [HeightRange(4, 4)])
+    if not held:
+        block[field] = value
+        start(writer, chain).adopt(HeightRange(4, 4), FINALIZED, progress=(stored()[0], None))
+        assert complete()
+        assert not stored()
 
 
 @pytest.mark.parametrize("saved", [HeightRange(61, 65), HeightRange(21, 65)])

@@ -367,6 +367,12 @@ class BlockPlan:
     def height(self) -> int:
         return self.candidate.height
 
+    def holds_details(self, data_kind: str) -> bool:
+        """採用後の改訂が、照合の揃った明細（`transactions` / `statements`）を持つか。"""
+        details = self.candidate.evidence[data_kind]
+        assert isinstance(details, dict)
+        return details["stored" if data_kind == "transactions" else "complete"] is True
+
 
 # チェーン上の内容ではなく適用設定・照合から導く列。値の違いをチェーン根拠の矛盾と扱わない。
 _DERIVED_COLUMNS = frozenset({"timestamp_utc_ms", "capacity_limit", "capacity_used"})

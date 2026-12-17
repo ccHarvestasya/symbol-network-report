@@ -555,12 +555,14 @@ def _verify_progress(
 
 def _adopted(plan: BlockPlan, data_kind: str) -> bool:
     """候補の対象データを採用した（同一内容を含む）か。採用値と矛盾した・項目が欠けた候補は採用していない。"""
-    if plan.outcome in (BlockOutcome.ADOPTED, BlockOutcome.UNCHANGED):
-        return True
+    taken = plan.outcome in (BlockOutcome.ADOPTED, BlockOutcome.UNCHANGED)
     if data_kind == "blocks":
-        return False
-    # 別のデータのために候補を採用しなくても、対象の明細が採用値と一致すれば処理済みとする。
-    return data_kind not in plan.conflicts and data_kind not in plan.incomplete
+        return taken
+    # 別の項目のために候補を採用しなくても、採用中の改訂が持つ明細と一致すれば処理済みとする。候補だけが
+    # 明細を持つ場合は、その明細を保存していないので未処理とする。
+    return plan.holds_details(data_kind) and (
+        taken or (data_kind not in plan.conflicts and data_kind not in plan.incomplete)
+    )
 
 
 def _missed_heights(
@@ -569,7 +571,7 @@ def _missed_heights(
     """採用したチャンクのうち、対象データを実際には採用できなかった高さ。
 
     欠損した高さと、採用値との矛盾・項目の欠落のため候補を採用しなかった高さ。取引・Statementは、取得時の
-    明細の照合が揃わなかった高さも含む。
+    明細の照合が揃わなかった高さと、採用後の改訂が明細を持たない高さも含む。
     """
     requested = set(range(chunk.start, chunk.end + 1))
     done = {height for height, plan in blocks.items() if _adopted(plan, data_kind)}
