@@ -1,4 +1,4 @@
-"""品質判定・矛盾の明示・部分取得・再取得の回帰試験（PR #4レビュー指摘1〜10）。
+"""品質判定・矛盾の明示・部分取得・再取得の回帰試験。
 
 取得元は模擬チェーン、保存先は一時ディレクトリの実SQLite。窓FIRSTは高1..44を含む完全な30分窓。
 """
@@ -89,7 +89,7 @@ def reorganize(chain, first):
         document["block"]["previousBlockHash"] = chain.hash(height - 1)
 
 
-# ---- 指摘1〜4・10: 品質判定 ---------------------------------------------------------------------
+# ---- 品質判定 ---------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("block_type", [None, 0x9999])
@@ -199,7 +199,7 @@ def test_count_reason_for_real_mismatch(writer, chain):
     assert mismatch.codes == ("transaction_count_mismatch",)
 
 
-# ---- 指摘5: 一時的な取得失敗と確定根拠の矛盾 -----------------------------------------------------
+# ---- 一時的な取得失敗と確定根拠の矛盾 -----------------------------------------------------
 
 
 def test_finalized_contradiction_is_reported_and_value_is_kept(writer, chain):
@@ -515,7 +515,7 @@ def test_provisional_fee_mismatch_is_released_by_reconciled_finalization(writer)
         assert "fee_mismatch" not in base(writer, flow, half=1, finality=finality)[1]
 
 
-# ---- 指摘6: 暫定の部分取得・再取得でのcoverageと明細の整合 -----------------------------------------
+# ---- 暫定の部分取得・再取得でのcoverageと明細の整合 -----------------------------------------
 
 
 def assert_details_match_coverage(writer, flow, finality):
@@ -591,7 +591,7 @@ def test_kept_revision_does_not_gain_coverage_of_discarded_candidate(writer, fin
     assert coverage(writer, flow, "statements", finality)[height] == "complete"
 
 
-# ---- 指摘7: 設定版の追加と改訂の同一性 -----------------------------------------------------------
+# ---- 設定版の追加と改訂の同一性 -----------------------------------------------------------
 
 
 def settings_evidence(writer, height):
@@ -654,7 +654,7 @@ def test_epoch_version_is_recorded_only_when_applied(writer):
     assert settings_evidence(writer, 3) == ("1", None, 1)
 
 
-# ---- 指摘8: 時刻未帰属の待ち --------------------------------------------------------------------
+# ---- 時刻未帰属の待ち --------------------------------------------------------------------
 
 
 def assignments(writer, flow):
@@ -682,7 +682,7 @@ def test_time_assignment_pending_is_resolved_by_partial_refetches(writer):
     assert metric(writer, flow, "block.count").value == 10
 
 
-# ---- 指摘9: 途中開始のカーソル ------------------------------------------------------------------
+# ---- 途中開始のカーソル ------------------------------------------------------------------
 
 
 def cursor(writer, flow, data_kind="blocks"):
