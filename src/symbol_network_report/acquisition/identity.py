@@ -263,11 +263,20 @@ class SettingsCandidate:
     def value(self, name: str) -> int | bool | str | None:
         return self.values[name]
 
+    def known_evidence(self) -> dict[str, str | None]:
+        """値が既知の項目の確認根拠（未取得の項目の根拠は、設定版の同一性に含めない）。"""
+        return {
+            name: self.evidence.get(name)
+            for name, value in self.values.items()
+            if value is not None
+        }
+
     def same_content(self, other: SettingsCandidate) -> bool:
-        """正規化した設定内容と適用根拠が同一か（同一なら設定版を増やさない）。"""
+        """正規化した設定内容と根拠が同一か（同一なら設定版を増やさない）。"""
         return (
             self.generation_id == other.generation_id
             and dict(self.values) == dict(other.values)
+            and self.known_evidence() == other.known_evidence()
             and self.effective_from_height == other.effective_from_height
             and self.effective_to_height_exclusive == other.effective_to_height_exclusive
         )

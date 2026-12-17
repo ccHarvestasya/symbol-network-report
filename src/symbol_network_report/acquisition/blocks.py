@@ -73,6 +73,11 @@ KNOWN_TRANSACTION_TYPES = frozenset(
         0x4251,  # Mosaic Address Restriction
     }
 )
+# 対応版（catapult v1.0.3.11）のプラグインが受け付ける取引版。Aggregateは1〜3、他の種別は1だけ。
+KNOWN_TRANSACTION_VERSIONS = {
+    transaction_type: frozenset({1, 2, 3} if transaction_type in AGGREGATE_TYPES else {1})
+    for transaction_type in KNOWN_TRANSACTION_TYPES
+}
 # 固有bodyを解釈する種別の既知版。他の版は共通情報だけを使う。
 BODY_VERSIONS = {
     TX_TRANSFER: frozenset({1}),
