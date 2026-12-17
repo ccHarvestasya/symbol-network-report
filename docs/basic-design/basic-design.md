@@ -1,8 +1,8 @@
 # Symbol Network Report — 基本設計
 
-- 状態: 確定・凍結（2026-12-02ユーザー承認）
+- 状態: 既存基本設計は確定・凍結（2026-12-02ユーザー承認）。Voting追補（§10）は確定・凍結（2026-12-17ユーザー承認。承認の記録は§10.4）
 - 付属文書: [統計指標設計](metrics-design.md)、[参照契約設計](reference-contract.md)。矛盾する場合は本書を優先する。
-- 更新日: 2026-12-02
+- 更新日: 2026-12-17（Voting追補の確定）
 - 要件確定日: 2026-12-01
 - 開始日: 2026-12-01
 
@@ -319,6 +319,7 @@ STEP 1〜4と凍結前レビューの決定1〜8はユーザー承認済み。�
 ### 8.5 凍結後の変更記録
 
 - 2026-12-02: ユーザー指示により、ネットワークの混雑状況を観測するためM03にブロック取引数容量使用率を追加する。対象高の適用上限とプロトコル上の計数を確認できた場合に算出し、過去の設定を推定しない。統計指標設計M03、取得詳細設計6.3、統計詳細設計3.7に反映。初期範囲内の指標追加であり、要件、方式、保持保証、権限、停止規則の変更はない。他の凍結内容は維持する。
+- 2026-12-17: Voting・Finalization健全性（M13）の追補（§10）をユーザー承認により確定・凍結した。要件VOT-01〜08・AC-09〜11に対応する独立した追加であり、M01〜M12の方式・指標・保証範囲・権限・停止規則は変更しない。承認の範囲と残る確認は§10.4に示す。
 
 ## 9. 参考資料
 
@@ -326,3 +327,293 @@ STEP 1〜4と凍結前レビューの決定1〜8はユーザー承認済み。�
 - [旧実装・試験資料の凍結記録](../../archive/README.md)
 
 旧資料は機能設計の参考に限定し、旧工程の試験・検証は再開しない。
+
+## 10. Voting・Finalization健全性（M13）基本設計追補
+
+- 状態: 確定・凍結（2026-12-17ユーザー承認）。公開ノードで必須正常系の取得経路を確認した（§10.9.4。未確認の範囲も同項に示す）。承認の記録と凍結後に行う確認は§10.4に示す。既存M01〜12の凍結内容は維持する。
+- 構成: 既存のPython有限バッチ・SQLite・読み取りCLIを利用し、M05/M11と連携する独立したM13を追加する。公開API・常駐監視・独自コンセンサス・秘密鍵へのアクセスは追加しない。
+
+### 10.1 プロトコル上の根拠と取得可能性
+
+調査はSymbol公式リポジトリのdevブランチの以下のソース（取得時のblob SHAを記録）に基づく。残高・投票セット・Importance Block・状態証明に関わる部分は、2026-12-17に `client/catapult/v1.0.3.11`（コミット `4e27a42`）でも照合した。公開ノードはMainnet・Testnetとも同じ版で動作している。仕様の根拠、公開ノードでの確認、Reportの運用環境での取得可能性は別に判定する。
+
+| 根拠 | 確認した内容 |
+| --- | --- |
+| [FinalizationContextFactory.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/extensions/finalization/src/FinalizationContextFactory.cpp) (7eefa87) / [VotingSet.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/src/catapult/model/VotingSet.cpp) (b453102) | 投票セットの参照高は対象Epoch Eの前Epochの終了高。E>=2の場合はCalculateVotingSetEndHeight(E−1, grouping)を使用する。初期Epoch等の特殊条件は版別に確認する。 |
+| [FinalizationContext.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/extensions/finalization/src/model/FinalizationContext.cpp) (41a8718) / [HighValueAccounts.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/src/catapult/cache_core/HighValueAccounts.cpp) (6b39129) | 高額アカウントの高さ別履歴により参照高の残高とVoting Keyを取得し、対象Epochの有効鍵・除外条件を適用する。履歴には残高閾値・鍵登録の条件が反映される。現在の残高や鍵一覧だけでは再現できない。 |
+| [RoundMessageAggregator.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/extensions/finalization/src/chain/RoundMessageAggregator.cpp) (6920b1e) / [RoundContext.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/extensions/finalization/src/chain/RoundContext.cpp) (127d66c) | 当該版の必要重みは整数除算 W×Threshold/Size（切り捨て）、比較は >=。Prevote・Precommitの双方を同じ候補に対して判定する。適用版が異なる場合は再照合する。 |
+| [FinalizationConfiguration.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/extensions/finalization/src/FinalizationConfiguration.cpp) (764cf3c) / [config-finalization.properties](https://github.com/symbol/symbol/blob/dev/client/catapult/resources/config-finalization.properties) (1479574) | Size、Threshold、除外条件等はfinalization設定に存在する。既定値を実ネットワークの適用値として固定しない。 |
+| [accountRoutes.js](https://github.com/symbol/symbol/blob/dev/client/rest/src/routes/accountRoutes.js) (57a433e) / [CatapultDb.js](https://github.com/symbol/symbol/blob/dev/client/rest/src/db/CatapultDb.js) (da62b93) | RESTのアカウント一覧・個別・一括取得は現在のMongoDBアカウント状態が基礎。任意高の投票資格履歴を取得する契約は確認できない。 |
+| [finalizationRoutes.js](https://github.com/symbol/symbol/blob/dev/client/rest/src/routes/finalizationRoutes.js) (e2bb148) / [finalizationProofCodec.js](https://github.com/symbol/symbol/blob/dev/client/rest/src/sockets/finalizationProofCodec.js) (fafa0d2) | Epoch/height別ProofのREST取得経路と、Epoch/Point、高・hash、段階、hash列、root/bottom公開鍵・署名の構造を確認。API成功は独自署名検証ではない。 |
+| [FileProofStorage.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/extensions/finalization/src/io/FileProofStorage.cpp) (264c141) | Epoch単位のProof保存・取得が存在する。全PointのProofが後から得られる保証はない。 |
+| [AccountStateCacheSubCachePlugin.cpp](https://github.com/symbol/symbol/blob/dev/client/catapult/src/catapult/cache_core/AccountStateCacheSubCachePlugin.cpp) (4f5a8a9) / [AccountHistory.h](https://github.com/symbol/symbol/blob/dev/client/catapult/src/catapult/state/AccountHistory.h) (c41920e) | ノードのキャッシュ保存処理に高さ別残高・VRF鍵・Voting Key履歴のシリアライズが存在する。履歴はpruneされ得る。保存物から必要な公開情報を抽出する経路は候補であり、既存環境の取得可否・更新間隔・整合性は未確認。 |
+
+#### 取得経路の対応表（Mainnet・Testnet共通候補、各世代で個別確認）
+
+| 必要データ | 候補経路 | 資料上の確認 | 運用環境で残る確認・欠損 |
+| --- | --- | --- | --- |
+| 現在登録鍵・アカウント | MongoDBのアドレス索引による対象検索、RESTの個別/一括取得 | 現在状態の取得経路あり。MongoDBのアカウント索引はアドレスと公開鍵だけで、投票鍵や残高の索引はない | 投票鍵・残高での全件走査は行わない。候補の集め方と網羅性の確認は§10.9に従う |
+| 鍵登録・解除・変更 | 既存のブロック/通常・Embedded取引差分 | VotingKeyLinkはオンチェーン操作 | 実装版のフィールド・処理位置・確定境界、開始前の初期状態の不足。履歴不足を現在値で補わない |
+| ノード対応・到達性 | Nodewatch、既存M11、確認できた公開鍵リンク | 既存観測経路あり | 網羅性・鮮度・対応。消失や接続失敗は不明 |
+| Proof | 設定済みSymbol RESTのepoch指定 | 公式ルート・codec確認済み。公開ノードで進行中・完了・200Epoch前のProofを取得し、署名のroot公開鍵と登録投票鍵の対応を確認した（§10.9） | 運用環境のノードでの保持範囲。height指定は公開ノードで404となる高さがあるため使わない。取得不能・未収録を分離 |
+| 対象Epochと参照高 | M05、適用network設定、ブロック高・hash | 参照高計算の実装確認済み | 現在進行中のラウンドと高さから計算したEpoch、最新確定ProofのEpochを区別。対象の識別・適用版確認 |
+| Epoch別の正確な個別重み・資格・有効鍵、W | 状態証明付きの現在残高・鍵を起点に、参照高まで残高を逆算する（§10.9） | 公開ノードで成立を確認（§10.9.4） | Reportの運用環境での取得確認が残る（§10.4）。履歴の保存物は初期の取得経路に含めない（§10.2） |
+| 総投票残高・資格数 | Importance BlockのtotalVotingBalance/votingEligibleAccountsCount | ブロックの公開フィールド | 網羅性の確認に使う（§10.9）。値はコンセンサスで検証される（`ImportanceBlockValidator`）が、適用Epochと除外条件が投票セットと異なるため、Wへ転記しない。ヘッダ値から個別重みを推定しない |
+| 閾値・設定・例外 | network設定はRESTの `/network/properties`。finalization設定（Size・Threshold・除外アカウント）は管理者が提供する適用版の公開設定 | RESTの応答にfinalization設定は含まれない | 適用高/Epoch・設定根拠・変更履歴を管理者の登録で記録する。未登録ならTと評価は判定不能 |
+
+取得可能性ゲート: 上表の必須正常系について各対象ネットワークの設定・版・元データを限定確認し、根拠と確認した範囲を本書に追記することを、基本設計の凍結の条件とした。2026-12-17に公開ノードで確認した範囲は§10.9.4のとおりで、これを根拠に凍結した。実ノードへの書込み・停止・設定変更・無制限走査は行わない。取得可能性が成立しない場合は、代替経路か保証範囲の変更をユーザーに提示する。資料の存在だけで実現可能と判定しない。
+
+### 10.2 データ取得方式の選択（C案・確定）
+
+- A案: MongoDB/RESTの現在情報・Proofのみ。鍵期限と収録観測は可能だが、正確なEpoch別個別重みを保証できずVOT-05/AC-11の正常系を満たす根拠がないため単独採用しない。
+- B案: 全チェーンのオンチェーン状態を独立再構成する方式。既存Reportの限定明細と単純な送金集計では不十分であり、全履歴の全面再構成は初期範囲に採用しない。ただし、C案で必要な対象・期間に限定した残高逆算は行う（§10.5）。
+- C案（2026-12-16ユーザー選択）: 既存MongoDB/REST/Nodewatchに、ノードの整合した履歴情報の読み取りと、整合した残高起点からの限定逆算を組み合わせる。稼働中のRocksDBを直接開いたり、書き込んだりしない。
+
+C案を次のとおり具体化する（2026-12-17ユーザー承認）。
+
+| 候補 | 判断 | 理由 |
+| --- | --- | --- |
+| 状態証明付きの起点と逆算（§10.9） | 初期の取得経路とする | 既存のMongoDBとRESTだけで成立し、起点のブロック境界と値の意味を計算で検査できる。任意の過去の参照高に届く。公開ノードで成立を確認した |
+| 高額アカウント履歴の保存物（ノードの `state` ディレクトリにあるサマリーファイル） | 初期の取得経路に含めない | 進行中Epochの参照高以降しか保持しない。ブロックの取り込みごとにディレクトリ全体を置き換えるため読み取りの整合性に注意を要する。ノード内部ファイルの権限と形式に依存する。前の経路が成立しない場合の代替候補として残す |
+
+### 10.3 収集・評価・保存（C案）
+
+- 初回有効化時刻/高/Epochを固定して台帳を初期化する。初回失敗を欠損として残す。過去鍵・ノード対応の記録は維持し、現在登録と対象Epochの有効鍵を別の状態として扱う。
+- 既存30分バッチでチェーン状態、Proofの最新識別（Epoch/Point/high/hash）、評価を更新する。新しいProofまたは欠損時のみ取得。Epoch完了を検知したら完了EpochのProofを再取得して保存し、未観測Pointは補わない。同一Epochの途中Proofが置き換わっても取得済み改訂を残す。
+- 鍵Link/Unlinkは既存差分収集（暫定/確定の区別）に組み込む。現在アカウント情報の照合は初期24時間、期限計算は観測ごとに行う案。参照高の資格・重みは、初回とEpoch進行時に§10.9の手順で求める。
+- 投票権重みは最小単位の整数。対象Epochの適用ルール・参照高・鍵の選択・除外を評価してW/Tを求める（§10.9）。元実装の整数計算・境界と同じ結果になることを版別に確認し、不明/矛盾/重複は数値判定不能。Importance Blockは同じ母集団と対応すると確認した場合だけ照合する。
+- 収録観測、当時の鍵対応、署名検証は独立管理。root側公開鍵を対象Epochの有効Voting Keyと照合する案はメッセージ検証コード・版との対応を詳細設計に引き継ぐ。署名検証は初期必須外。段階・投票対象の混算禁止。
+- 現在の既定評価は証拠に基づく分類のみで、投票能力の直接根拠がないものはUとする。別に「直近の収録・鍵対応確認済みアカウントが再び投票可能と仮定」等の明示的シナリオを提供できる。過去証明の重みを直接移さず、対象Epochの重みと有効鍵で再評価する。仮定の有効期間・根拠・欠損を示す。到達不能のみでNにしない。期限切れ試算は更新なし/残高等据置の仮定と対象Epochの母集団変化を考慮し、W/Tを設定できない場合は鍵期限のみ提供する。
+- 保存はSQLiteに、アカウント台帳、鍵状態・操作履歴、ノード対応・観測、Epoch別資格/重みスナップショット、設定版、Proofと収録明細、評価/改訂、取得範囲と欠損・根拠を論理的に分離する。Proofの原取得データまたは損失のない正規化根拠とdigestを保持。ネットワーク・世代・参照高/ハッシュ・Epoch/Point・観測時刻・定義版を付与。採用・進捗・改訂を原子的に更新し、再実行で二重計上しない。
+- 履歴は無期限、既存の取引明細120日保持とは別。容量不足時は既存§6.2/7.1/7.2に従い自動削除せず停止・参照・管理復旧。M13固有の取得失敗は既存統計への依存がない限り波及させない。既存の世代/確定不一致停止規則を維持。
+- CLIは保存済みデータの読み取りのみ。M13の指標定義と参照契約は付属文書の追補案に従う。外部から任意のノード接続・再取得・設定変更・自由なシナリオコードを実行しない。
+
+### 10.4 整合性・凍結の記録
+
+| 要件 | 対応 |
+| --- | --- |
+| VOT-01〜03 / AC-09 | 台帳・鍵期限・永続履歴・容量停止復旧 |
+| VOT-04 / AC-10 | Proofの取得・証拠水準・対応付け・欠損 |
+| VOT-05〜07 / AC-11 | 適用参照高・重み・閾値・上下限・期限シナリオ |
+| VOT-08 | M13と読み取り参照契約、品質・根拠・改訂 |
+
+- 正常系の取得経路は、公開ノードで確認した（§10.9.4）。未確認の範囲は同項に、検証の条件は§10.10に示す。
+- 承認の記録: 2026-12-17に、(1) §10.2の経路の具体化、(2) [残高復元パッケージの基本設計](../../packages/symbol-balance-reconstruction/docs/basic-design.md)、(3) 本追補、をユーザーが承認し、確定・凍結した。パッケージの実装言語・正式名称・配布形式・ライセンスの決定は、パッケージ基本設計 §13に記録した。凍結後の変更は§8.3に従う。
+- 凍結後の限定確認: Reportの運用環境（同一ホストのMongoDBとREST）で、状態証明のREST応答、アカウント・ブロックの必要項目、Proofの保持範囲を取得できることと、取引の内容を保証できる条件（§10.5.1）を満たすことを、実装の受入で確認する。対象は読み取り専用の少数の取得に限る。取得できない場合は実装を完了とせず、代替経路か保証範囲の変更をユーザーに提示する。
+- 本追補の凍結は、詳細設計の改訂や実装の開始、受入条件の達成を意味しない。詳細設計への移行は別に進める。既存設計・既存実装の完了判定は変更しない。
+
+### 10.5 残高逆算と再利用可能なモジュール（C案の補足）
+
+2026-12-16ユーザー指示: C案を選択し、過去残高の逆算を設計に含める。残高逆算はVoting専用処理に閉じず、Reportから独立したパッケージの責務とする。Reportはその利用者となる（§10.7、§10.8）。
+
+残高復元の意味、整合起点、明細の根拠、結果の状態は、[パッケージ要件 v0.3](../../packages/symbol-balance-reconstruction/docs/requirements.md) §4.1〜4.3を正本とする。計算・検査・カタログの設計は [パッケージ基本設計](../../packages/symbol-balance-reconstruction/docs/basic-design.md)（2026-12-17確定）に従う。本節はReport側の責務だけを定める。
+
+#### 10.5.1 逆算の利用
+
+- Reportは、対象Epochの参照高 h と、h 以上の起点高 H を選び、(h, H] の連続した明細を用意してパッケージに渡す。順算はM13の取得経路では使わず、固定データによる照合に使う。
+- 起点は、状態証明（§10.9）を付けたアカウント状態とする。RESTのアカウント取得前後でchain heightが一致しただけの残高や、起点高が不明な残高は使わない。
+- 復元値を次の起点に使う場合は、パッケージが返した再開用の状態を渡す（パッケージ基本設計 §6.1）。保存済みの復元値だけを起点として渡さず、独立した利用者の保証としても扱わない。M13の起点は、状態証明と、この引継ぎの2種類に限る。
+- 起点が未確定なら結果も暫定とする。起点のブロックが同じhashのまま確定した後に、確定として採用する。hashが変わった場合は、依存する逆算・資格・重み・評価を無効化して再計算する。
+- 取引の内容の根拠は、初期版では利用者（Report）の保証になる（パッケージ基本設計 §6.2）。Reportは、次の条件をすべて満たす高さ範囲だけを保証する。
+
+| 項目 | Reportが保証できる条件 |
+| --- | --- |
+| 取得元 | 同一ホストのノードが、公式のMongoDB拡張でブロックの適用時に書き込んだ `catapult` データベースであること。ノードの版がパッケージの対応表にあり、ブロック・取引の文書を手動で変更したり、一部だけ復元したりしていないこと。管理者が取得元の登録時にこれを明示し、Reportが根拠として記録する |
+| 取得方法 | 高さ範囲を指定した固定の読み取りで、範囲内の取引文書（Embeddedを含む）をすべて取得し、カーソルが正常に完了したこと。時間・行数・容量の上限で打ち切られた取得は使わない（取得詳細設計 §4.5・4.6） |
+| ブロックへの帰属 | トップレベルは、取得した文書の `merkleComponentHash` から求めたMerkle根が、採用したブロックの `transactionsHash` と一致し、そのヘッダから再計算したhashが採用したブロックhashと一致すること。Embeddedは、`aggregateId` と `aggregateHash` の両方が、そのブロックに属する親の文書と一致すること |
+| 内部項目の完全性 | 取引の種別と版が既知で、カタログが計上に使う全項目が正しい型で存在すること。Embeddedの番号が親ごとに0から連続し、ブロックの取引総数とも一致すること |
+
+- 根拠は、公式実装の書き込み方にある。一つの取引の文書は、内容・hash・Embeddedを同じ取引データから作る。1ブロックの保存は、取引、Statement、ブロックの順で行う。挿入件数が不足すると、通常動作ではブロックの文書を書かずに失敗するが、復旧時の動作では不足を許容する。ブロックの文書の取引総数は、挿入結果ではなく元のブロックから数えた値なので、内部項目の完全性の条件で不足を検出できる（v1.0.3.11の [MongoBlockStorage.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/MongoBlockStorage.cpp)、[MongoErrorPolicy.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/MongoErrorPolicy.cpp)、[TransactionMapper.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/TransactionMapper.cpp)、[AggregateMapper.cpp](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/plugins/aggregate/src/AggregateMapper.cpp)）。したがって、取得元の条件が崩れると、他の項目を満たしても保証は成立しない。
+- 件数、手数料総額、取得前後のブロックhashの一致は、引き続き確認する。ただし矛盾を見つけるための照合であり、これらだけでは保証を成立させない。取引の内容を検査したとも表示しない。
+- 次の場合は保証しない: 取得元の条件が未登録または不明、上の条件のいずれかが未確認、他者が運用するノードや公開RESTから取得した取引。§10.9.4の公開ノードでの確認は経路が成り立つことの記録であり、運用時の保証の根拠には使わない。
+- 取引のないブロックは、`transactionsHash` の検査で取引がないことを確認できるため、この保証を必要としない。
+- 保証しない高さは、理由と範囲を付けて欠損としてパッケージに渡す。その高さを区間に含み、影響を排除できない対象は算出不能となり、依存する重み・W・成立評価は判定不能とする（§10.9.1）。推定値や前回の値で補わず、§7.1の予算内で再取得する。M01〜M12の処理は止めない。照合が一致しない場合は欠損ではなく矛盾とし、その範囲を採用しない。
+- 採用後に取得元の条件を満たしていなかったことが分かった場合は、その取得元に依存する残高・重み・評価を無効化し、条件を満たす取得元から取り直して新しい改訂とする。
+
+#### 10.5.2 変動の完全性と母集団
+
+- 残高変動の網羅性、二重計上の防止、影響の限定はパッケージの責務とし、カタログ（パッケージ基本設計 §5.2）を正本とする。既存M06/M07送金額やM04報酬集計を全残高変動の代用にしない。
+- Reportは、パッケージが算出不能とした対象を数値にせず、不足理由を品質と根拠に引き継ぐ。
+- 母集団は現在の登録者だけに限定しない。候補の集め方と網羅性の確認は§10.9に従う。対象高の鍵集合は、起点の鍵集合から (h, H] のVotingKeyLink/Unlinkを逆に適用して求める。起点に存在しないアカウントを無条件に残高0としない。
+- 逆算結果は対象高の残高であり、投票資格そのものではない。対象Epochの参照高、harvesting mosaic、最低投票残高、当時の鍵集合・有効鍵選択・除外条件を適用して個別重みとWを求める。ヘッダ値の意味が一致する場合だけ集計値と照合する。総重み一致だけで個々の正しさを証明しない。
+
+#### 10.5.3 パッケージ境界
+
+| 層 | 責務 |
+| --- | --- |
+| 取得アダプター（Report） | MongoDB/RESTから起点・状態証明・ブロック・取引・Receipt・解決情報・設定を有限予算で取得し、パッケージの入力契約へ変換する。取得先・権限・再試行を管理する。 |
+| 検査・抽出・復元（外部パッケージ） | 入力の根拠の検査、残高変動の抽出、残高の復元。通信・DB・AI・Voting固有判定に依存しない。 |
+| Voting評価（Report） | 鍵・資格・重み・Proof・シナリオを組み合わせてM13を算出する。 |
+| 保存・提供（Report） | 起点・変動根拠・復元結果・品質・定義版・改訂・再開用の状態を永続化し、既存CLIで提供する。 |
+
+- 同一区間をアカウントごとに再読込しない。ブロック範囲で取得してパッケージへ1回だけ渡し、返された再開用の状態を保存して古い方向へ順次逆算する。逆算は§7.1の順4（過去補完）の予算で行い、最新観測と新規の確定範囲の処理を妨げない。初期は必要なEpoch参照高までとし、全履歴の一括走査はしない。
+- M13の再検証に必要な起点・変動・復元結果・品質・改訂は無期限保持する。取引明細の120日保持期限後も根拠が失われないよう、必要な正規化変動、起点の状態証明、参照したブロックヘッダ、根拠の種別を保存する。秘密情報・無関係な取引本文の保存は要求しない。
+
+#### 10.5.4 既存取得設計への追加
+
+現行の詳細設計01 §5は主に送金・報酬等の集計用であり、全残高変動の復元に必要な項目が不足する。凍結後の詳細設計改訂で、次の取得項目を追加する。既存指標の取得項目と意味は変更しない。
+
+- ブロックヘッダの全項目と、状態サブキャッシュのルート一覧（`meta.stateHashSubCacheMerkleRoots`）、Importance Blockの投票・ハーベスト有資格数と投票総残高。
+- 全種別のReceiptの全項目（送受アドレス、失効したIDを含む）と、解決Statementの全項目。
+- 全取引のサイズ・署名者・`merkleComponentHash` と、残高に影響する取引種別の額・モザイク・宛先・回収元・action。
+- 候補アカウントの状態の全項目と、RESTの `/accounts/{accountId}/merkle` の応答。
+
+RESTの解決Statement（`/statements/resolutions/{address,mosaic}`）は `fromHeight` / `toHeight` を受け付けず、指定しても無視して全履歴を返す（v1.0.3.11のREST実装と公開ノードで確認）。RESTを使う場合は必ず `height` を1ブロックずつ指定する。取得した全明細について、要求した高さの範囲内であることを確認する。
+
+### 10.6 残高変動イベントの調査記録（第1次・2026-12-16）
+
+既存取得詳細設計で参照するCatapult `client/catapult/v1.0.3.11` の公式ソースを対象に、残高更新Observer、通知発行Pluginおよび[Receipt仕様](https://docs.symbol.dev/concepts/receipt.html)を照合した。本節は第1次調査の記録である。残高更新関数の全呼出しの逆引きを終えたカタログは、[パッケージ基本設計 §5.2](../../packages/symbol-balance-reconstruction/docs/basic-design.md) を正本とし、差がある場合はそちらを優先する。
+
+| イベント | アカウント残高の変動 | 取得・正規化の候補 | ソース根拠 |
+| --- | --- | --- | --- |
+| 通常・Embedded Transfer | 送信元−・宛先＋ | Transaction、実行位置のAlias解決 | [BalanceTransferObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/coresystem/src/observers/BalanceTransferObserver.cpp) |
+| 実支払手数料 | トップレベル署名者− | serialized size×block fee multiplier、適用版の例外を照合 | [NotificationPublisher](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/NotificationPublisher.cpp) / [BalanceDebitObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/coresystem/src/observers/BalanceDebitObserver.cpp) |
+| Harvest Fee | Receiptの実入金先＋ | 0x2143 BalanceChangeReceipt。remote forwarding後の宛先を採用 | [HarvestFeeObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/coresystem/src/observers/HarvestFeeObserver.cpp) |
+| Inflation | 供給増。アカウント入金はHarvest Feeに含まれる | 0x5143は供給・配分照合用。残高へ別加算禁止 | [MosaicSupplyInflationObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/mosaic/src/observers/MosaicSupplyInflationObserver.cpp) |
+| Hash Lock作成 | 所有者− | 0x3148またはTxの拘束額。両方を加算しない | [HashLockTransactionPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_hash/src/plugins/HashLockTransactionPlugin.cpp) / [HashLockObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_hash/src/observers/HashLockObserver.cpp) |
+| Hash Lock完了 | 所有者＋ | 0x2248。Aggregate Bonded完了時 | [CompletedAggregateObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_hash/src/observers/CompletedAggregateObserver.cpp) |
+| Hash Lock失効 | ハーベスター側の実入金先＋ | 0x2348。所有者への返却としない | [ExpiredHashLockInfoObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_hash/src/observers/ExpiredHashLockInfoObserver.cpp) |
+| Secret Lock作成 | 所有者− | 0x3152またはTxの拘束額。重複禁止 | [SecretLockTransactionPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_secret/src/plugins/SecretLockTransactionPlugin.cpp) / [SecretLockObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_secret/src/observers/SecretLockObserver.cpp) |
+| Secret Lock完了 | 指定受取人＋ | 0x2252。Proof提出者と区別 | [ProofObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_secret/src/observers/ProofObserver.cpp) |
+| Secret Lock失効 | 所有者＋ | 0x2352。特定高のskip/force条件あり | [ExpiredSecretLockInfoObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/lock_secret/src/observers/ExpiredSecretLockInfoObserver.cpp) |
+| Mosaic/Namespaceレンタル料 | 支払者−・徴収先＋ | 0x124D/0x134E BalanceTransferReceiptの動的倍率適用後のamount。Txからの再計上禁止 | [RentalFeeObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/observers/RentalFeeObserver.h) / [MosaicDefinitionTransactionPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/mosaic/src/plugins/MosaicDefinitionTransactionPlugin.cpp) / [NamespaceRegistrationTransactionPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/namespace/src/plugins/NamespaceRegistrationTransactionPlugin.cpp) |
+| Mosaic Supply Change | 所有者± | Txのaction・delta・解決済みmosaicId | [MosaicSupplyChangeObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/mosaic/src/observers/MosaicSupplyChangeObserver.cpp) |
+| Mosaic Supply Revocation | 回収対象−・署名者＋ | TxのsourceAddress・署名者・mosaicId・amount。供給量減少と同一視しない | [MosaicSupplyRevocationTransactionPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/mosaic/src/plugins/MosaicSupplyRevocationTransactionPlugin.cpp) |
+| Mosaic/Namespace expiry | 調査したexpiry通知はアーティファクトIDを記録 | 0x414D/0x414E/0x424Eは残高増減とみなさない。他の処理の有無は要確認 | [ObserverUtils](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/observers/ObserverUtils.h) / [MosaicPlugin](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/txes/mosaic/src/plugins/MosaicPlugin.cpp) |
+
+- 第1次調査で残した確認事項（全呼出しの逆引き、Nemesis、フォーク固有処理、失効通知）は、パッケージ基本設計 §3・§5.2で解消した。
+- 最初のM13実装はC案の承認に従い、投票重みに必要なharvesting mosaicを対象とする。汎用コアはmosaic IDを入力とするが、任意モザイクの完全復元を初期実装の保証とせず、対応操作・版・期間を明示する。
+- Receiptの取得契約は既存M04のprojectionでは不足する。BalanceTransferReceiptのsenderAddress/recipientAddress等を追加候補とし、全Statement件数・source・対応版・Aliasを照合する。Receiptを正規化の主根拠にする場合もTxとの対応や重複を検査する。既存凍結取得設計は本調査では変更しない。
+
+### 10.7 Catapultを参照実装とする残高復元方針（2026-12-16ユーザー承認）
+
+- Catapultの公式実装を残高変動の仕様根拠・照合先（Reference Implementation）とする。Reportの実行時にCatapultのバイナリ、C++ Observer、内部キャッシュへの直接リンクやノードプロセスの起動を要求しない。C案で候補としている整合した履歴保存物・公開情報の読み取りはデータ取得経路であり、実行時ライブラリ依存とは区別する。
+- 独立モジュールは既にチェーンに適用されたブロックのアカウント別・モザイク別残高変動を、Transaction・Receipt・Resolution Statementおよび必要な公開状態・適用設定から復元することに責務を限定する。未承認取引の有効性検証、署名生成、コンセンサス、ハーベスト、ノードの全状態遷移・全キャッシュの再実装は対象外とする。確定済み区間・整合起点を優先し、暫定入力の扱いは§10.5.1を維持する。
+- 残高変動イベントカタログを抽出ルールの設計上の正本とする。対応するCatapultのタグ/コミット、コードパス、Observerと通知発行元、適用するネットワーク・版・高さ、残高増減の対象・符号・モザイク・金額、根拠となる取得データ、重複排除・欠損条件を対応付ける。§10.6は第1次調査記録である。全呼出しの逆引きと非残高イベントの分類を終えた結果は、パッケージ基本設計 §5.2に記録した。残高変動が公開データのみから決定できない場合は必要な状態を明示し、取得経路がないときは算出不能とする。
+- 残高変動の正規化と、符号付き変動列から残高を復元する整数演算コアを分離する。取得元・永続化・投票資格判定は外部の責務とする。対応版・適用範囲を明示し、未知の版・処理・欠損を無変動と推定しない。対応版追加時はカタログ・抽出ルール・固定試験データ・照合結果を一体で改訂する。
+- 正当性は独立した整合残高・利用可能なCatapult履歴とのアカウント別照合で確認する。順逆算の往復一致、全体残高合計の一致だけでは抽出規則の正しさを保証しない。必要に応じて将来、隔離環境のCatapultに残高変動の観測・出力を加える検証補助ツールを検討できるが、初期リリースの実行時依存・必須工程とはしない。現行の限定確認・試験方針を維持し、包括的な独立検証フェーズや本番ノード改造は追加しない。
+- 初期対象はM13に必要なharvesting mosaic・対象ネットワークと必要参照高の範囲を優先する。任意モザイク・全チェーン履歴への拡張は別途決定する。パッケージの配布方法は、パッケージ基本設計 §13で決定した。同一リポジトリ内で独立パッケージとして分離する方針は§10.8で承認済み。2026-12-16の承認は責務・参照実装の方針に対するもので、具体的なAPI、基本設計の凍結や実装開始の承認ではない。要件§6.1.2および本書§10.4の確定条件を維持する。
+
+### 10.8 独立パッケージへの分離と同一リポジトリでの管理（2026-12-16ユーザー承認）
+
+- 残高変動抽出・正規化・残高復元の機能は、初期実装からReportとは独立した外部パッケージとして開発する。Report内に同じ計算規則を複製せず、外部パッケージの公開契約を利用する。パッケージ名は symbol-balance-reconstruction とする。ユーザー指示によりソースは symbol-network-report リポジトリ内の packages/symbol-balance-reconstruction/ に配置する。別リポジトリは作成しない。正式名称、実装言語・配布形式・公開先は、パッケージ基本設計 §13で決定した（Python、リポジトリ内利用のみ）。npm等への展開を今回の必須条件としない。
+
+| 責務 | 外部パッケージ | Network Report |
+| --- | --- | --- |
+| 残高変動の仕様 | イベントカタログ、Catapult版別の抽出規則・対応範囲の正本 | 採用版・対応範囲の参照 |
+| 正規化 | ブロック・取引・Receipt・Resolution・必要な公開状態から符号付き変動を抽出し、重複・不足・未知処理を識別 | 入力の収集、取得範囲・世代・根拠の管理、契約に従う変換 |
+| 残高復元 | 整合起点と変動列からの残高計算、入力整合性・結果品質 | 起点・対象高・対象集合の選択、処理予算・チェックポイント |
+| ノード接続・永続化 | コアは依存しない | MongoDB/REST等への接続、SQLite、再取得・再開・改訂 |
+| 投票・Finalization | 対象外 | 投票資格・鍵・Proof・重み・成立余力 |
+| 試験 | 版別イベントの固定試験、独立残高との照合、公開契約の互換性 | アダプター・品質伝搬、M13統合・既存指標回帰 |
+
+- 公開契約は、ネットワーク・世代、適用Catapult版と設定、対象高/hash、起点、取引・Statement等の正規化に必要な入力、完全性根拠、残高変動・復元値、欠損・非対応・整合性不一致の理由を扱う。抽出機能と整数演算コアは分離する。パッケージは元データの取得を暗黙に行わず、秘密鍵・ノード制御・Report内部DBや設定に依存しない。取得元の網羅性や起点の真正性を、単に入力を受理したことで確認済みとしない。
+- パッケージは独立して要件・設計・試験・版を管理し、イベントカタログを正本とする。§10.6の第1次調査は移管元の記録として残し、外部パッケージ成立後は採用版の正本を参照する。公開API/データ契約とプロトコル規則版を識別し、変更履歴・対応版/高・既知制約を文書化する。Reportは検証済みの配布版または不変コミットを固定し、自動で最新版へ切り替えない。実行結果にパッケージ版・規則版・入力根拠を保存し、更新による再集計は別改訂として扱う。
+- 開発順序は、外部パッケージ側の要件定義、イベントカタログの網羅性・公開データによる取得可能性確認、公開契約・設計、実装・試験、採用版の固定、Report側の統合・受入とする。ReportのM13基本設計確定には外部パッケージ側の必要入力・出力・品質契約と取得経路の成立根拠が必要である。実装統合・AC-09〜11の達成には必要機能の試験済み採用版と実データ経路が必要であり、外部化しただけで完成条件を満たしたとはしない。
+- 未提供・非対応・失敗時は依存するM13残高・重みの指標を未確認・算出不能とし、未検証の代替計算をしない。外部パッケージへの依存がない既存M01〜12の収集・集計・参照に影響させない。外部パッケージが未完成でも独立した既存工程は継続可能とするが、M13の凍結条件・初期リリース完成条件は緩和しない。
+- 本決定は独立パッケージ化と同一リポジトリでの管理方針を確定するもので、コード実装・Reportへの依存追加はまだ行わない。残高変動の網羅性、整合起点、パッケージ契約は、パッケージ基本設計（2026-12-17確定）で具体化した。
+- 同一リポジトリ内でパッケージ自身のビルド設定、要件・設計・イベントカタログ、ソース、テスト、版・変更記録を分離して管理する。Python採用時はパッケージ独自の pyproject.toml を持ち、Reportから一方向の依存とする。Report内部モジュールの逆依存や相対パスによる内部実装の直接参照を禁止し、公開API経由で利用する。配布版の固定に加え、同一リポジトリの開発時は検証対象のコミットとパッケージ版を組み合わせて識別する。ディレクトリ名・ビルドツール・依存導入方式はパッケージの要件・設計で確定する。外部パッケージとはReport本体から独立した依存単位を指し、別Gitリポジトリや公開済み配布物を意味しない。
+
+- 独立パッケージの要件定義の正本は [残高復元パッケージ要件定義](../../packages/symbol-balance-reconstruction/docs/requirements.md) とする。C案（汎用設計・段階的対応、初期harvesting mosaic優先、順逆算）に基づくv0.3を2026-12-17に作者が承認し、要件を確定した。設計の正本は [パッケージ基本設計](../../packages/symbol-balance-reconstruction/docs/basic-design.md)（2026-12-17確定）とし、Reportの要件・基本設計と独立して管理する。
+
+### 10.9 投票重みの取得経路
+
+対象Epoch E（E≥3）の投票資格・個別重み・W・Tを、公開情報だけから求める手順を定める。手順3以降は、h+I のブロックが適用された後に行う。E<3は初期範囲に含めない。記号は次のとおりとし、値は適用するネットワーク設定から得る。
+
+| 記号 | 意味 | Mainnet | Testnet |
+| --- | --- | --- | --- |
+| G | votingSetGrouping | 1,440 | 720 |
+| I | importanceGrouping | 720 | 180 |
+| h | 投票セットの参照高 (E−2)×G | — | — |
+| B | minVoterBalance（最小単位） | 3,000,000,000,000 | 同左 |
+
+G は I の倍数なので、h と h+I はImportance Blockの高さになり、h+I は Epoch E に属する。この関係が成り立たない設定では本手順を使わず、重みを算出不能とする。
+
+#### 10.9.1 手順
+
+1. **候補を集める。** 次の和集合を候補集合とする。どれか一つを母集団とみなさない。
+   - 台帳の全アカウント（資格喪失・鍵の期限切れを含む）
+   - 収集済み範囲のHarvest Fee Receipt（`0x2143`）の宛先
+   - Nodewatchで観測したノードのmain公開鍵のアカウント
+   - 収集済み範囲のVotingKeyLink / Unlink（Embeddedを含む）の署名者
+   - 管理者が登録したアカウント
+2. **候補を絞る。** 一括取得した現在状態で、投票鍵がなく、h より後に鍵を解除した記録もないアカウントを除く。この値は証明されていないが、絞り込みの誤りは手順5で検出される。
+3. **起点を得る。** 残った各アカウントの状態とMerkle経路を取得し、直近ブロックのルート一覧と照合して、状態証明の成立する高さ H（≥h+I）を決める（パッケージ基本設計 §6.1）。取得中にブロックが進んで照合が成立しない場合は取り直す。H はアカウントごとに異なってよい。
+4. **参照高の状態を求める。** (h, H] を逆算して h+I と h の残高を求め、同じ区間のVotingKeyLink / Unlinkを逆に適用して、それぞれの高さの鍵集合を求める。
+5. **網羅性を確認する**（10.9.2）。
+6. **資格と重みを決める。** h の残高がB以上、h の鍵集合にEで有効な鍵があり、除外条件に該当しないアカウントを有資格とする。重みは h の残高とする。除外条件は、finalization設定の除外開始Epoch（`TreasuryReissuanceEpoch`）がE以下で、除外アドレスに含まれることである。
+7. **WとTを求める。** W は有資格アカウントの重みの合計、T は ⌊W×Threshold÷Size⌋ とする。W=0なら判定不能とする。
+
+- 現在の残高・鍵を h の値として使わない。起点または区間の明細が不足する候補は重みを算出不能とし、手順5は不成立として扱う。
+- 同じ投票鍵を複数の有資格アカウントが持つ場合、参照実装はWに全員の重みを加えるが、鍵から引ける重みは1アカウント分だけで、どれになるかは定まらない。このため、Wには全員を加え、該当アカウントのProofの鍵対応は「対応不明」とし、成立評価ではUに分類する。
+- 既存の取引差分で鍵操作を検出した場合は、次のEpochの計算を待たずに台帳へ反映する。
+
+#### 10.9.2 網羅性の確認
+
+Importance Blockのヘッダは、そのブロックを適用した後の状態について、有資格数と総投票残高を記録する。集計は、ブロック高が属するEpochで有効な鍵を使い、除外条件を適用しない。値は各ノードが検証する（`ImportanceBlockValidator`）。これを使い、次の二つを確認する。
+
+| 確認 | 照合する値 | 成立したときに言えること |
+| --- | --- | --- |
+| (a) 高さ h | 候補のうち、h の残高がB以上でE−1に有効な鍵を持つものの件数・合計と、h のヘッダ | E−1に有効な鍵を持つ対象に漏れがない |
+| (b) 高さ h+I | 候補のうち、h+I の残高がB以上でEに有効な鍵を持つものの件数・合計と、h+I のヘッダ | h+I の時点でEの条件を満たす対象に漏れがない |
+
+- 各候補の残高と鍵は根拠付きで、重みはすべて正である。したがって、候補の集計は真の集計の一部であり、合計が一致すれば漏れはない。件数は合計と独立した照合値として使う。
+- (a)だけでは、Eから有効になる鍵だけを持つアカウントの漏れを検出できない。(b)だけでは、h の後に条件を外れたアカウントの漏れを検出できない。後者は、(h, h+I] で残高の減少または鍵の解除があった場合に限られる。そこで(b)の前に、この区間で純残高変動が負のブロックを持つアカウントと、鍵を解除したアカウントを候補に加える。(a)・(b)の両方が成立したとき、Eの有資格アカウントに漏れがないとみなす。
+- h+I のブロックが適用されるまでは「網羅性未確認」とし、EのWとTを確定せず、数値の成立評価を判定不能とする。直前のEpochの評価は、対象Epochを明示して引き続き参照できる。鍵期限の評価は網羅性の確認を待たずに提供する。
+- 一致しない場合は、候補の収集範囲を過去へ広げて再試行する（§7.1の順4の予算内）。それでも一致しない場合は、Eの重みを欠損とし、件数と合計の差、調べた範囲を記録する。差を未知のアカウントの重みとして数値化しない。
+- h、h+I、起点のブロックのいずれかが未確定なら、結果は暫定とする（§10.5.1）。
+
+#### 10.9.3 処理量
+
+- 対象は、Epochごとに1回、逆算の区間が最長で約G＋取得の遅れ、起点の取得が手順2で残るアカウント数（確認時点でMainnet 20、Testnet 6）程度になる。初回有効化時も、現在のEpochの h からの区間だけを対象とする。
+- ブロックの明細は既存の差分収集と共有し、同じ範囲を再取得しない。状態証明の取得は並列1とし、既存のREST制限（§7.1）に従う。
+
+#### 10.9.4 確認記録（2026-12-17）
+
+公開RESTノード（Mainnet・Testnet各1、いずれもv1.0.3.11）への読み取りで、h と h+I がともに適用済みの直近のEpochについて、10.9.1の手順1〜7を通しで実施した。Reportの運用環境には接続していない。
+
+| 確認 | Mainnet（E=4,199） | Testnet（E=5,536） |
+| --- | --- | --- |
+| h / h+I / 起点の高さ H | 6,043,680 / 6,044,400 / 6,045,756〜6,045,757 | 3,984,480 / 3,984,660 / 3,985,036 |
+| 区間の検査（連続性、ブロックhash、`receiptsHash`、取引集合） | 2,077ブロックすべて一致 | 556ブロックすべて一致 |
+| 候補 → E−1またはEに有効な鍵を持つもの → 状態証明の成立 | 724 → 20 → 20 | 31 → 6 → 6 |
+| (a) h の件数・総残高（E−1の鍵）とヘッダ | 18件、262,811,638,672,300 で一致 | 6件、288,219,702,624,789 で一致 |
+| (b) h+I の件数・総残高（Eの鍵）とヘッダ | 18件、262,814,543,135,643 で一致 | 6件、288,227,508,012,005 で一致 |
+| 有資格数、W、T（公開プリセットの Threshold 6,700 / Size 10,000 を適用） | 18、262,811,638,672,300、176,083,797,910,441 | 6、288,219,702,624,789、193,107,200,758,608 |
+| Proofの収録と鍵対応（Precommit） | Point 71: 17件すべて対応、重み259,022,774,679,009 | Point 32: 6件すべて対応、重み288,219,702,624,789 |
+
+補足として次を確認した。
+
+- 別の高さのImportance Block（Mainnet 6,045,120、Testnet 3,984,840）でも、逆算した件数・総残高がヘッダと一致した。
+- MainnetのNodewatchの候補だけでは、Epoch 4,199のProofの署名17件のうち14件しか対応付かなかった。`0x2143` の宛先を加えて17件すべてが対応した。
+- epoch指定のProofは、両ネットワークで進行中・完了・200Epoch前を取得できた。未来のEpochは404になった。
+
+未確認の範囲は次のとおりで、いずれも§10.10で扱う。
+
+- 鍵操作の逆適用。確認した区間にVotingKeyLink / Unlinkがなかった。
+- 除外アカウントを含む母集団。確認したMainnetの有資格アカウントに、除外アドレスに該当するものはなかった。
+- Reportの運用環境での取得と、そこで使うfinalization設定の値。
+
+### 10.10 検証の設計
+
+固定データは公開チェーンのデータと仮想データだけで作り、接続先を含めない。運用環境での限定確認は、固定データで確かめられない項目だけとする。具体的な試験項目は詳細設計以降で定める。
+
+| 対象 | 条件 | 期待する結果 | 方法 |
+| --- | --- | --- | --- |
+| AC-09（VOT-01〜03） | ノードの消失、資格喪失、鍵の期限切れ、複数鍵、後続鍵との空白、鍵操作、鍵情報の未取得 | 既知の記録が残り、単一鍵の期限切れ、有効鍵の喪失、空白、不明を区別する | 固定データ |
+| AC-09（保持・容量） | 容量不足の発生と容量の追加 | 履歴を削除せず書込みを停止し、参照を続ける。再開後、取得可能な欠損だけを補完し、取得できない期間は欠損として残す | 固定データ（隔離したDB） |
+| AC-10（VOT-04） | 段階・投票対象の異なるメッセージ、鍵対応のない署名、重複した署名、複数アカウントが共有する鍵、Proofの取得不能、同一Epochの後続Proof | 収録・鍵対応・署名検証の状態を独立に示す。要件§8.1の例（件数2・重み70、検証は未実施）に一致する。段階・投票対象を混算しない。旧改訂を残す | 固定データ |
+| AC-11（VOT-05 重み） | Mainnet・Testnetの実データ。起点、区間、h と h+I のヘッダを含む | 10.9.2の(a)・(b)がともに一致し、W・Tが整数で得られる | 固定データ |
+| AC-11（VOT-05 鍵操作） | 区間 (h, H] に鍵の登録・解除がある場合（Embeddedを含む） | 逆適用した h と h+I の鍵集合が、操作前の登録と一致する | 仮想データ。該当する実データがあれば加える |
+| AC-11（VOT-05 異常） | 候補の漏れ（E−1から有効な鍵、Eから有効な鍵、h の後に残高が減ったもの）、明細の欠損、除外アカウント、設定未登録、h+I 未到達、ブロックhashの変化 | 漏れを不一致として検出する。除外アカウントはWに含まれず(a)・(b)には含まれる。確認できない間は数値評価をしない。hashの変化で依存結果を無効化する | 仮想データ、実データを改変したデータ |
+| AC-11（VOT-05 取引の保証） | 件数・手数料総額・取得前後のhashは一致するが、取得元が未登録、取得が途中で打ち切り、Embeddedの親が不一致、必要項目が欠落のいずれかである場合。保存済みの復元値だけを起点に渡した場合 | 保証せず欠損（復元値だけの起点は起点不明）とし、依存する重み・評価を判定不能とする。暫定の結果を確定としない | 仮想データ、実データを改変したデータ |
+| AC-11（VOT-06） | 要件§8.1の表の全7例、過去の収録重みがある場合、到達不能のノードがある場合 | 表の評価・余力・不足に一致する。過去の収録重みをAに、到達不能をNに自動で入れない | 固定データ |
+| AC-11（VOT-07） | 期限切れで母集団が変わる将来Epoch、将来の入力が設定できない場合 | W/Tを再評価する。設定できない場合は重みを判定不能とし、鍵期限は提供する | 固定データ |
+| VOT-08 | 参照契約の全論理機能 | 対象Epoch・参照高・取得時点・設定版・シナリオ版・根拠・品質を識別でき、未知の値を0としない | 固定データ |
+| 収集の開始と復旧（要件§6.1.2） | 初回取得の失敗、途中停止、部分欠損、元データ利用不能、再取得の成功 | 有効化時点をずらさず、失敗期間を欠損として残す。再取得で二重計上しない | 固定データ |
+| 既存機能 | M13の取得失敗、パッケージの算出不能 | 依存のないM01〜M12の収集・集計・参照が変わらない | 既存の回帰試験 |
+| 運用環境 | §10.4の限定確認 | Mainnet・Testnetで、Proofの鍵対応と10.9.2の照合を含む正常系が1 Epoch以上成立する | 実装の受入時の限定確認 |
+
+- 判定は要件§6.1.2に従う。欠損を正しく表示できても、正常系が未実装または未確認なら完成としない。
+- 初期版は署名の暗号学的検証を行わない。署名検証の項目は「未実施」を返すことを確認し、検証を実装する場合に要件§8.1の部分検証の例を加える。
+- データ元の制約で正常系を確認できない場合は、未達または未確認としてユーザーに示す。保証範囲を変更するかはユーザーが判断する。
