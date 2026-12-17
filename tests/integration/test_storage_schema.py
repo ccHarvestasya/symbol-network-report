@@ -281,11 +281,11 @@ def test_schema_mismatch_blocks_reader_and_writer(database, locks_dir, mutate, s
         open_writer(database, lock)
 
 
-@pytest.mark.parametrize("version", [2, 3, 4])
+@pytest.mark.parametrize("version", [2, 3, 4, 5])
 def test_previous_development_version_is_incompatible(
     report_paths, locks_dir, monkeypatch, version
 ):
-    """中間値の保存形式変更前の開発DB（版2〜4）を、DDLが同じでも非互換として拒否すること。"""
+    """保存形式変更前の開発DB（版2〜5）を、DDLが同じでも版だけで非互換として拒否すること。"""
     path = report_paths.database_file
     current_schema.cache_clear()
     try:

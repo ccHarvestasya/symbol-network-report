@@ -5,17 +5,26 @@
 （一時取得失敗による格下げの防止）。確定headの既知の値と矛盾する候補は、値を訂正せず（訂正は管理者承認）、
 矛盾した項目を根拠に記録した改訂にして依存指標を不一致にする（統計設計7.5）。取引明細は、その高さの
 取引照合が完全な場合だけ改訂単位で保存し、欠損した取引集合を空として保存しない。
+
+採用は2段階で行う。`plan_block` は現行headとの比較から採用内容を決める（読取りだけ）。`apply_block` は
+書込みトランザクション内で、計画時のheadが変わっていないことを照合して保存する。統計の候補計算は、計画した
+headを重ねた `HeadReader` から入力を読む。
 """
 
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import islice
+from typing import Any
 
 from ..acquisition.blocks import (
     BLOCK_IMPORTANCE,
     BLOCK_NEMESIS,
     BLOCK_NORMAL,
+    BODY_VERSIONS,
+    KNOWN_BLOCK_VERSIONS,
+    KNOWN_TRANSACTION_TYPES,
     BlockRecord,
     BlockTransactionCheck,
     EmbeddedTransactionRecord,
@@ -150,8 +159,19 @@ def transaction_rows(
     return tuple(sorted(rows, key=lambda row: (row.parent_index, row.embedded_index)))
 
 
+def _deep_count_known(row: TransactionRow) -> bool:
+    """容量計数での数え方を確認できる取引か。種別・版の欠損、未知の種別、既知版以外は確認できない。"""
+    if row.transaction_type not in KNOWN_TRANSACTION_TYPES or row.version is None:
+        return False
+    versions = BODY_VERSIONS.get(row.transaction_type)
+    return versions is None or row.version in versions
+
+
 def _capacity(
-    record: BlockRecord, check: BlockTransactionCheck | None, applied: AppliedSettings | None
+    record: BlockRecord,
+    check: BlockTransactionCheck | None,
+    rows: tuple[TransactionRow, ...] | None,
+    applied: AppliedSettings | None,
 ) -> tuple[str, int | None, int | None, list[str]]:
     """容量計数 D_b と適用上限 C_b（統計設計3.7）。採用できない場合は理由を返す。"""
     if record.block_type == BLOCK_NEMESIS:
@@ -160,11 +180,14 @@ def _capacity(
     used = None
     if record.block_type not in (BLOCK_NORMAL, BLOCK_IMPORTANCE):
         codes.append("unknown_type" if record.block_type is not None else "field_missing")
+    elif record.version not in KNOWN_BLOCK_VERSIONS:
+        codes.append("unsupported_version" if record.version is not None else "field_missing")
     elif (
         check is not None
         and check.counts_verified is True
         and check.structure_verified
-        and check.unknown_types == 0
+        and rows is not None
+        and all(_deep_count_known(row) for row in rows)
         and record.total_transaction_count is not None
     ):
         used = record.total_transaction_count
@@ -197,7 +220,7 @@ def build_block_candidate(
     """取得結果の1ブロックから改訂候補を作る。設定は当該高に採用された版だけを使う。"""
     tx_complete = check is not None and check.complete
     rows = transaction_rows(record, top_level, embedded) if tx_complete else None
-    capacity_status, used, limit, capacity_codes = _capacity(record, check, applied)
+    capacity_status, used, limit, capacity_codes = _capacity(record, check, rows, applied)
     inflation = payout = None
     reward_verified = None
     reward_codes: list[str] = []
@@ -316,16 +339,31 @@ class BlockOutcome(StrEnum):
     ADOPTED = "adopted"
     UNCHANGED = "unchanged"
     KEPT = "kept"
-    """同じhashの既知の項目が欠けた候補を採用せず、現行headを維持した。"""
+    """同じhashの既知の項目が欠けた候補を採用せず、現行headの値・明細を維持した。"""
     CONFLICT = "conflict"
-    """確定headの値を維持し、矛盾した項目を記録した（訂正待ち）。"""
+    """現行headの値・明細を維持し、矛盾した項目を記録した（訂正・再照合待ち）。"""
 
 
 @dataclass(frozen=True, slots=True)
-class BlockAdoption:
+class BlockPlan:
+    """1ブロックの採用計画。`candidate` は実際に採用する内容で、`replaces` が偽なら改訂しない。"""
+
+    candidate: BlockCandidate
+    finality: Finality
     outcome: BlockOutcome
+    conflicts: frozenset[str]
+    replaces: bool
+    finalized_revision_id: int | None
+    provisional_revision_id: int | None
+    """計画時の確定・暫定headの改訂。書込み開始後の照合に使う。"""
+    revision: int
+    reused_revision_id: int | None
+    """headがない高で、同じブロックの最新改訂と内容が同じなら、その改訂を再び採用先にする。"""
     changes: tuple[HeadChange, ...]
-    conflicts: frozenset[str] = frozenset()
+
+    @property
+    def height(self) -> int:
+        return self.candidate.height
 
 
 # チェーン上の内容ではなく適用設定・照合から導く列。値の違いをチェーン根拠の矛盾と扱わない。
@@ -484,7 +522,8 @@ def _compare(
     """同じhashの現行headと候補の (矛盾した項目, 既知項目の欠落)。
 
     矛盾は、双方で読めた値が異なる場合と、読めた行だけで件数・構造の照合が成立しない場合だけ。欠損・
-    不正な行のため照合できない候補は、一時的な取得失敗と同じく欠落として扱う。
+    不正な行のため照合できない候補は、一時的な取得失敗と同じく欠落として扱う。手数料の照合結果は、値の採否とは
+    別に `plan_block` で判定する。
     """
     conflicts = {
         name
@@ -514,44 +553,66 @@ def _compare(
     assert isinstance(old_statements, dict) and isinstance(new_statements, dict)
     if old_statements["complete"] is True and new_statements["complete"] is False:
         conflicts.add("statements")
-    if conflicts and before["fee_verified"] is not False and after["fee_verified"] is False:
-        # 採用済みの明細では照合が成立していても、再取得した内容では成立しない。
-        conflicts.add(FEE_RECONCILIATION)
     return frozenset(conflicts), lost
 
 
+def _fee_verified(evidence: Mapping[str, object]) -> bool | None:
+    transactions = evidence["transactions"]
+    assert isinstance(transactions, dict)
+    return transactions["fee_verified"]
+
+
+def _fee_mismatched(evidence: Mapping[str, object]) -> bool:
+    """手数料照合の不一致が判明しているか（改訂の値そのもの、または再取得での確認）。"""
+    return _fee_verified(evidence) is False or FEE_RECONCILIATION in _conflict_fields(evidence)
+
+
 def _verified_again(name: str, candidate: BlockCandidate) -> bool:
-    """以前に矛盾した項目を、候補が読み直せたか（矛盾がなければ解消とみなせる）。"""
+    """以前に矛盾した項目を、候補が読み直せたか（矛盾がなければ解消とみなせる）。
+
+    手数料の照合は、候補で判定できたか。再び不一致なら、呼出側が改めて不一致として扱う。
+    """
     if name == "transactions":
         return candidate.transactions is not None
     if name == "statements":
         statements = candidate.evidence["statements"]
         return isinstance(statements, dict) and statements["complete"] is True
     if name == FEE_RECONCILIATION:
-        transactions = candidate.evidence["transactions"]
-        return isinstance(transactions, dict) and transactions["fee_verified"] is True
+        return _fee_verified(candidate.evidence) is not None
     return candidate.columns[name] is not None
 
 
-def _conflicted(
-    connection: sqlite3.Connection, old: _Head, candidate: BlockCandidate, found: frozenset[str]
+def _observed(evidence: Mapping[str, object], names: Iterable[str]) -> dict[str, object]:
+    conflict = evidence.get("conflict")
+    if not isinstance(conflict, dict):
+        return {}
+    return {name: conflict["observed"][name] for name in names if name in conflict["observed"]}
+
+
+def _with_conflict(
+    candidate: BlockCandidate, fields: Iterable[str], observed: Mapping[str, object]
 ) -> BlockCandidate:
-    """現行headの値・明細を維持し、矛盾した項目と観測値を根拠に加えた改訂候補を作る。"""
-    pending = {name for name in old.conflicts if not _verified_again(name, candidate)}
-    previous = old.evidence.get("conflict")
-    observed: dict[str, object] = {}
-    if isinstance(previous, dict):
-        observed.update({n: v for n, v in previous["observed"].items() if n in pending})
-    for name in found & candidate.columns.keys():
-        observed[name] = candidate.columns[name]
-    for name in found & {"transactions", "statements"}:
-        observed[name] = candidate.evidence[name]
-    if FEE_RECONCILIATION in found:
-        observed[FEE_RECONCILIATION] = False
-    evidence = {
-        **old.evidence,
-        "conflict": {"fields": sorted(found | pending), "observed": observed},
-    }
+    """候補の値・明細を変えず、矛盾の記録だけを加えた（なくした）候補。"""
+    evidence = {name: value for name, value in candidate.evidence.items() if name != "conflict"}
+    names = sorted(set(fields))
+    if names:
+        evidence["conflict"] = {"fields": names, "observed": dict(observed)}
+    return _candidate(
+        candidate.generation_id,
+        candidate.height,
+        candidate.block_hash,
+        candidate.settings_version,
+        candidate.columns,
+        candidate.transactions,
+        candidate.quality,
+        evidence,
+    )
+
+
+def _kept_candidate(
+    connection: sqlite3.Connection, old: _Head, candidate: BlockCandidate
+) -> BlockCandidate:
+    """現行headの値・明細・根拠をそのまま持つ候補。"""
     stored = old.evidence["transactions"]
     assert isinstance(stored, dict)
     return _candidate(
@@ -562,8 +623,23 @@ def _conflicted(
         old.columns,
         _stored_rows(connection, old.block_revision_id) if stored["stored"] else None,
         old.quality,
-        evidence,
+        old.evidence,
     )
+
+
+def _conflicted(
+    connection: sqlite3.Connection, old: _Head, candidate: BlockCandidate, found: frozenset[str]
+) -> BlockCandidate:
+    """現行headの値・明細を維持し、矛盾した項目と観測値を根拠に加えた改訂候補を作る。"""
+    pending = {name for name in old.conflicts if not _verified_again(name, candidate)}
+    observed = _observed(old.evidence, pending)
+    for name in found & candidate.columns.keys():
+        observed[name] = candidate.columns[name]
+    for name in found & {"transactions", "statements"}:
+        observed[name] = candidate.evidence[name]
+    if FEE_RECONCILIATION in found:
+        observed[FEE_RECONCILIATION] = False
+    return _with_conflict(_kept_candidate(connection, old, candidate), found | pending, observed)
 
 
 def _block_id(connection: sqlite3.Connection, candidate: BlockCandidate, now_ms: int) -> int:
@@ -600,13 +676,10 @@ def _insert_revision(
     candidate: BlockCandidate,
     finality: Finality,
     block_id: int,
+    revision: int,
     run_id: str,
     now_ms: int,
 ) -> int:
-    revision = connection.execute(
-        "SELECT coalesce(max(revision), 0) + 1 FROM block_revisions WHERE block_id = ?",
-        (block_id,),
-    ).fetchone()[0]
     names = ", ".join(_COLUMNS)
     placeholders = ", ".join("?" for _ in _COLUMNS)
     cursor = connection.execute(
@@ -650,27 +723,94 @@ def _insert_revision(
     return revision_id
 
 
-def adopt_block(
+@dataclass(frozen=True, slots=True)
+class _Latest:
+    """同じブロック（高・hash）の最新改訂。headから外れていても履歴として残る。"""
+
+    block_revision_id: int
+    revision: int
+    finality: str
+    content_digest: bytes
+    evidence: dict[str, object]
+
+
+def _latest_revision(connection: sqlite3.Connection, candidate: BlockCandidate) -> _Latest | None:
+    row = connection.execute(
+        "SELECT r.block_revision_id, r.revision, r.finality, r.content_digest, r.evidence_json "
+        "FROM blocks b JOIN block_revisions r ON r.block_id = b.block_id "
+        "WHERE b.generation_id = ? AND b.height = ? AND b.block_hash = ? "
+        "ORDER BY r.revision DESC LIMIT 1",
+        (candidate.generation_id, candidate.height, candidate.block_hash),
+    ).fetchone()
+    if row is None:
+        return None
+    evidence = load_json(row[4])
+    assert isinstance(evidence, dict)
+    return _Latest(row[0], row[1], row[2], row[3], evidence)
+
+
+def _decide(
     connection: sqlite3.Connection,
+    current: _Head | None,
+    latest: _Latest | None,
     candidate: BlockCandidate,
     finality: Finality,
-    run_id: str,
-    now_ms: int,
-) -> BlockAdoption:
-    """1ブロックの候補を採用する。同一内容・格下げなら変化なし。
+) -> tuple[BlockOutcome, BlockCandidate]:
+    """候補の採否と、実際に採用する内容を決める。
+
+    手数料の照合は値の採否と分けて判定する。候補が不一致を示せば、値を採用しない場合でも記録する。一致を
+    確認できない候補では、判明している不一致を解除しない。
+    """
+    if current is not None and current.content_digest == candidate.content_digest:
+        return BlockOutcome.UNCHANGED, candidate
+    if current is not None and current.block_hash == candidate.block_hash:
+        found, lost = _compare(connection, current, candidate)
+        fee = _fee_verified(candidate.evidence)
+        broken = fee is False and _fee_verified(current.evidence) is not False
+        if found and finality is Finality.FINALIZED:
+            if broken:
+                found |= {FEE_RECONCILIATION}
+            return BlockOutcome.CONFLICT, _conflicted(connection, current, candidate, found)
+        if lost and not found:
+            if broken:
+                found = frozenset({FEE_RECONCILIATION})
+                return BlockOutcome.CONFLICT, _conflicted(connection, current, candidate, found)
+            kept = _kept_candidate(connection, current, candidate)
+            if fee is True and FEE_RECONCILIATION in current.conflicts:
+                remaining = current.conflicts - {FEE_RECONCILIATION}
+                kept = _with_conflict(kept, remaining, _observed(current.evidence, remaining))
+            return BlockOutcome.KEPT, kept
+    carried: set[str] = set()
+    observed: dict[str, object] = {}
+    if current is not None and current.block_hash == candidate.block_hash:
+        carried = {name for name in current.conflicts if not _verified_again(name, candidate)}
+        observed = _observed(current.evidence, carried)
+    if (
+        latest is not None
+        and _fee_verified(candidate.evidence) is None
+        and _fee_mismatched(latest.evidence)
+    ):
+        carried.add(FEE_RECONCILIATION)
+        observed[FEE_RECONCILIATION] = False
+    if carried:
+        candidate = _with_conflict(candidate, carried, observed)
+    return BlockOutcome.ADOPTED, candidate
+
+
+def plan_block(
+    connection: sqlite3.Connection, candidate: BlockCandidate, finality: Finality
+) -> BlockPlan:
+    """1ブロックの候補を現行headと比較し、採用計画を作る（読取りだけ）。同一内容・格下げなら改訂しない。
 
     - 確定: 既存の確定headとhashが異なれば `AdoptionConflict`（停止、置換しない）。同じ高さの暫定headを
       同じトランザクションで外す。同じhashで既知の値が矛盾すれば、値を維持して矛盾を記録する。保存済みの値と
       すべて一致する候補を再取得できれば、矛盾の記録を解消する。
     - 暫定: 同じ高さに確定headがあれば `AdoptionConflict`（暫定で確定を上書きしない）。hashが変われば
       新しいブロックの改訂をheadにする（旧改訂は履歴に残る）。同じhashの矛盾は最新の見え方で置換する。
+    - 手数料照合の不一致は、同じブロックで照合の一致を確認するまで引き継ぐ（確定・暫定とも）。
     """
-    if not connection.in_transaction:
-        raise RuntimeError("write transaction required")
     if finality not in _ADOPTABLE:
         raise ValueError("finality must be finalized or provisional")
-    require_int(now_ms, 0)
-    changes: list[HeadChange] = []
     gen, height = candidate.generation_id, candidate.height
     finalized = _head(connection, gen, height, Finality.FINALIZED)
     provisional = _head(connection, gen, height, Finality.PROVISIONAL)
@@ -682,42 +822,32 @@ def adopt_block(
         if finalized is not None:
             raise AdoptionConflict("height_already_finalized")
         current = provisional
-    outcome = BlockOutcome.ADOPTED
-    conflicts: frozenset[str] = frozenset()
-    if current is not None and current.content_digest == candidate.content_digest:
+    latest = _latest_revision(connection, candidate)
+    outcome, adopted = _decide(connection, current, latest, candidate, finality)
+    replaces = current is None or current.content_digest != adopted.content_digest
+    if not replaces and outcome is BlockOutcome.ADOPTED:
         outcome = BlockOutcome.UNCHANGED
-    elif current is not None and current.block_hash == candidate.block_hash:
-        found, lost = _compare(connection, current, candidate)
-        if found and finality is Finality.FINALIZED:
-            candidate = _conflicted(connection, current, candidate, found)
-            conflicts = _conflict_fields(candidate.evidence)
-            outcome = BlockOutcome.CONFLICT
-        elif lost and not found:
-            outcome = BlockOutcome.KEPT
-    replaced = outcome is BlockOutcome.ADOPTED or (
-        outcome is BlockOutcome.CONFLICT
-        and current is not None
-        and current.content_digest != candidate.content_digest
+    reused = (
+        latest.block_revision_id
+        if current is None
+        and latest is not None
+        and latest.finality == finality.value
+        and latest.content_digest == adopted.content_digest
+        else None
     )
-    if replaced:
-        block_id = _block_id(connection, candidate, now_ms)
-        revision_id = _insert_revision(connection, candidate, finality, block_id, run_id, now_ms)
-        _set_head(connection, candidate, finality, block_id, revision_id)
+    changes: list[HeadChange] = []
+    if replaces:
         changes.append(
             HeadChange(
                 height,
                 finality,
                 None if current is None else current.columns["timestamp_utc_ms"],  # type: ignore[arg-type]
-                candidate.timestamp_utc_ms,
+                adopted.timestamp_utc_ms,
                 None if current is None else current.block_hash,
-                candidate.block_hash,
+                adopted.block_hash,
             )
         )
     if finality is Finality.FINALIZED and provisional is not None:
-        connection.execute(
-            "DELETE FROM block_heads WHERE generation_id = ? AND height = ? AND finality = ?",
-            (gen, height, Finality.PROVISIONAL.value),
-        )
         changes.append(
             HeadChange(
                 height,
@@ -728,33 +858,84 @@ def adopt_block(
                 None,
             )
         )
-    return BlockAdoption(outcome, tuple(changes), conflicts)
+    if latest is None:
+        revision = 1
+    else:
+        revision = latest.revision if reused is not None else latest.revision + 1
+    return BlockPlan(
+        candidate=adopted,
+        finality=finality,
+        outcome=outcome,
+        conflicts=_conflict_fields(adopted.evidence)
+        if outcome is BlockOutcome.CONFLICT
+        else frozenset(),
+        replaces=replaces,
+        finalized_revision_id=None if finalized is None else finalized.block_revision_id,
+        provisional_revision_id=None if provisional is None else provisional.block_revision_id,
+        revision=revision,
+        reused_revision_id=reused,
+        changes=tuple(changes),
+    )
+
+
+def head_revision_id(
+    connection: sqlite3.Connection, generation_id: bytes, height: int, finality: Finality
+) -> int | None:
+    row = connection.execute(
+        "SELECT block_revision_id FROM block_heads WHERE generation_id = ? AND height = ? "
+        "AND finality = ?",
+        (generation_id, height, finality.value),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def apply_block(connection: sqlite3.Connection, plan: BlockPlan, run_id: str, now_ms: int) -> None:
+    """計画時のheadが現在も採用先であることを照合し、改訂・明細・headを保存する。"""
+    if not connection.in_transaction:
+        raise RuntimeError("write transaction required")
+    require_int(now_ms, 0)
+    candidate, finality = plan.candidate, plan.finality
+    gen, height = candidate.generation_id, candidate.height
+    if (
+        head_revision_id(connection, gen, height, Finality.FINALIZED) != plan.finalized_revision_id
+        or head_revision_id(connection, gen, height, Finality.PROVISIONAL)
+        != plan.provisional_revision_id
+    ):
+        raise AdoptionConflict("input_changed")
+    if plan.replaces:
+        block_id = _block_id(connection, candidate, now_ms)
+        revision_id = plan.reused_revision_id
+        if revision_id is None:
+            revision_id = _insert_revision(
+                connection, candidate, finality, block_id, plan.revision, run_id, now_ms
+            )
+        _set_head(connection, candidate, finality, block_id, revision_id)
+    if finality is Finality.FINALIZED and plan.provisional_revision_id is not None:
+        release_provisional(connection, gen, (height,))
+
+
+def provisional_heights_above(
+    connection: sqlite3.Connection, generation_id: bytes, height: int
+) -> tuple[int, ...]:
+    return tuple(
+        row[0]
+        for row in connection.execute(
+            "SELECT height FROM block_heads WHERE generation_id = ? AND finality = 'provisional' "
+            "AND height > ? ORDER BY height",
+            (generation_id, height),
+        )
+    )
 
 
 def release_provisional(
     connection: sqlite3.Connection, generation_id: bytes, heights: Iterable[int]
-) -> list[HeadChange]:
-    """暫定headを外す（P後退・取消の確認時）。履歴の改訂は残す。"""
-    changes: list[HeadChange] = []
-    for height in sorted(set(heights)):
-        head = _head(connection, generation_id, height, Finality.PROVISIONAL)
-        if head is None:
-            continue
+) -> None:
+    """暫定headを外す（確定採用・P後退時）。改訂は履歴に残り、再取得で再び採用先にできる。"""
+    for height in heights:
         connection.execute(
             "DELETE FROM block_heads WHERE generation_id = ? AND height = ? AND finality = ?",
             (generation_id, height, Finality.PROVISIONAL.value),
         )
-        changes.append(
-            HeadChange(
-                height,
-                Finality.PROVISIONAL,
-                head.columns["timestamp_utc_ms"],  # type: ignore[arg-type]
-                None,
-                head.block_hash,
-                None,
-            )
-        )
-    return changes
 
 
 def finalized_hashes(
@@ -785,8 +966,8 @@ def head_hash(
 class HeadView:
     """統計が読む採用headの集合。
 
-    確定系列は確定headだけ（`finalized_ceiling=None`）。暫定系列は固定境界のF以下の確定headと
-    F+1..Pの暫定headを重複なく合成する。
+    確定系列は確定headだけ（`finalized_ceiling=None`）。暫定系列は固定境界のmin(F,P)以下の確定headと
+    F+1..Pの暫定headを重複なく合成する。F>Pでも、確定部分を含めてPを上限とする（統計設計2.3）。
     """
 
     finalized_ceiling: int | None = None
@@ -806,116 +987,279 @@ class HeadView:
         return (
             "((h.finality = 'finalized' AND h.height <= ?) "
             "OR (h.finality = 'provisional' AND h.height > ? AND h.height <= ?))",
-            (self.finalized_ceiling, self.finalized_ceiling, self.provisional_ceiling),
+            (
+                min(self.finalized_ceiling, self.provisional_ceiling),  # type: ignore[type-var]
+                self.finalized_ceiling,
+                self.provisional_ceiling,
+            ),
         )
 
+    def includes(self, height: int, finality: Finality) -> bool:
+        if self.finalized_ceiling is None or self.provisional_ceiling is None:
+            return finality is Finality.FINALIZED
+        if height > self.provisional_ceiling:
+            return False
+        return (height <= self.finalized_ceiling) is (finality is Finality.FINALIZED)
 
+
+_FACT_COLUMNS = (
+    "timestamp_utc_ms",
+    "previous_block_hash",
+    "block_type",
+    "size",
+    "difficulty",
+    "fee_multiplier",
+    "total_fee",
+    "top_level_count",
+    "total_transaction_count",
+    "capacity_used",
+    "capacity_limit",
+)
 _FACT_SELECT = (
-    "SELECT h.height, b.block_hash, h.finality, r.block_revision_id, r.revision, "
-    "r.timestamp_utc_ms, r.previous_block_hash, r.block_type, r.size, r.difficulty, "
-    "r.fee_multiplier, r.total_fee, r.top_level_count, r.total_transaction_count, "
-    "r.capacity_used, r.capacity_limit, r.evidence_json "
-    "FROM block_heads h JOIN blocks b ON b.block_id = h.block_id "
+    "SELECT h.height, b.block_hash, h.finality, r.block_revision_id, r.revision, r.evidence_json, "
+    + ", ".join(f"r.{name}" for name in _FACT_COLUMNS)
+    + " FROM block_heads h JOIN blocks b ON b.block_id = h.block_id "
     "JOIN block_revisions r ON r.block_revision_id = h.block_revision_id "
 )
 
 
-def _fact(row: tuple) -> BlockFact:
-    evidence = load_json(row[16])
-    assert isinstance(evidence, dict)
+def _build_fact(
+    height: int,
+    block_hash: bytes,
+    finality: Finality,
+    revision_id: int,
+    revision: int,
+    columns: Mapping[str, Any],
+    evidence: Mapping[str, Any],
+) -> BlockFact:
     transactions = evidence["transactions"]
     return BlockFact(
-        height=row[0],
-        block_hash=row[1],
-        finality=Finality(row[2]),
-        block_revision_id=row[3],
-        revision=row[4],
-        timestamp_utc_ms=row[5],
-        previous_block_hash=row[6],
-        block_type=row[7],
-        size=row[8],
-        difficulty=u64_value(row[9]),
-        fee_multiplier=row[10],
-        total_fee=u64_value(row[11]),
-        top_level_count=row[12],
-        total_transaction_count=row[13],
+        height=height,
+        block_hash=block_hash,
+        finality=finality,
+        block_revision_id=revision_id,
+        revision=revision,
+        timestamp_utc_ms=columns["timestamp_utc_ms"],
+        previous_block_hash=columns["previous_block_hash"],
+        block_type=columns["block_type"],
+        size=columns["size"],
+        difficulty=u64_value(columns["difficulty"]),
+        fee_multiplier=columns["fee_multiplier"],
+        total_fee=u64_value(columns["total_fee"]),
+        top_level_count=columns["top_level_count"],
+        total_transaction_count=columns["total_transaction_count"],
         tx_counts_verified=transactions["counts_verified"],
         tx_stored=bool(transactions["stored"]),
         tx_fee_verified=transactions["fee_verified"],
         capacity_status=evidence["capacity"]["status"],
-        capacity_used=row[14],
-        capacity_limit=row[15],
+        capacity_used=columns["capacity_used"],
+        capacity_limit=columns["capacity_limit"],
         conflicts=_conflict_fields(evidence),
     )
 
 
-def facts_in_time(
-    connection: sqlite3.Connection, generation_id: bytes, view: HeadView, start_ms: int, end_ms: int
-) -> list[BlockFact]:
-    where, params = view.predicate()
-    rows = connection.execute(
-        _FACT_SELECT + f"WHERE h.generation_id = ? AND {where} AND r.timestamp_utc_ms >= ? "
-        "AND r.timestamp_utc_ms < ? ORDER BY h.height",
-        (generation_id, *params, start_ms, end_ms),
-    ).fetchall()
-    return [_fact(row) for row in rows]
+def _fact(row: tuple) -> BlockFact:
+    evidence = load_json(row[5])
+    assert isinstance(evidence, dict)
+    columns = dict(zip(_FACT_COLUMNS, row[6:], strict=True))
+    return _build_fact(row[0], row[1], Finality(row[2]), row[3], row[4], columns, evidence)
 
 
-def facts_in_heights(
-    connection: sqlite3.Connection, generation_id: bytes, view: HeadView, start: int, end: int
-) -> list[BlockFact]:
-    where, params = view.predicate()
-    rows = connection.execute(
-        _FACT_SELECT
-        + f"WHERE h.generation_id = ? AND {where} AND h.height BETWEEN ? AND ? ORDER BY h.height",
-        (generation_id, *params, start, end),
-    ).fetchall()
-    return [_fact(row) for row in rows]
+@dataclass(frozen=True, slots=True)
+class _PlannedHead:
+    fact: BlockFact
+    transactions: tuple[TxFact, ...]
 
 
-def fact_at(
-    connection: sqlite3.Connection, generation_id: bytes, view: HeadView, height: int
-) -> BlockFact | None:
-    found = facts_in_heights(connection, generation_id, view, height, height)
-    return found[0] if found else None
+def _planned_head(plan: BlockPlan) -> _PlannedHead:
+    candidate = plan.candidate
+    fact = _build_fact(
+        candidate.height,
+        candidate.block_hash,
+        plan.finality,
+        0,  # 保存前なので改訂IDはない（統計の入力根拠は高・hash・改訂番号で記録する）
+        plan.revision,
+        candidate.columns,
+        candidate.evidence,
+    )
+    transactions = tuple(
+        TxFact(
+            height=candidate.height,
+            placement=TOP_LEVEL if row.embedded_index == -1 else EMBEDDED,
+            transaction_type=row.transaction_type,
+            actual_fee=row.actual_fee,
+        )
+        for row in candidate.transactions or ()
+    )
+    return _PlannedHead(fact, transactions)
 
 
-def fact_before_time(
-    connection: sqlite3.Connection, generation_id: bytes, view: HeadView, timestamp_ms: int
-) -> BlockFact | None:
-    where, params = view.predicate()
-    row = connection.execute(
-        _FACT_SELECT + f"WHERE h.generation_id = ? AND {where} AND r.timestamp_utc_ms < ? "
-        "ORDER BY r.timestamp_utc_ms DESC, h.height DESC LIMIT 1",
-        (generation_id, *params, timestamp_ms),
-    ).fetchone()
-    return None if row is None else _fact(row)
+class HeadReader:
+    """採用headから統計入力を読む。採用を計画したheadを、保存前に重ねて読むことができる。
+
+    `used` は読み出した保存済みheadの改訂で、書込み開始後に入力が変わっていないことの照合に使う。
+    """
+
+    def __init__(self, connection: sqlite3.Connection, generation_id: bytes) -> None:
+        self.connection = connection
+        self.generation_id = generation_id
+        self.used: dict[tuple[int, Finality], int] = {}
+        self._planned: dict[tuple[int, Finality], _PlannedHead | None] = {}
+
+    def plan(self, plan: BlockPlan) -> None:
+        if plan.replaces:
+            self._planned[(plan.height, plan.finality)] = _planned_head(plan)
+        if plan.finality is Finality.FINALIZED and plan.provisional_revision_id is not None:
+            self.release(plan.height)
+
+    def release(self, height: int) -> None:
+        self._planned[(height, Finality.PROVISIONAL)] = None
+
+    def _planned_facts(self, view: HeadView) -> list[BlockFact]:
+        return [
+            item.fact
+            for (height, finality), item in self._planned.items()
+            if item is not None and view.includes(height, finality)
+        ]
+
+    def _stored(self, rows: Iterable[tuple]) -> Iterator[BlockFact]:
+        """計画で置き換える・外すheadを除いた保存済みhead。"""
+        for row in rows:
+            if (row[0], Finality(row[2])) in self._planned:
+                continue
+            fact = _fact(row)
+            self.used[(fact.height, fact.finality)] = fact.block_revision_id
+            yield fact
+
+    def in_time(self, view: HeadView, start_ms: int, end_ms: int) -> list[BlockFact]:
+        where, params = view.predicate()
+        rows = self.connection.execute(
+            _FACT_SELECT + f"WHERE h.generation_id = ? AND {where} AND r.timestamp_utc_ms >= ? "
+            "AND r.timestamp_utc_ms < ?",
+            (self.generation_id, *params, start_ms, end_ms),
+        )
+        planned = (
+            fact
+            for fact in self._planned_facts(view)
+            if fact.timestamp_utc_ms is not None and start_ms <= fact.timestamp_utc_ms < end_ms
+        )
+        return sorted((*self._stored(rows), *planned), key=lambda fact: fact.height)
+
+    def in_heights(self, view: HeadView, start: int, end: int) -> list[BlockFact]:
+        where, params = view.predicate()
+        rows = self.connection.execute(
+            _FACT_SELECT + f"WHERE h.generation_id = ? AND {where} AND h.height BETWEEN ? AND ?",
+            (self.generation_id, *params, start, end),
+        )
+        planned = (fact for fact in self._planned_facts(view) if start <= fact.height <= end)
+        return sorted((*self._stored(rows), *planned), key=lambda fact: fact.height)
+
+    def at(self, view: HeadView, height: int) -> BlockFact | None:
+        found = self.in_heights(view, height, height)
+        return found[0] if found else None
+
+    def before_time(self, view: HeadView, timestamp_ms: int) -> BlockFact | None:
+        """時刻が `timestamp_ms` より前の最後のhead。"""
+        where, params = view.predicate()
+        rows = self.connection.execute(
+            _FACT_SELECT + f"WHERE h.generation_id = ? AND {where} AND r.timestamp_utc_ms < ? "
+            "ORDER BY r.timestamp_utc_ms DESC, h.height DESC",
+            (self.generation_id, *params, timestamp_ms),
+        )
+        found = [
+            fact
+            for fact in self._planned_facts(view)
+            if fact.timestamp_utc_ms is not None and fact.timestamp_utc_ms < timestamp_ms
+        ]
+        found.extend(islice(self._stored(rows), 1))
+        return max(found, key=_time_order, default=None)
+
+    def at_or_after_time(self, view: HeadView, timestamp_ms: int) -> BlockFact | None:
+        """時刻が `timestamp_ms` 以後の最初のhead。"""
+        where, params = view.predicate()
+        rows = self.connection.execute(
+            _FACT_SELECT + f"WHERE h.generation_id = ? AND {where} AND r.timestamp_utc_ms >= ? "
+            "ORDER BY r.timestamp_utc_ms, h.height",
+            (self.generation_id, *params, timestamp_ms),
+        )
+        found = [
+            fact
+            for fact in self._planned_facts(view)
+            if fact.timestamp_utc_ms is not None and fact.timestamp_utc_ms >= timestamp_ms
+        ]
+        found.extend(islice(self._stored(rows), 1))
+        return min(found, key=_time_order, default=None)
+
+    def unassigned(self, view: HeadView, start: int, end: int) -> int:
+        """高さ範囲内で、UTC時刻が不明なためどの窓にも帰属できないheadの数。"""
+        return sum(fact.timestamp_utc_ms is None for fact in self.in_heights(view, start, end))
+
+    def transactions(self, blocks: Iterable[BlockFact]) -> dict[int, tuple[TxFact, ...]]:
+        """明細を保存したブロック改訂の取引（統計入力）。"""
+        result: dict[int, tuple[TxFact, ...]] = {}
+        stored: dict[int, int] = {}
+        for block in blocks:
+            if not block.tx_stored:
+                continue
+            planned = self._planned.get((block.height, block.finality))
+            if planned is not None:
+                result[block.height] = planned.transactions
+            else:
+                stored[block.block_revision_id] = block.height
+        return {**result, **_stored_transactions(self.connection, stored)}
+
+    def head_times(self, start: int, end: int) -> dict[int, set[int]]:
+        """高さ範囲のheadのUTC時刻。確定・暫定、計画の前後を問わない（影響する窓の決定用）。"""
+        result: dict[int, set[int]] = {}
+        for height, timestamp in self.connection.execute(
+            "SELECT h.height, r.timestamp_utc_ms FROM block_heads h "
+            "JOIN block_revisions r ON r.block_revision_id = h.block_revision_id "
+            "WHERE h.generation_id = ? AND h.height BETWEEN ? AND ? "
+            "AND r.timestamp_utc_ms IS NOT NULL",
+            (self.generation_id, start, end),
+        ):
+            result.setdefault(height, set()).add(timestamp)
+        for (height, _), item in self._planned.items():
+            if item is None or not start <= height <= end or item.fact.timestamp_utc_ms is None:
+                continue
+            result.setdefault(height, set()).add(item.fact.timestamp_utc_ms)
+        return result
+
+    def surrounding_times(
+        self, view: HeadView, start: int, end: int
+    ) -> tuple[int | None, int | None]:
+        """`view` に含まれ、高さ範囲の外側で最も近い、UTC時刻が既知のheadの時刻（前、後）。"""
+        where, params = view.predicate()
+        times: list[int | None] = []
+        for condition, height in (
+            ("h.height < ? ORDER BY h.height DESC", start),
+            ("h.height > ? ORDER BY h.height", end),
+        ):
+            row = self.connection.execute(
+                "SELECT r.timestamp_utc_ms FROM block_heads h "
+                "JOIN block_revisions r ON r.block_revision_id = h.block_revision_id "
+                f"WHERE h.generation_id = ? AND {where} AND r.timestamp_utc_ms IS NOT NULL "
+                f"AND {condition} LIMIT 1",
+                (self.generation_id, *params, height),
+            ).fetchone()
+            times.append(None if row is None else row[0])
+        return times[0], times[1]
 
 
-def fact_at_or_after_time(
-    connection: sqlite3.Connection, generation_id: bytes, view: HeadView, timestamp_ms: int
-) -> BlockFact | None:
-    where, params = view.predicate()
-    row = connection.execute(
-        _FACT_SELECT + f"WHERE h.generation_id = ? AND {where} AND r.timestamp_utc_ms >= ? "
-        "ORDER BY r.timestamp_utc_ms, h.height LIMIT 1",
-        (generation_id, *params, timestamp_ms),
-    ).fetchone()
-    return None if row is None else _fact(row)
+def _time_order(fact: BlockFact) -> tuple[int, int]:
+    assert fact.timestamp_utc_ms is not None
+    return fact.timestamp_utc_ms, fact.height
 
 
-def unassigned_heads(
-    connection: sqlite3.Connection, generation_id: bytes, view: HeadView, start: int, end: int
-) -> int:
-    """高さ範囲内で、UTC時刻が不明なためどの窓にも帰属できないheadの数。"""
-    where, params = view.predicate()
-    return connection.execute(
-        "SELECT count(*) FROM block_heads h "
-        "JOIN block_revisions r ON r.block_revision_id = h.block_revision_id "
-        f"WHERE h.generation_id = ? AND {where} AND h.height BETWEEN ? AND ? "
-        "AND r.timestamp_utc_ms IS NULL",
-        (generation_id, *params, start, end),
-    ).fetchone()[0]
+def verify_heads(
+    connection: sqlite3.Connection,
+    generation_id: bytes,
+    used: Mapping[tuple[int, Finality], int],
+) -> None:
+    """統計入力に使った改訂が、現在も採用headであることを照合する。"""
+    for (height, finality), revision_id in used.items():
+        if head_revision_id(connection, generation_id, height, finality) != revision_id:
+            raise AdoptionConflict("input_changed")
 
 
 def unassigned_heights(
@@ -933,11 +1277,10 @@ def unassigned_heights(
     }
 
 
-def transaction_facts(
-    connection: sqlite3.Connection, blocks: Iterable[BlockFact]
+def _stored_transactions(
+    connection: sqlite3.Connection, stored: Mapping[int, int]
 ) -> dict[int, tuple[TxFact, ...]]:
-    """明細を保存したブロック改訂の取引（統計入力）。"""
-    stored = {b.block_revision_id: b.height for b in blocks if b.tx_stored}
+    """改訂ID→高さの対応から、保存済み明細を高さ別に読む。"""
     result: dict[int, list[TxFact]] = {height: [] for height in stored.values()}
     ids = sorted(stored)
     for offset in range(0, len(ids), 500):

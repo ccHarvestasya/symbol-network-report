@@ -15,19 +15,19 @@
 | P03-05 | M02: Difficultyのlatest（最終高の値が不明ならnull、以前の値で代用しない）/mean/min/max（64bit超の合計を保持） | 同上 |
 | P03-06 | M03: トップレベル・全体・埋込件数、placement×type別件数（不明typeは `missing`）、Aggregate Complete/Bonded件数、Transfer件数、容量使用量・上限・加重使用率・最小/最大と該当高・満杯ブロック件数/比率（上限不一致・未確認・適用外を区別） | 同上 |
 | P03-07 | M09: ブロック手数料総和、取引別実支払の合計・平均・type別合計、fee multiplier分布（全ブロック、非空ブロック） | 同上 |
-| P03-08 | 確定系列は確定headだけ、暫定系列は実行境界のF以下の確定head＋F+1..Pの暫定headを重複なく合成（`HeadView`）。確定headの変化は両系列、暫定headの変化は暫定系列だけを再計算。暫定値を確定系列へ昇格しない | `storage/blocks.py`、`operations/aggregation.py`、`operations/adoption.py` |
-| P03-09 | `adopt_chunk`: 1つの書込みトランザクション（BEGIN IMMEDIATE）で、世代・network・実行・実行境界の照合 → epochの整合確認 → 明細改訂とhead → coverage・接続確定・カーソル・縮小状態 → 影響する基礎窓（変化したheadの旧/新時刻と隣接高の窓）と30分統計 → 再計算待ち → `data_revision` を更新。途中失敗で全体をROLLBACK。採用しない結果は `record_attempt` で別の短いトランザクションに記録。窓数上限超過分・時刻未帰属の高さは再計算待ちに登録し、`recompute_pending` が採用と解除を同一トランザクションで行う。未修復の待ちがある30分統計は内部参照で `pending` とする | `operations/adoption.py`、`storage/progress.py` |
+| P03-08 | 確定系列は確定headだけ、暫定系列は実行境界のmin(F,P)以下の確定head＋F+1..Pの暫定headを重複なく合成（`HeadView`）。確定headの変化は両系列、暫定headと固定境界の変化は暫定系列だけを再計算。暫定値を確定系列へ昇格しない | `storage/blocks.py`、`operations/aggregation.py`、`operations/adoption.py` |
+| P03-09 | `adopt_chunk`: 読取りスナップショットで明細改訂・影響する基礎窓・30分統計の候補を計算し（書込みトランザクションの外）、BEGIN IMMEDIATE後に世代・network・実行・実行境界・採用head・設定範囲とepoch・入力版を照合してから、明細改訂とhead → coverage・接続確定・カーソル・縮小状態 → 基礎窓と30分統計 → 再計算待ち → `data_revision` を1トランザクションで更新する。照合が一致しなければ `input_changed` で何も変えない。途中失敗で全体をROLLBACK。採用しない結果は `record_attempt` で別の短いトランザクションに記録。窓数上限超過分・時刻未帰属の高さは再計算待ちに登録し、`recompute_pending` が同じ構造で採用と解除を行う。未修復の待ちがある15分窓・30分統計は内部参照で `pending` とする | `operations/adoption.py`、`operations/aggregation.py`、`storage/progress.py` |
 
-DDLは `DEVELOPMENT_SCHEMA_VERSION = 5`（PR #4の指摘対応で保存形式を3回変更し、2→3→4→5と更新）、`DDL_RESOURCES = ("common.sql", "chain.sql", "aggregate.sql")`。開発DBは移行せず再初期化する（Phase 01の方針どおり）。正準digestのドメインに `scope_key`、`settings_content`、`block_revision`、`transaction_set`、`metric_definition`、`accumulator_definition`、`aggregate_series`、`aggregate_period`、`aggregate_input`、`aggregate_content`、`pending_target` を追加し、品質理由コードに統計用（`capacity_limit_mismatch`、`capacity_unverified`、`time_unassigned`、`recomputation_pending`、`interval_invalid`、`empty_judgement_unknown`、`fee_unverified`、`adopted_value_conflict`）を追加した。
+DDLは `DEVELOPMENT_SCHEMA_VERSION = 6`（PR #4の指摘対応で保存形式を4回変更し、2→3→4→5→6と更新）、`DDL_RESOURCES = ("common.sql", "chain.sql", "aggregate.sql")`。開発DBは移行せず再初期化する（Phase 01の方針どおり）。正準digestのドメインに `scope_key`、`settings_content`、`block_revision`、`transaction_set`、`metric_definition`、`accumulator_definition`、`aggregate_series`、`aggregate_period`、`aggregate_input`、`aggregate_content`、`pending_target` を追加し、品質理由コードに統計用（`capacity_limit_mismatch`、`capacity_unverified`、`time_unassigned`、`recomputation_pending`、`interval_invalid`、`empty_judgement_unknown`、`fee_unverified`、`adopted_value_conflict`）を追加した。
 
 ## 試験結果
 
 | コマンド | 結果 |
 | --- | --- |
 | `uv sync --locked` | 成功 |
-| `uv run ruff format --check .` | 99 files already formatted |
+| `uv run ruff format --check .` | 100 files already formatted |
 | `uv run ruff check .` | All checks passed |
-| `uv run pytest` | 486 passed（Phase 02時点397件＋89件） |
+| `uv run pytest` | 520 passed（Phase 02時点397件＋123件） |
 | `git diff --check` | 問題なし |
 
 追加した試験:
@@ -36,7 +36,8 @@ DDLは `DEVELOPMENT_SCHEMA_VERSION = 5`（PR #4の指摘対応で保存形式を
 - `tests/unit/test_storage_progress.py`（4件）: coverageの分割置換・隣接結合・劣化防止・重複拒否。
 - `tests/integration/test_report_flow.py`（16件、模擬チェーン＋一時ディレクトリの実SQLite）: 確定/暫定系列の分離と期待値、再実行・別runでの再取得で改訂が増えないこと、途中失敗の全体ROLLBACK、採用不能な結果の拒否と試行記録、欠損越しの区間とカーソル非前進・補完後の接続確定とカーソル前進、確定採用による暫定headの置換と二重計上なし、暫定による確定上書きの拒否、epoch不明時の時刻未帰属pending、epoch不一致の拒否、窓数上限による再計算待ちと修復、縮小状態の保存・復元・解除、世代・networkの混在拒否、設定適用範囲の重複拒否、定義表の登録。
 - `tests/integration/test_report_quality.py`（36件、同じ構成）: `fde86b6` のレビュー指摘1〜10の回帰試験。品質判定、確定値の矛盾と一時取得失敗の区別、暫定の部分取得・再取得・再編成、設定版の追加、時刻未帰属の待ちの段階的解除、途中開始のカーソル。加えて、手数料照合の不一致の検出・伝播・解除（10件）。
-- `tests/integration/test_storage_schema.py`（3件追加）: 保存形式変更前の版2〜4の開発DBを、DDLが同じでも非互換と判定し、DBを変更せず参照・書込みを拒否すること。
+- `tests/integration/test_report_consistency.py`（33件、同じ構成）: 固定境界（F>P、Pの後退・上昇、Fの進行、予算超過、ROLLBACK）、部分再取得での手数料照合、設定の適用根拠と確認成功、種別・版を確認できない取引、縮小チャンクの継続状態、15分窓の再計算待ち、候補計算と書込みの分離。
+- `tests/integration/test_storage_schema.py`（4件追加）: 保存形式変更前の版2〜5の開発DBを、DDLが同じでも非互換と判定し、DBを変更せず参照・書込みを拒否すること。
 
 ## PR #4レビュー指摘への対応（2026-12-17）
 
@@ -101,13 +102,31 @@ hashが異なる場合は従来どおり `AdoptionConflict` で停止する。�
 
 | 状態 | 解除される条件 | 解除されない場合 |
 | --- | --- | --- |
-| 確定済みの値は照合が成立し、再取得で不一致を確認した | 保存済みの値とすべて一致し、照合も成立した再取得 | 項目が欠けて照合できない部分取得、同じ不一致の再取得 |
+| 確定済みの値は照合が成立、または未照合で、再取得で不一致を確認した | 照合が成立し、保存済みの既知の値とも矛盾しない再取得（照合に無関係な項目の欠落は問わない） | 照合できない部分取得、同じ不一致の再取得 |
 | 確定済みの値そのものが不一致 | 管理者の承認による訂正（P07-06）だけ | 取得元が照合の成立する値に変わった場合。採用値との矛盾も加えて記録し、値は変えない |
-| 暫定の値が不一致 | 照合が成立する再取得、または照合が成立する確定値の採用 | 項目が欠けて照合できない部分取得 |
+| 暫定の値が不一致 | 照合が成立する再取得、または照合が成立する確定値の採用 | 照合できない部分取得（別の値に置き換わる場合を含む）、照合できない確定値の採用 |
 
 追加した回帰試験10件（`test_report_quality.py`）は、修正前の `90fa642` のコードで失敗することを確認した。
 
 15分窓の `coverage` に `boundary` を追加し、`completeness` の意味も変わるため、`DEVELOPMENT_SCHEMA_VERSION` を4から5に上げた。DDLは変わらない。`90fa642` のコードで作成した版4のDBを、参照・書込みとも拒否し、ファイルを変更しないことを確認した。既存の開発DBの削除・再初期化は実施していない。
+
+### 独立レビュー（`9c8ea74`）の必須修正7件（2026-12-17）
+
+独立レビューの正式判定はREVISE / FAILで、必須修正は7件だった。いずれも設計照合と再現で成立を確認し、凍結設計への不適合として修正した。設計の変更はない。修正後の確認は別途行う。
+
+| 指摘 | 対応 | 根拠 |
+| --- | --- | --- |
+| IR-01 暫定統計に固定上限Pより上の値が残る | 確定部分もPを上限にする。暫定系列を構成した (F,P) を保存し、次の実行との差で出入りする高さの窓を、採用と同じトランザクションで再計算または再計算待ちにする。範囲外になった暫定headは採用先から外し、履歴は残す。入力がなくなった窓は欠損に置き換える | 統計設計2.3、取得設計3.3/3.5、保存設計9 |
+| IR-02 部分再取得で手数料照合の不一致を検出・維持できない | 照合の判定を値の採否から分ける。値を採用しない候補でも不一致を記録し、照合できない候補では解除しない。原値は変えない | 統計設計3.5、前項の解釈 |
+| IR-03 設定の適用根拠と確認成功の判定 | 既知の項目の確認根拠を設定版の同一性に含める。適用範囲に項目別の適用根拠（`items`）を必須とし、根拠のない項目は値を渡さない。候補の有効範囲の外への適用は拒否する。必要項目が未確認の確認は、最終成功時刻に数えない | 保存設計3.1、取得設計6.3.1 |
+| IR-04 種別を確認できない取引が完全値に入る | 種別別件数は `field_missing` の部分とし、母数に `transactions` と `unclassified` を加える。トップレベル限定の指標は埋込取引の欠損に影響されない。取引・ブロックの種別または版を確認できないブロックは容量計数を採用しない。共通件数は維持する | 統計設計3.1/3.4/3.7 |
+| IR-05 縮小チャンクの未処理範囲を消せる | 成功後の状態が、未処理範囲から採用したチャンクだけを除いた残りと一致し、保存済みの未処理範囲を失わないことを照合する。異なれば `progress_mismatch` で採用しない | 保存設計6.1 |
+| IR-06 再計算待ちの15分窓を完全値として返す | `read_base_window` が、同じスナップショットで確認した `pending` を返す | 保存設計6.3 |
+| IR-07 集計候補の計算が書込みトランザクション内にある | 候補計算を読取りスナップショットへ移し、書込み開始後に入力の一致を照合する（P03-09の行） | 保存設計6.2 |
+
+回帰試験33件は、修正前の `9c8ea74` のコードで29件が失敗した。残る4件は既存の正しい挙動を守る試験である。縮小状態の既存試験1件は、未処理範囲が残るのに全削除を期待していたため、設計に合わせて期待値を直した。これとは別に、固定境界・取得順・予算・欠損・ブロック間隔を乱数で組み合わせ、各採用後の全窓が現行入力からの再計算結果と一致することを確認した（試験コードには含めない）。この過程で、離れた高の補完が空の窓の境界根拠に反映されない不足を見つけ、合わせて修正した。
+
+固定境界の表 `provisional_series_boundaries` を追加し、設定の適用範囲の根拠と設定版のdigestも変わるため、`DEVELOPMENT_SCHEMA_VERSION` を5から6に上げた。`9c8ea74` のコードで作成した版5のDBを、参照・書込みとも拒否し、ファイルを変更しないことを確認した。既存の開発DBの削除・再初期化は実施していない。
 
 ## 設計との差異・作業者判断
 
@@ -119,17 +138,22 @@ hashが異なる場合は従来どおり `AdoptionConflict` で停止する。�
 - 集計改訂の同一性（内容digest）は値・品質・coverage・入力digest・度数で判定し、採用時の実行境界（H/F/P、run_id、観測時刻）を含めない根拠JSONに置く。再実行で境界だけが変わっても改訂を増やさない。確定系列では完全な採用値を不完全な候補で置換しない（`KEPT`）。ただし、根拠の矛盾を確認した不一致の候補は採用する。
 - 欠損を越えて保存した区間の先頭は接続未確認になる（取得層の判定）。欠損補完で直前高の確定headが採用されたとき、保存済み確定headのhash連結で接続を確認し、確認できた場合だけ完全にする（取得設計4.4「照合可能な境界を記録し未確認の接続部分を明示」）。
 - `transaction.encrypted_format_transfer_count` は送金明細（P04-01）が必要なためP04で追加する。`embedded_count_by_parent` と `fee.transaction_paid` は明細参照時の値であり、30分統計の系列にしない。
+- 暫定系列の固定境界は、保存設計の表にない内部表 `provisional_series_boundaries`（世代ごとに1件）に置く。実行間の境界の差を求めるためだけに使い、公開契約には含めない。
+- Pの後退で範囲外になった暫定headは採用先から外し、暫定のcoverageも外す。取消の記録は作らない。Pが戻っても、再取得で確認するまで暫定系列に戻さない。再取得した内容が最新の改訂と同じなら、その改訂を再び採用先とし、改訂を増やさない。
+- 取引の版は、取得層が既知版を持つ種別では既知版だけ、それ以外の種別では版が読めることを、容量計数の条件とする。
+- 書込み開始後の照合が一致しない場合、自動では再計算せず、呼出側が同じ取得結果から採用し直す。writerは排他ロックで1つに限られるため、通常は起こらない。
 - 30分統計は基礎窓の再計算待ちが残る間は採用せず、指標期間を再計算待ちに登録する（未修復の値を現行の正常値にしない）。
 
 ## 未解決事項
 
 - 確定値の矛盾は記録して不一致と示すところまでとし、管理者の承認による訂正はP07-06で行う。
 - 確定済みブロックの手数料照合の不一致も、解除には同じ承認による訂正が必要になる。
-- 暫定headの取消（Pの後退・暫定ブロックの消失確認）は `release_provisional` を用意したが、取得層の `compare_provisional` と結ぶ収集制御はP07-01（取得順序・予算・欠損補完の全体制御）で行う。
+- 暫定ブロックの消失確認による取消は、取得層の `compare_provisional` と結ぶ収集制御とともにP07-01で行う。Pの後退は、チャンクの採用または `recompute_pending` の実行時に反映する。
 - 窓数上限（`window_limit`）の既定値と、再計算待ちの処理順序・予算はP07の運用設定で決める。
 
 ## Phase 04への引継ぎ
 
 - 明細の追加はブロック改訂（`block_revisions`）を親にし、`adopt_chunk` の同一トランザクション内で採用する。報酬・Statementの検証結果は改訂の `evidence_json` の `statements`/`rewards` にある。
 - 新しい中間値は `statistics/payload.py` の型注釈による符号化/復元と、`storage/aggregates.py` の系列・期間・改訂APIを使う。正確な集合・鍵別値の子表はP04-07で `aggregate.sql` に追加する。
-- 30分統計の内部参照は `operations.aggregation.read_standard_metric`（値・品質・母数・理由コード・再計算待ち）。
+- 30分統計の内部参照は `operations.aggregation.read_standard_metric`（値・品質・母数・理由コード・再計算待ち）、15分窓は `read_base_window`（中間値・品質・再計算待ち）。再計算待ちの値は現行の正常値として使わない。
+- 設定の適用範囲を採用するときは、`evidence["items"]` に項目別の適用根拠を渡す。

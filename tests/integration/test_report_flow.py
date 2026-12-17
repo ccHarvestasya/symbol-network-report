@@ -5,8 +5,8 @@ from dataclasses import replace
 import pytest
 
 from support.fake_chain import EPOCH_ADJUSTMENT, FakeChain
-from support.report_flow import prepare, settings_candidate, start
-from symbol_network_report.acquisition.boundary import ChunkProgress
+from support.report_flow import LIMITS, prepare, settings_candidate, start
+from symbol_network_report.acquisition.boundary import ChunkProgress, after_success
 from symbol_network_report.core.quality import Completeness, Finality, NetworkIdentifier
 from symbol_network_report.core.ranges import HeightRange
 from symbol_network_report.operations import aggregation
@@ -19,10 +19,8 @@ from symbol_network_report.operations.adoption import (
 from symbol_network_report.operations.aggregation import (
     read_base_window,
     read_standard_metric,
-    recompute_base_window,
 )
 from symbol_network_report.statistics.metrics import ACC_BLOCK
-from symbol_network_report.storage.aggregates import AdoptOutcome
 from symbol_network_report.storage.chain import adopt_settings_range, save_settings_candidate
 from symbol_network_report.storage.errors import AdoptionConflict
 from symbol_network_report.storage.progress import (
@@ -30,6 +28,7 @@ from symbol_network_report.storage.progress import (
     list_pending,
     load_cursor,
     load_progress,
+    register_pending,
 )
 from symbol_network_report.storage.transaction import write_transaction
 
@@ -123,23 +122,22 @@ def test_rerun_does_not_add_revisions(writer, flow, chain):
 def test_recompute_of_window_with_empty_bins_is_unchanged(writer, flow):
     # 高1だけの基礎窓は生成間隔が適用外で、値別度数 `intervals` が空になる。
     flow.adopt(HeightRange(1, 1), Finality.FINALIZED)
-    head, blocks = read_base_window(
-        writer, flow.generation_id, ACC_BLOCK, Finality.FINALIZED, FIRST
-    )
+    stored = read_base_window(writer, flow.generation_id, ACC_BLOCK, Finality.FINALIZED, FIRST)
+    blocks = stored.value
     assert blocks.block_count == 1 and blocks.intervals == {}
     before = snapshot(writer)["aggregate_revisions"]
     with write_transaction(writer):
-        outcome = recompute_base_window(
+        register_pending(
             writer,
             flow.generation_id,
-            Finality.FINALIZED,
-            None,
-            FIRST,
+            "base_window",
+            {"start_ms": FIRST, "finality": "finalized"},
             flow.context.run_id,
-            flow.clock.utc_ms(),
-            head.evidence,
+            "test",
+            1,
         )
-    assert set(outcome.outcomes.values()) == {AdoptOutcome.UNCHANGED}
+    assert recompute_pending(writer, flow.context, flow.clock.utc_ms(), 10) == 1
+    assert not list_pending(writer, flow.generation_id)
     assert snapshot(writer)["aggregate_revisions"] == before
 
 
@@ -156,9 +154,7 @@ def test_failure_in_transaction_rolls_back_everything(writer, flow, monkeypatch)
     def broken(*args, **kwargs):
         raise RuntimeError("injected")
 
-    monkeypatch.setattr(
-        "symbol_network_report.operations.adoption.recompute_standard_period", broken
-    )
+    monkeypatch.setattr("symbol_network_report.operations.adoption.bump_data_revision", broken)
     with pytest.raises(RuntimeError):
         flow.adopt(HeightRange(11, 20), Finality.FINALIZED)
     assert snapshot(writer) == before
@@ -297,7 +293,12 @@ def test_shrunk_progress_is_saved_and_cleared(writer, flow):
     restored = load_progress(writer, flow.generation_id, "blocks", Finality.FINALIZED, b"\x01" * 32)
     assert restored == progress
     result = flow.acquire(HeightRange(1, 10), Finality.FINALIZED)
-    adopt_chunk(writer, flow.context, result, 1, progress=(progress, None))
+    remaining = after_success(progress, HeightRange(1, 10), flow.context.run_id, LIMITS)
+    adopt_chunk(writer, flow.context, result, 1, progress=(progress, remaining))
+    restored = load_progress(writer, flow.generation_id, "blocks", Finality.FINALIZED, b"\x01" * 32)
+    assert restored == remaining and restored.pending == HeightRange(11, 20)
+    result = flow.acquire(HeightRange(11, 20), Finality.FINALIZED)
+    adopt_chunk(writer, flow.context, result, 1, progress=(remaining, None))
     assert (
         load_progress(writer, flow.generation_id, "blocks", Finality.FINALIZED, b"\x01" * 32)
         is None
@@ -328,7 +329,7 @@ def test_settings_ranges_do_not_overlap(writer, chain):
                 version,
                 5,
                 10,
-                {"source": "test"},
+                {"source": "test", "items": {"max_transactions_per_block": "test"}},
                 1,
                 run_id=writer.execute("SELECT run_id FROM collection_runs LIMIT 1").fetchone()[0],
             )

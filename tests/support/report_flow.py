@@ -135,7 +135,11 @@ def prepare(
                 version,
                 range_start,
                 None,
-                {"open_end_evidence": "fixture", "source": "test"},
+                {
+                    "open_end_evidence": "fixture",
+                    "source": "test",
+                    "items": {name: "fixture" for name in SETTING_ITEMS},
+                },
                 1_800_000_000_000,
                 run_id=run_id,
             )

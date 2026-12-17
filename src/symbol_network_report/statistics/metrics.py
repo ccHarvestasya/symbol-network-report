@@ -15,6 +15,7 @@ from ..core.quality import Completeness
 from .basic import (
     EMBEDDED,
     FEE_RECONCILIATION,
+    MISSING_KEY,
     TOP_LEVEL,
     BlockWindow,
     DifficultyWindow,
@@ -297,10 +298,23 @@ def _tx_count(kind: str) -> Callable[[TransactionWindow], Computed]:
 
 
 def _detail_population(
-    w: TransactionWindow,
+    w: TransactionWindow, placements: tuple[str, ...] = (TOP_LEVEL, EMBEDDED)
 ) -> tuple[Completeness, tuple[str, ...], dict[str, int]]:
+    """種別別件数の母数。`placements` の取引に種別を確認できないものがあれば部分とする。"""
     state, codes = _subset(w.detail_block_count, w.block_count, "coverage_unverified")
-    return state, codes, {"blocks": w.block_count, "detail_blocks": w.detail_block_count}
+    transactions = sum(
+        count for key, count in w.by_type.items() if key.split(":", 1)[0] in placements
+    )
+    unclassified = sum(w.by_type.get(f"{item}:{MISSING_KEY}", 0) for item in placements)
+    if unclassified:
+        state, codes = Completeness.PARTIAL, (*codes, "field_missing")
+    population = {
+        "blocks": w.block_count,
+        "detail_blocks": w.detail_block_count,
+        "transactions": transactions,
+        "unclassified": unclassified,
+    }
+    return state, codes, population
 
 
 def _type_counts(w: TransactionWindow) -> dict[str, dict[str, int]]:
@@ -321,7 +335,7 @@ def _count_by_tx_type(w: TransactionWindow) -> Computed:
 
 def _top_level_type(transaction_type: int) -> Callable[[TransactionWindow], Computed]:
     def compute(w: TransactionWindow) -> Computed:
-        state, codes, population = _detail_population(w)
+        state, codes, population = _detail_population(w, (TOP_LEVEL,))
         count = w.by_type.get(f"{TOP_LEVEL}:{transaction_type}", 0)
         return _known(count, w.detail_block_count, w.block_count), state, codes, population
 

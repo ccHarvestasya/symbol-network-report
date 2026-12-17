@@ -325,7 +325,7 @@ MULTIPLIER_IDS = ("fee.multiplier_distribution_all", "fee.multiplier_distributio
 
 def base(writer, flow, accumulator=ACC_FEE, half=0, finality=FINALIZED):
     """15分基礎窓の (完全性, 理由コード, 中間値)。高10は前半の窓に入る。"""
-    head, value = read_base_window(
+    head, value, _ = read_base_window(
         writer, flow.generation_id, accumulator, finality, FIRST + half * 900_000
     )
     return head.completeness, tuple(head.coverage["codes"]), value
@@ -638,7 +638,7 @@ def test_newly_applied_settings_are_recorded_as_evidence(writer, chain):
             version,
             1,
             None,
-            {"open_end_evidence": "fixture"},
+            {"open_end_evidence": "fixture", "items": {"max_transactions_per_block": "fixture"}},
             1,
             run_id=flow.context.run_id,
         )

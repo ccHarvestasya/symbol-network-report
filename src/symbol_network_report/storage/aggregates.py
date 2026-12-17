@@ -3,7 +3,8 @@
 採用済み改訂は不変。候補の内容digest（値・品質・意味のある入力根拠・度数）が現行headと同じなら
 改訂を増やさない。確定系列では、完全な採用値を不完全な候補で置換しない（一時的な取得失敗による
 格下げを防ぐ）。ただし根拠の矛盾を確認した候補（mismatch）は採用し、旧値を正常と示し続けない。
-暫定系列は現在の固定境界での最新の見え方であり、候補で置換する。
+暫定系列は現在の固定境界での最新の見え方であり、候補で置換する。採否は `plan_aggregate` が書込み
+トランザクションの外で決め、`apply_aggregate` が採用先の不変を照合して保存する。
 """
 
 import sqlite3
@@ -14,6 +15,7 @@ from enum import StrEnum
 from ..core.canonical import canonical_json, domain_digest
 from ..core.quality import Acquisition, Completeness, Finality
 from .codec import dump_json, load_json
+from .errors import AdoptionConflict
 
 PERIOD_KINDS = frozenset({"base15m", "fixed30m", "day", "week", "month", "custom"})
 SERIES_KINDS = frozenset({"base", "metric", "comparison"})
@@ -321,37 +323,91 @@ def _same_content(head: AggregateHead, candidate: AggregateCandidate) -> bool:
     return True
 
 
-def adopt_aggregate(
+@dataclass(frozen=True, slots=True)
+class AggregatePlan:
+    """期間1件の採用計画。`head_revision_id` は計画時の採用先で、書込み開始後の照合に使う。"""
+
+    key: SeriesKey
+    start_ms: int
+    end_ms: int
+    period_kind: str
+    candidate: AggregateCandidate
+    outcome: AdoptOutcome
+    head_revision_id: int | None
+    revision: int
+    """採用後に採用先となる改訂番号。"""
+
+
+def plan_aggregate(
     connection: sqlite3.Connection,
-    period_id: int,
-    finality: Finality,
+    key: SeriesKey,
+    start_ms: int,
+    end_ms: int,
+    period_kind: str,
     candidate: AggregateCandidate,
-    run_id: str,
-    now_ms: int,
-) -> AdoptOutcome:
-    if not connection.in_transaction:
-        raise RuntimeError("write transaction required")
-    head = read_head(connection, period_id)
+) -> AggregatePlan:
+    """候補を現行headと比較し、採用計画を作る（読取りだけ）。"""
+    period_id = find_period(connection, key, start_ms, end_ms, period_kind)
+    head = None if period_id is None else read_head(connection, period_id)
+    outcome = AdoptOutcome.ADOPTED
+    revision = 1
     if head is not None:
         if _same_content(head, candidate):
-            return AdoptOutcome.UNCHANGED
-        if (
-            finality is Finality.FINALIZED
+            outcome = AdoptOutcome.UNCHANGED
+        elif (
+            key.finality is Finality.FINALIZED
             and head.completeness is Completeness.COMPLETE
             and candidate.completeness not in (Completeness.COMPLETE, Completeness.MISMATCH)
         ):
-            return AdoptOutcome.KEPT
-    revision = connection.execute(
-        "SELECT coalesce(max(revision), 0) + 1 FROM aggregate_revisions WHERE period_id = ?",
-        (period_id,),
-    ).fetchone()[0]
+            outcome = AdoptOutcome.KEPT
+        revision = head.revision
+    if period_id is not None and outcome is AdoptOutcome.ADOPTED:
+        revision = connection.execute(
+            "SELECT coalesce(max(revision), 0) + 1 FROM aggregate_revisions WHERE period_id = ?",
+            (period_id,),
+        ).fetchone()[0]
+    return AggregatePlan(
+        key=key,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        period_kind=period_kind,
+        candidate=candidate,
+        outcome=outcome,
+        head_revision_id=None if head is None else head.aggregate_revision_id,
+        revision=revision,
+    )
+
+
+def apply_aggregate(
+    connection: sqlite3.Connection, plan: AggregatePlan, run_id: str, now_ms: int
+) -> AdoptOutcome:
+    """計画時のheadが現在も採用先であることを照合し、改訂とheadを保存する。"""
+    if not connection.in_transaction:
+        raise RuntimeError("write transaction required")
+    key, candidate = plan.key, plan.candidate
+    period_id = find_period(connection, key, plan.start_ms, plan.end_ms, plan.period_kind)
+    row = (
+        None
+        if period_id is None
+        else connection.execute(
+            "SELECT aggregate_revision_id FROM aggregate_heads WHERE period_id = ?", (period_id,)
+        ).fetchone()
+    )
+    if (None if row is None else row[0]) != plan.head_revision_id:
+        raise AdoptionConflict("input_changed")
+    if plan.outcome is not AdoptOutcome.ADOPTED:
+        return plan.outcome
+    series_id = ensure_series(connection, key)
+    period_id = ensure_period(
+        connection, series_id, key, plan.start_ms, plan.end_ms, plan.period_kind
+    )
     cursor = connection.execute(
         "INSERT INTO aggregate_revisions (period_id, revision, run_id, adopted_at_ms, state, "
         "acquisition, completeness, value_json, coverage_json, evidence_json, input_digest, "
         "content_digest) VALUES (?, ?, ?, ?, 'adopted', ?, ?, ?, ?, ?, ?, ?)",
         (
             period_id,
-            revision,
+            plan.revision,
             run_id,
             now_ms,
             candidate.acquisition.value,
@@ -391,6 +447,58 @@ def adopt_aggregate(
         (period_id, revision_id),
     )
     return AdoptOutcome.ADOPTED
+
+
+def period_starts(
+    connection: sqlite3.Connection, key: SeriesKey, start_ms: int | None, end_ms: int | None
+) -> list[int]:
+    """開始時刻が範囲内（両端を含む、Noneは無制限）で、採用先を持つ期間の開始時刻。"""
+    query = (
+        "SELECT p.start_ms FROM aggregate_series s JOIN aggregate_periods p "
+        "ON p.series_id = s.series_id JOIN aggregate_heads h ON h.period_id = p.period_id "
+        "WHERE s.series_key = ?"
+    )
+    params: list[object] = [key.digest]
+    for condition, value in ((" AND p.start_ms >= ?", start_ms), (" AND p.start_ms <= ?", end_ms)):
+        if value is not None:
+            query += condition
+            params.append(value)
+    return [row[0] for row in connection.execute(query + " ORDER BY p.start_ms", params)]
+
+
+# ---- 暫定系列の固定境界 -----------------------------------------------------------------------
+
+
+def load_series_boundary(
+    connection: sqlite3.Connection, generation_id: bytes
+) -> tuple[int, int] | None:
+    """現行の暫定系列を構成した固定境界 (F, P)。暫定系列がまだなければNone。"""
+    row = connection.execute(
+        "SELECT finalized_height, provisional_ceiling FROM provisional_series_boundaries "
+        "WHERE generation_id = ?",
+        (generation_id,),
+    ).fetchone()
+    return None if row is None else (row[0], row[1])
+
+
+def save_series_boundary(
+    connection: sqlite3.Connection,
+    generation_id: bytes,
+    boundary: tuple[int, int],
+    run_id: str,
+    now_ms: int,
+) -> None:
+    """境界の変化で影響する窓の再計算・待ち登録と同じトランザクションで更新する。"""
+    if not connection.in_transaction:
+        raise RuntimeError("write transaction required")
+    connection.execute(
+        "INSERT INTO provisional_series_boundaries (generation_id, finalized_height, "
+        "provisional_ceiling, run_id, updated_at_ms) VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT (generation_id) DO UPDATE SET finalized_height = excluded.finalized_height, "
+        "provisional_ceiling = excluded.provisional_ceiling, run_id = excluded.run_id, "
+        "updated_at_ms = excluded.updated_at_ms",
+        (generation_id, *boundary, run_id, now_ms),
+    )
 
 
 def revision_count(connection: sqlite3.Connection, period_id: int) -> int:

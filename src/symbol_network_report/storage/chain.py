@@ -20,7 +20,7 @@ from ..core.identifiers import (
 )
 from ..core.numeric import HEIGHT_MAX, require_int
 from ..core.quality import Acquisition
-from .codec import dump_json, u64_text, u64_value
+from .codec import dump_json, load_json, u64_text, u64_value
 from .errors import AdoptionConflict
 
 TRIGGER_KINDS = frozenset({"scheduled", "manual", "refetch", "reaggregate", "test"})
@@ -225,7 +225,11 @@ def _settings_values(candidate: SettingsCandidate) -> dict[str, object]:
 
 
 def save_settings_candidate(connection: sqlite3.Connection, candidate: SettingsCandidate) -> int:
-    """設定候補を不変の設定版として保存し版番号を返す。同一内容・適用根拠なら既存の版を返す。"""
+    """設定候補を不変の設定版として保存し版番号を返す。同一内容・根拠なら既存の版を返す。
+
+    値が既知の項目は、確認元も同一性に含める（根拠の変更は新しい版）。値が不明な理由の違いや観測時刻だけ
+    では版を増やさない。
+    """
     _require_writer(connection)
     generation_network(connection, candidate.generation_id)
     values = _settings_values(candidate)
@@ -239,6 +243,7 @@ def save_settings_candidate(connection: sqlite3.Connection, candidate: SettingsC
         "settings_content",
         {
             "values": values,
+            "evidence": candidate.known_evidence(),
             "effective_from_height": candidate.effective_from_height,
             "effective_to_height_exclusive": candidate.effective_to_height_exclusive,
         },
@@ -330,7 +335,9 @@ def adopt_settings_range(
     """根拠付きの非競合な設定適用範囲を追加する（保存設計3.1）。
 
     既存の採用範囲と重なる追加・過去の訂正は拒否する（承認経路はP07-06）。終端なしは根拠
-    `open_end_evidence` が必要。開始高不明の候補は範囲を持てない（呼出側が開始高を示す）。
+    `open_end_evidence` が必要。開始高不明の候補は範囲を持てない（呼出側が開始高を示す）。候補が有効範囲を
+    持つ場合、その外には適用できない。`evidence["items"]` は、この範囲への適用を確認した項目と根拠の対応で、
+    ここにない項目は範囲内でも利用できない。
     """
     _require_writer(connection)
     require_int(start_height, 1, HEIGHT_MAX)
@@ -342,13 +349,26 @@ def adopt_settings_range(
         raise AdoptionConflict("range_evidence_missing")
     if (run_id is None) == (action_id is None):
         raise ValueError("exactly one of run_id or action_id is required")
-    exists = connection.execute(
-        "SELECT 1 FROM chain_settings WHERE generation_id = ? AND settings_version = ?",
+    items = evidence.get("items")
+    if (
+        not isinstance(items, Mapping)
+        or not items
+        or not items.keys() <= set(SETTING_ITEMS)
+        or not all(type(reason) is str and reason for reason in items.values())
+    ):
+        raise AdoptionConflict("settings_item_evidence_missing")
+    effective = connection.execute(
+        "SELECT effective_from_height, effective_to_height_exclusive FROM chain_settings "
+        "WHERE generation_id = ? AND settings_version = ?",
         (generation_id, settings_version),
     ).fetchone()
-    if exists is None:
+    if effective is None:
         raise AdoptionConflict("settings_version_unknown")
     end = HEIGHT_MAX + 1 if end_height_exclusive is None else end_height_exclusive
+    if (effective[0] is not None and start_height < effective[0]) or (
+        effective[1] is not None and end > effective[1]
+    ):
+        raise AdoptionConflict("settings_range_outside_effective")
     for row in connection.execute(
         "SELECT start_height, end_height_exclusive FROM settings_ranges WHERE generation_id = ?",
         (generation_id,),
@@ -376,7 +396,10 @@ def adopt_settings_range(
 
 @dataclass(frozen=True, slots=True)
 class AppliedSettings:
-    """高さに適用が確認された設定版と項目値。`None` の項目は値不明（依存処理だけ未確認）。"""
+    """高さに適用が確認された設定版と項目値。
+
+    `None` の項目は値不明、またはその高への適用を確認できない（依存処理だけ未確認にする）。
+    """
 
     settings_version: int
     values: Mapping[str, int | bool | str | None]
@@ -413,10 +436,10 @@ def settings_ranges(connection: sqlite3.Connection, generation_id: bytes) -> lis
 def settings_at(
     connection: sqlite3.Connection, generation_id: bytes, height: int
 ) -> AppliedSettings | None:
-    """高さに採用された設定版（適用範囲で確認できたものだけ）。なければNone。"""
+    """高さに採用された設定版。適用根拠のある項目だけに値を渡す。採用範囲がなければNone。"""
     columns = ", ".join(f"s.{name}" for name in SETTING_ITEMS)
     row = connection.execute(
-        f"SELECT r.settings_version, {columns} FROM settings_ranges r "
+        f"SELECT r.settings_version, r.evidence_json, {columns} FROM settings_ranges r "
         "JOIN chain_settings s ON s.generation_id = r.generation_id "
         "AND s.settings_version = r.settings_version "
         "WHERE r.generation_id = ? AND r.start_height <= ? "
@@ -425,7 +448,12 @@ def settings_at(
     ).fetchone()
     if row is None:
         return None
-    return AppliedSettings(row[0], _decode_settings(row[1:]))
+    evidence = load_json(row[1])
+    assert isinstance(evidence, dict)
+    values = _decode_settings(row[2:])
+    return AppliedSettings(
+        row[0], {name: values[name] if name in evidence["items"] else None for name in values}
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,11 +489,14 @@ def generation_epoch(connection: sqlite3.Connection, generation_id: bytes) -> Ge
 def latest_settings_check_success(
     connection: sqlite3.Connection, network: NetworkIdentifier, generation_id: bytes
 ) -> int | None:
-    """最終確認成功時刻（最終試行とは区別する）。"""
+    """最終確認成功時刻（最終試行とは区別する）。
+
+    必要な項目の一部が未確認の確認（`succeeded` が偽）は、成功に数えない（取得設計6.3.1）。
+    """
     row = connection.execute(
         "SELECT max(finished_at_ms) FROM settings_checks WHERE network_identifier = ? "
         "AND generation_id = ? AND operation = 'settings_refresh' AND acquisition = ? "
-        "AND settings_version IS NOT NULL",
+        "AND settings_version IS NOT NULL AND json_extract(evidence_json, '$.succeeded') = 1",
         (network.value, generation_id, Acquisition.ACQUIRED.value),
     ).fetchone()
     return row[0]

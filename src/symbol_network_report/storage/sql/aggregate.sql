@@ -74,6 +74,15 @@ CREATE TABLE aggregate_heads (
         REFERENCES aggregate_revisions (period_id, aggregate_revision_id)
 ) STRICT;
 
+-- 現行の暫定系列を構成した固定境界（世代ごとに1件）。実行間の境界の変化で影響する窓を求める。
+CREATE TABLE provisional_series_boundaries (
+    generation_id BLOB PRIMARY KEY REFERENCES chain_generations (generation_id),
+    finalized_height INTEGER NOT NULL CHECK (finalized_height >= 1),
+    provisional_ceiling INTEGER NOT NULL CHECK (provisional_ceiling >= 0),
+    run_id TEXT NOT NULL REFERENCES collection_runs (run_id),
+    updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0)
+) STRICT;
+
 -- 入力根拠。明細は安定論理キー（世代・高・hash・改訂）で記録し、削除可能な明細への必須FKを設けない。
 CREATE TABLE aggregate_inputs (
     aggregate_revision_id INTEGER NOT NULL REFERENCES aggregate_revisions (aggregate_revision_id),

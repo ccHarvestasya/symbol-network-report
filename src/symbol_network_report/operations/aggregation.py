@@ -1,18 +1,27 @@
 """基礎窓・30分標準統計の再計算と採用（P03-03/08/09、統計設計2.3/2.6、保存設計4/6.2/6.3）。
 
-統計計算（`statistics`）は純粋関数で、ここで保存済みの採用headを読み、同じ書込みトランザクション内で
-中間値・統計の候補を採用する。確定系列は確定headだけ、暫定系列は実行境界のF以下の確定headと
-F+1..Pの暫定headを重複なく合成する。暫定値を確定へ昇格させない。
+`plan_recomputation` は、保存済みの採用head（採用を計画したheadを重ねる）から中間値・統計の候補を計算し、
+採否を決める。読取りだけで、書込みトランザクションの外で行う。`apply_recomputation` は書込みトランザクション内で、
+計画時の採用先が変わっていないことを照合し、候補の採用と再計算待ちの登録・解除をまとめて行う。確定系列は
+確定headだけ、暫定系列は実行境界のmin(F,P)以下の確定headとF+1..Pの暫定headを重複なく合成する。
+暫定値を確定へ昇格させない。
 """
 
 import sqlite3
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from fractions import Fraction
+from typing import NamedTuple
 
 from ..core.canonical import domain_digest
 from ..core.quality import Acquisition, Completeness, Finality
-from ..statistics.basic import BaseWindow, BlockFact, WindowInput, accumulate_window
+from ..statistics.basic import (
+    BaseWindow,
+    BlockFact,
+    WindowInput,
+    WindowQuality,
+    accumulate_window,
+)
 from ..statistics.metrics import (
     ACC_BLOCK,
     ACC_DIFFICULTY,
@@ -32,26 +41,20 @@ from ..statistics.windows import BASE_WINDOW_MS, STANDARD_WINDOW_MS, halves
 from ..storage.aggregates import (
     AdoptOutcome,
     AggregateCandidate,
+    AggregateHead,
     AggregateInput,
+    AggregatePlan,
     SeriesKey,
-    adopt_aggregate,
+    apply_aggregate,
     ensure_accumulator_definition,
     ensure_metric_definition,
-    ensure_period,
-    ensure_series,
     find_period,
+    plan_aggregate,
     read_head,
 )
-from ..storage.blocks import (
-    HeadView,
-    fact_at,
-    fact_at_or_after_time,
-    fact_before_time,
-    facts_in_time,
-    transaction_facts,
-    unassigned_heads,
-)
-from ..storage.progress import is_pending, register_pending, resolve_pending
+from ..storage.blocks import HeadReader, HeadView
+from ..storage.progress import is_pending, list_pending, register_pending, resolve_pending
+from ..storage.transaction import consistent_read
 
 PERIOD_BASE = "base15m"
 PERIOD_STANDARD = "fixed30m"
@@ -97,26 +100,22 @@ def view_for(finality: Finality, boundary: tuple[int, int] | None) -> HeadView:
     return HeadView(boundary[0], boundary[1])
 
 
-def window_input(
-    connection: sqlite3.Connection, generation_id: bytes, view: HeadView, start_ms: int
-) -> WindowInput | None:
+def window_input(reader: HeadReader, view: HeadView, start_ms: int) -> WindowInput:
     end_ms = start_ms + BASE_WINDOW_MS
-    blocks = facts_in_time(connection, generation_id, view, start_ms, end_ms)
+    blocks = reader.in_time(view, start_ms, end_ms)
     previous: BlockFact | None
     following: BlockFact | None
     if blocks:
         first, last = blocks[0].height, blocks[-1].height
-        previous = fact_at(connection, generation_id, view, first - 1) if first > 1 else None
-        following = fact_at(connection, generation_id, view, last + 1)
-        unassigned = unassigned_heads(connection, generation_id, view, first, last + 1)
+        previous = reader.at(view, first - 1) if first > 1 else None
+        following = reader.at(view, last + 1)
+        unassigned = reader.unassigned(view, first, last + 1)
     else:
-        previous = fact_before_time(connection, generation_id, view, start_ms)
-        following = fact_at_or_after_time(connection, generation_id, view, end_ms)
-        if previous is None and following is None:
-            return None  # この窓について述べられる入力がない（未取得）
+        previous = reader.before_time(view, start_ms)
+        following = reader.at_or_after_time(view, end_ms)
         low = 1 if previous is None else previous.height
         high = following.height if following is not None else low
-        unassigned = unassigned_heads(connection, generation_id, view, low, high)
+        unassigned = reader.unassigned(view, low, high)
     return WindowInput(
         start_ms=start_ms,
         end_ms=end_ms,
@@ -124,7 +123,7 @@ def window_input(
         previous=previous,
         following=following,
         span_unassigned=unassigned,
-        transactions=transaction_facts(connection, blocks),
+        transactions=reader.transactions(blocks),
     )
 
 
@@ -158,31 +157,49 @@ def _window_coverage(window: WindowInput, result: BaseWindow) -> dict[str, objec
     }
 
 
+type WindowKey = tuple[Finality, int]
+"""(系列の確定区分, 開始時刻)。"""
+
+
 @dataclass(frozen=True, slots=True)
-class WindowOutcome:
+class BaseWindowPlan:
+    """基礎窓1個の再計算結果。入力も採用先もない窓は `aggregates` が空。"""
+
     start_ms: int
     finality: Finality
-    completeness: Completeness | None
-    outcomes: Mapping[str, AdoptOutcome]
+    quality: WindowQuality | None
+    aggregates: Mapping[str, AggregatePlan]
+    values: Mapping[str, object]
 
 
-def recompute_base_window(
-    connection: sqlite3.Connection,
-    generation_id: bytes,
+def _has_base_head(connection: sqlite3.Connection, key: SeriesKey, start_ms: int) -> bool:
+    period_id = find_period(connection, key, start_ms, start_ms + BASE_WINDOW_MS, PERIOD_BASE)
+    return period_id is not None and read_head(connection, period_id) is not None
+
+
+def plan_base_window(
+    reader: HeadReader,
     finality: Finality,
     boundary: tuple[int, int] | None,
     start_ms: int,
-    run_id: str,
-    now_ms: int,
     evidence: Mapping[str, object],
-) -> WindowOutcome:
-    """基礎窓1個を現行headから再構成し、中間値ごとに採用する（同一内容なら改訂なし）。"""
+) -> BaseWindowPlan:
+    """基礎窓1個を現行headから再構成し、中間値ごとの候補を作る（同一内容なら改訂しない）。"""
     if start_ms % BASE_WINDOW_MS:
         raise ValueError("window start not aligned")
+    generation_id = reader.generation_id
     view = view_for(finality, boundary)
-    window = window_input(connection, generation_id, view, start_ms)
-    if window is None:
-        return WindowOutcome(start_ms, finality, None, {})
+    window = window_input(reader, view, start_ms)
+    if (
+        not window.blocks
+        and window.previous is None
+        and window.following is None
+        and not _has_base_head(
+            reader.connection, base_series(generation_id, ACC_BLOCK, finality), start_ms
+        )
+    ):
+        # この窓について述べられる入力がない（未取得）。採用先があれば、欠損として置き換える。
+        return BaseWindowPlan(start_ms, finality, None, {}, {})
     result = accumulate_window(window)
     coverage = _window_coverage(window, result)
     manifest = _manifest(window)
@@ -206,16 +223,11 @@ def recompute_base_window(
         ACC_TRANSACTION: result.transactions,
         ACC_FEE: result.fees,
     }
-    outcomes: dict[str, AdoptOutcome] = {}
+    aggregates: dict[str, AggregatePlan] = {}
     for accumulator, value in parts.items():
         payload, bins = encode_accumulator(value)
         completeness, codes = accumulator_quality(
             accumulator, value, result.quality.completeness, result.quality.codes
-        )
-        key = base_series(generation_id, accumulator, finality)
-        series_id = ensure_series(connection, key)
-        period_id = ensure_period(
-            connection, series_id, key, start_ms, start_ms + BASE_WINDOW_MS, PERIOD_BASE
         )
         candidate = AggregateCandidate(
             acquisition=Acquisition.ACQUIRED,
@@ -226,16 +238,15 @@ def recompute_base_window(
             inputs=(block_input,),
             bins=bins,
         )
-        outcomes[accumulator] = adopt_aggregate(
-            connection, period_id, finality, candidate, run_id, now_ms
+        aggregates[accumulator] = plan_aggregate(
+            reader.connection,
+            base_series(generation_id, accumulator, finality),
+            start_ms,
+            start_ms + BASE_WINDOW_MS,
+            PERIOD_BASE,
+            candidate,
         )
-    resolve_pending(
-        connection,
-        generation_id,
-        "base_window",
-        {"start_ms": start_ms, "finality": finality.value},
-    )
-    return WindowOutcome(start_ms, finality, result.quality.completeness, outcomes)
+    return BaseWindowPlan(start_ms, finality, result.quality, aggregates, parts)
 
 
 # ---- 30分標準統計 -----------------------------------------------------------------------------
@@ -261,7 +272,25 @@ class _Half:
     value: object | None
 
 
-def _half(connection: sqlite3.Connection, key: SeriesKey, accumulator: str, start_ms: int) -> _Half:
+def _half(
+    connection: sqlite3.Connection,
+    key: SeriesKey,
+    accumulator: str,
+    start_ms: int,
+    planned: BaseWindowPlan | None,
+) -> _Half:
+    """基礎窓の採用中間値。同じ計画で採用する候補があれば、それを採用後の値として使う。"""
+    aggregate = None if planned is None else planned.aggregates.get(accumulator)
+    if aggregate is not None and aggregate.outcome is AdoptOutcome.ADOPTED:
+        assert planned is not None and planned.quality is not None
+        return _Half(
+            start_ms,
+            aggregate.revision,
+            aggregate.candidate.content_digest,
+            planned.quality.completeness,
+            planned.quality.codes,
+            planned.values[accumulator],
+        )
     period_id = find_period(connection, key, start_ms, start_ms + BASE_WINDOW_MS, PERIOD_BASE)
     head = None if period_id is None else read_head(connection, period_id)
     if head is None:
@@ -278,48 +307,37 @@ def _half(connection: sqlite3.Connection, key: SeriesKey, accumulator: str, star
     )
 
 
-def recompute_standard_period(
+@dataclass(frozen=True, slots=True)
+class PeriodPlan:
+    """30分固定窓1個の再計算結果。`deferred` は基礎窓の再計算待ちが残るため採用しないことを示す。"""
+
+    start_ms: int
+    finality: Finality
+    deferred: bool
+    aggregates: Mapping[str, AggregatePlan]
+
+
+def plan_standard_period(
     connection: sqlite3.Connection,
     generation_id: bytes,
     finality: Finality,
     start_ms: int,
-    run_id: str,
-    now_ms: int,
     evidence: Mapping[str, object],
-) -> dict[str, AdoptOutcome]:
-    """30分固定窓の各指標を、2個の基礎窓の採用中間値から合成して採用する。
+    windows: Mapping[WindowKey, BaseWindowPlan],
+) -> PeriodPlan:
+    """30分固定窓の各指標を、2個の基礎窓の採用中間値から合成する。
 
-    基礎窓の再計算待ちが残る場合は採用せず、指標期間を再計算待ちに登録する（未修復の値を現行の
-    正常値にしない）。基礎窓がどちらもなければ何も作らない。
+    基礎窓がどちらもなければ何も作らない。
     """
     if start_ms % STANDARD_WINDOW_MS:
         raise ValueError("period start not aligned")
-    first, second = halves(start_ms)
-    outcomes: dict[str, AdoptOutcome] = {}
-    pending = any(
-        is_pending(
-            connection,
-            generation_id,
-            "base_window",
-            {"start_ms": half, "finality": finality.value},
-        )
-        for half in (first, second)
-    )
-    target = {"start_ms": start_ms, "finality": finality.value}
-    if pending:
-        register_pending(
-            connection,
-            generation_id,
-            "metric_period",
-            target,
-            run_id,
-            "recomputation_pending",
-            now_ms,
-        )
-        return outcomes
+    aggregates: dict[str, AggregatePlan] = {}
     for accumulator in ACCUMULATORS:
         key = base_series(generation_id, accumulator, finality)
-        parts = [_half(connection, key, accumulator, half) for half in (first, second)]
+        parts = [
+            _half(connection, key, accumulator, half, windows.get((finality, half)))
+            for half in halves(start_ms)
+        ]
         available = [part.value for part in parts if part.value is not None]
         if not available:
             continue
@@ -342,16 +360,6 @@ def recompute_standard_period(
             if metric.accumulator != accumulator:
                 continue
             value = compute_metric(metric, merged, states, codes)
-            series = metric_series(generation_id, metric, finality)
-            series_id = ensure_series(connection, series)
-            period_id = ensure_period(
-                connection,
-                series_id,
-                series,
-                start_ms,
-                start_ms + STANDARD_WINDOW_MS,
-                PERIOD_STANDARD,
-            )
             candidate = AggregateCandidate(
                 acquisition=Acquisition.ACQUIRED,
                 completeness=value.completeness,
@@ -364,15 +372,140 @@ def recompute_standard_period(
                 evidence=dict(evidence),
                 inputs=inputs,
             )
-            outcomes[metric.metric_id] = adopt_aggregate(
-                connection, period_id, finality, candidate, run_id, now_ms
+            aggregates[metric.metric_id] = plan_aggregate(
+                connection,
+                metric_series(generation_id, metric, finality),
+                start_ms,
+                start_ms + STANDARD_WINDOW_MS,
+                PERIOD_STANDARD,
+                candidate,
             )
-    resolve_pending(connection, generation_id, "metric_period", target)
-    return outcomes
+    return PeriodPlan(start_ms, finality, False, aggregates)
 
 
 def standard_periods(base_starts: Iterable[int]) -> list[int]:
     return sorted({start // STANDARD_WINDOW_MS * STANDARD_WINDOW_MS for start in base_starts})
+
+
+# ---- 再計算の計画と反映 ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class RecomputationPlan:
+    """再計算1回分の候補。`deferred` は今回処理しない窓で、再計算待ちにする。"""
+
+    windows: tuple[BaseWindowPlan, ...]
+    deferred: tuple[WindowKey, ...]
+    periods: tuple[PeriodPlan, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RecomputationResult:
+    windows: Mapping[WindowKey, dict[str, AdoptOutcome]] = field(default_factory=dict)
+    periods: Mapping[WindowKey, dict[str, AdoptOutcome]] = field(default_factory=dict)
+
+
+def _window_target(finality: Finality, start_ms: int) -> dict[str, object]:
+    return {"start_ms": start_ms, "finality": finality.value}
+
+
+def pending_windows(
+    connection: sqlite3.Connection, generation_id: bytes, target_kind: str
+) -> list[WindowKey]:
+    """再計算待ちの窓・期間（登録順）。"""
+    return [
+        (Finality(str(item.target["finality"])), int(str(item.target["start_ms"])))
+        for item in list_pending(connection, generation_id, target_kind)
+    ]
+
+
+def plan_recomputation(
+    reader: HeadReader,
+    boundary: tuple[int, int],
+    evidence: Mapping[str, object],
+    targets: Sequence[WindowKey],
+    limit: int | None,
+    periods: Iterable[WindowKey] = (),
+) -> RecomputationPlan:
+    """基礎窓 `targets` を順に再計算し、依存する30分統計の候補を作る（読取りだけ）。
+
+    `limit` を超える窓は計算せず、再計算待ちにする。`periods` は追加で計算し直す30分統計。基礎窓の
+    再計算待ちが残る30分統計は採用しない（未修復の値を現行の正常値にしない）。
+    """
+    connection, generation_id = reader.connection, reader.generation_id
+    ordered = tuple(dict.fromkeys(targets))
+    count = len(ordered) if limit is None else limit
+    windows = {
+        (finality, start): plan_base_window(reader, finality, boundary, start, evidence)
+        for finality, start in ordered[:count]
+    }
+    deferred = ordered[count:]
+    waiting = (
+        set(pending_windows(connection, generation_id, "base_window")) - windows.keys()
+    ) | set(deferred)
+    keys = [
+        (finality, period)
+        for finality in (Finality.FINALIZED, Finality.PROVISIONAL)
+        for period in standard_periods(start for key, start in ordered if key is finality)
+    ]
+    plans: list[PeriodPlan] = []
+    for finality, start in dict.fromkeys((*keys, *periods)):
+        if any((finality, half) in waiting for half in halves(start)):
+            plans.append(PeriodPlan(start, finality, True, {}))
+        else:
+            plans.append(
+                plan_standard_period(connection, generation_id, finality, start, evidence, windows)
+            )
+    return RecomputationPlan(tuple(windows.values()), deferred, tuple(plans))
+
+
+def apply_recomputation(
+    connection: sqlite3.Connection,
+    generation_id: bytes,
+    plan: RecomputationPlan,
+    run_id: str,
+    now_ms: int,
+) -> RecomputationResult:
+    """候補の採用と再計算待ちの登録・解除を、呼出側の書込みトランザクション内で行う。"""
+    ensure_definitions(connection)
+    windows: dict[WindowKey, dict[str, AdoptOutcome]] = {}
+    periods: dict[WindowKey, dict[str, AdoptOutcome]] = {}
+    for finality, start in plan.deferred:
+        register_pending(
+            connection,
+            generation_id,
+            "base_window",
+            _window_target(finality, start),
+            run_id,
+            "budget_exhausted",
+            now_ms,
+        )
+    for window in plan.windows:
+        windows[(window.finality, window.start_ms)] = {
+            name: apply_aggregate(connection, aggregate, run_id, now_ms)
+            for name, aggregate in window.aggregates.items()
+        }
+        target = _window_target(window.finality, window.start_ms)
+        resolve_pending(connection, generation_id, "base_window", target)
+    for period in plan.periods:
+        target = _window_target(period.finality, period.start_ms)
+        if period.deferred:
+            register_pending(
+                connection,
+                generation_id,
+                "metric_period",
+                target,
+                run_id,
+                "recomputation_pending",
+                now_ms,
+            )
+        else:
+            resolve_pending(connection, generation_id, "metric_period", target)
+        periods[(period.finality, period.start_ms)] = {
+            name: apply_aggregate(connection, aggregate, run_id, now_ms)
+            for name, aggregate in period.aggregates.items()
+        }
+    return RecomputationResult(windows, periods)
 
 
 # ---- 内部参照 ---------------------------------------------------------------------------------
@@ -400,29 +533,25 @@ def read_standard_metric(
     finality: Finality,
     start_ms: int,
 ) -> StoredMetric | None:
-    """30分固定窓の採用済み指標を読む（読取りトランザクション内で使う。書込みはしない）。"""
+    """30分固定窓の採用済み指標を、再計算待ちと同じスナップショットで読む。"""
     metric = METRICS_BY_ID[metric_id]
     key = metric_series(generation_id, metric, finality)
-    period_id = find_period(
-        connection, key, start_ms, start_ms + STANDARD_WINDOW_MS, PERIOD_STANDARD
-    )
-    head = None if period_id is None else read_head(connection, period_id)
+    with consistent_read(connection):
+        period_id = find_period(
+            connection, key, start_ms, start_ms + STANDARD_WINDOW_MS, PERIOD_STANDARD
+        )
+        head = None if period_id is None else read_head(connection, period_id)
+        pending = is_pending(
+            connection, generation_id, "metric_period", _window_target(finality, start_ms)
+        ) or any(
+            is_pending(connection, generation_id, "base_window", _window_target(finality, half))
+            for half in halves(start_ms)
+        )
     if head is None:
         return None
     population = head.coverage.get("population", {})
     codes = head.coverage.get("codes", [])
     assert isinstance(population, dict) and isinstance(codes, list)
-    pending = is_pending(
-        connection,
-        generation_id,
-        "metric_period",
-        {"start_ms": start_ms, "finality": finality.value},
-    ) or any(
-        is_pending(
-            connection, generation_id, "base_window", {"start_ms": half, "finality": finality.value}
-        )
-        for half in halves(start_ms)
-    )
     return StoredMetric(
         metric_id=metric_id,
         finality=finality,
@@ -436,17 +565,29 @@ def read_standard_metric(
     )
 
 
+class StoredBaseWindow(NamedTuple):
+    """採用済み基礎窓の中間値1件。`pending` が真なら再計算待ちで、現行正常値として使わない。"""
+
+    head: AggregateHead
+    value: object
+    pending: bool
+
+
 def read_base_window(
     connection: sqlite3.Connection,
     generation_id: bytes,
     accumulator: str,
     finality: Finality,
     start_ms: int,
-):
-    """採用済み基礎窓の中間値（復元済み）と品質。なければNone。"""
+) -> StoredBaseWindow | None:
+    """採用済み基礎窓の中間値（復元済み）と品質を、再計算待ちと同じスナップショットで読む。"""
     key = base_series(generation_id, accumulator, finality)
-    period_id = find_period(connection, key, start_ms, start_ms + BASE_WINDOW_MS, PERIOD_BASE)
-    head = None if period_id is None else read_head(connection, period_id)
+    with consistent_read(connection):
+        period_id = find_period(connection, key, start_ms, start_ms + BASE_WINDOW_MS, PERIOD_BASE)
+        head = None if period_id is None else read_head(connection, period_id)
+        pending = is_pending(
+            connection, generation_id, "base_window", _window_target(finality, start_ms)
+        )
     if head is None:
         return None
-    return head, decode_accumulator(accumulator, head.value, head.bins)
+    return StoredBaseWindow(head, decode_accumulator(accumulator, head.value, head.bins), pending)
