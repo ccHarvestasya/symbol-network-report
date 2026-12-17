@@ -24,6 +24,7 @@ from ..statistics.metrics import (
     METRICS,
     METRICS_BY_ID,
     MetricDefinition,
+    accumulator_quality,
     compute_metric,
 )
 from ..statistics.payload import decode_accumulator, decode_metric_value, encode_accumulator
@@ -152,7 +153,8 @@ def _window_coverage(window: WindowInput, result: BaseWindow) -> dict[str, objec
         else list(quality.provisional_heights),
         "previous": _ref(window.previous),
         "following": _ref(window.following),
-        "codes": list(quality.codes),
+        # 時刻境界だけの品質。30分統計は、これと中間値から指標ごとの品質を求める。
+        "boundary": {"completeness": quality.completeness.value, "codes": list(quality.codes)},
     }
 
 
@@ -207,6 +209,9 @@ def recompute_base_window(
     outcomes: dict[str, AdoptOutcome] = {}
     for accumulator, value in parts.items():
         payload, bins = encode_accumulator(value)
+        completeness, codes = accumulator_quality(
+            accumulator, value, result.quality.completeness, result.quality.codes
+        )
         key = base_series(generation_id, accumulator, finality)
         series_id = ensure_series(connection, key)
         period_id = ensure_period(
@@ -214,9 +219,9 @@ def recompute_base_window(
         )
         candidate = AggregateCandidate(
             acquisition=Acquisition.ACQUIRED,
-            completeness=result.quality.completeness,
+            completeness=completeness,
             value=payload,
-            coverage=coverage,
+            coverage={**coverage, "codes": list(codes)},
             evidence=dict(evidence),
             inputs=(block_input,),
             bins=bins,
@@ -246,6 +251,8 @@ def _encode_value(value: object) -> object:
 
 @dataclass(frozen=True, slots=True)
 class _Half:
+    """基礎窓1個の採用中間値。`completeness`/`codes` は時刻境界の品質。"""
+
     start_ms: int
     revision: int | None
     content_digest: bytes | None
@@ -259,14 +266,14 @@ def _half(connection: sqlite3.Connection, key: SeriesKey, accumulator: str, star
     head = None if period_id is None else read_head(connection, period_id)
     if head is None:
         return _Half(start_ms, None, None, Completeness.GAP, ("block_missing",), None)
-    codes = head.coverage.get("codes", [])
-    assert isinstance(codes, list)
+    boundary = head.coverage["boundary"]
+    assert isinstance(boundary, dict)
     return _Half(
         start_ms,
         head.revision,
         head.content_digest,
-        head.completeness,
-        tuple(str(code) for code in codes),
+        Completeness(boundary["completeness"]),
+        tuple(str(code) for code in boundary["codes"]),
         decode_accumulator(accumulator, head.value, head.bins),
     )
 

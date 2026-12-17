@@ -26,6 +26,9 @@ TOP_LEVEL = "top_level"
 EMBEDDED = "embedded"
 MISSING_KEY = "missing"
 
+FEE_RECONCILIATION = "fee_reconciliation"
+"""矛盾の項目名: 再取得した内容で、ブロック手数料と取引別実支払の照合が成立しない。"""
+
 
 @dataclass(frozen=True, slots=True)
 class BlockFact:

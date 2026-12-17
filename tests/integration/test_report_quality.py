@@ -10,7 +10,13 @@ from support.fake_chain import EPOCH_ADJUSTMENT, FakeChain, h32
 from support.report_flow import prepare, settings_candidate, start
 from symbol_network_report.core.quality import Completeness, Finality
 from symbol_network_report.core.ranges import HeightRange
-from symbol_network_report.operations.aggregation import read_standard_metric
+from symbol_network_report.operations.aggregation import read_base_window, read_standard_metric
+from symbol_network_report.statistics.metrics import (
+    ACC_BLOCK,
+    ACC_DIFFICULTY,
+    ACC_FEE,
+    ACC_TRANSACTION,
+)
 from symbol_network_report.storage.chain import adopt_settings_range, save_settings_candidate
 from symbol_network_report.storage.progress import current_coverage, list_pending, load_cursor
 from symbol_network_report.storage.transaction import write_transaction
@@ -309,6 +315,204 @@ def test_finalized_supplement_is_adopted(writer, chain):
     assert states(writer, flow, "fee.total", "fee.transaction_paid_total") == {
         Completeness.COMPLETE
     }
+
+
+# ---- ブロック手数料と取引別実支払の照合不一致 ------------------------------------------------------
+
+FEE_IDS = ("fee.total", "fee.transaction_paid_total", "fee.transaction_mean")
+MULTIPLIER_IDS = ("fee.multiplier_distribution_all", "fee.multiplier_distribution_nonempty")
+
+
+def base(writer, flow, accumulator=ACC_FEE, half=0, finality=FINALIZED):
+    """15分基礎窓の (完全性, 理由コード, 中間値)。高10は前半の窓に入る。"""
+    head, value = read_base_window(
+        writer, flow.generation_id, accumulator, finality, FIRST + half * 900_000
+    )
+    return head.completeness, tuple(head.coverage["codes"]), value
+
+
+def stored_fee(writer, height, finality=FINALIZED):
+    return writer.execute(
+        "SELECT r.total_fee FROM block_heads h JOIN block_revisions r USING (block_revision_id) "
+        "WHERE h.height = ? AND h.finality = ?",
+        (height, finality.value),
+    ).fetchone()[0]
+
+
+def test_initial_fee_mismatch_reaches_both_windows_without_correction(writer, chain):
+    original = int(chain.blocks[10]["meta"]["totalFee"])
+    raw_total = sum(int(chain.blocks[h]["meta"]["totalFee"]) for h in range(1, 45))
+    chain.blocks[10]["meta"]["totalFee"] = Int64(7)
+    flow = begin(writer, chain)
+    adoption = flow.adopt(HeightRange(1, 60), FINALIZED)
+    assert adoption.conflict_heights == ()  # 採用済みの値との矛盾ではない
+    for metric_id in FEE_IDS:
+        fee = metric(writer, flow, metric_id)
+        assert fee.completeness is Completeness.MISMATCH and fee.codes == ("fee_mismatch",)
+        assert fee.population["fee_mismatch_blocks"] == 1 and not fee.pending
+    # どちらの原値も、もう一方で補正・置換しない。
+    assert metric(writer, flow, "fee.total").value == raw_total - original + 7
+    assert metric(writer, flow, "fee.transaction_paid_total").value == raw_total
+    assert int(stored_fee(writer, 10)) == 7
+    # 15分窓は不一致を含む窓だけ、手数料の中間値だけを不一致にする。
+    state, codes, fees = base(writer, flow)
+    assert state is Completeness.MISMATCH and codes == ("fee_mismatch",)
+    assert fees.fee_mismatch_block_count == 1
+    assert base(writer, flow, half=1)[:2] == (Completeness.COMPLETE, ())
+    for accumulator in (ACC_BLOCK, ACC_DIFFICULTY, ACC_TRANSACTION):
+        assert base(writer, flow, accumulator)[:2] == (Completeness.COMPLETE, ())
+    # 照合に依存しない指標には波及させない。
+    assert states(writer, flow, *MULTIPLIER_IDS, "block.count", "transaction.total_count") == {
+        Completeness.COMPLETE
+    }
+
+
+def test_fee_mismatch_is_reported_together_with_missing_fee(writer, chain):
+    chain.blocks[10]["meta"]["totalFee"] = Int64(7)
+    chain.blocks[12]["meta"].pop("totalFee")
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    total = metric(writer, flow, "fee.total")
+    assert total.completeness is Completeness.MISMATCH
+    assert set(total.codes) == {"field_missing", "fee_mismatch"}
+
+
+def test_unverifiable_fee_does_not_invalidate_block_fee(writer, chain):
+    """照合できないだけならブロック原値は有効。未照合の件数は記録する（統計設計3.5）。"""
+    chain.blocks[10]["block"].pop("feeMultiplier")
+    top_level(chain, 12)["meta"].pop("index")
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    total = metric(writer, flow, "fee.total")
+    assert (total.completeness, total.codes) == (Completeness.COMPLETE, ())
+    assert (total.population["detail_blocks"], total.population["fee_unverified_blocks"]) == (43, 1)
+    assert base(writer, flow)[0] is Completeness.COMPLETE
+
+
+@pytest.mark.parametrize("changed", ["total_fee", "size", "multiplier"])
+def test_refetched_fee_mismatch_is_detected_and_released(writer, chain, changed):
+    """再取得で照合の不一致を確認したら、どの入力が変わっても総和と実支払をともに不一致にする。"""
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    before = {metric_id: metric(writer, flow, metric_id).value for metric_id in FEE_IDS}
+    document, key = {
+        "total_fee": (chain.blocks[10]["meta"], "totalFee"),
+        "size": (top_level(chain, 10)["transaction"], "size"),
+        "multiplier": (chain.blocks[10]["block"], "feeMultiplier"),
+    }[changed]
+    original = document[key]
+    document[key] = type(original)(int(original) + 1)
+    adoption = start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert adoption.conflict_heights == (10,)
+    for metric_id in FEE_IDS:
+        fee = metric(writer, flow, metric_id)
+        assert fee.value == before[metric_id]
+        assert fee.completeness is Completeness.MISMATCH and CONFLICT in fee.codes
+    state, codes, _ = base(writer, flow)
+    assert state is Completeness.MISMATCH and CONFLICT in codes
+    assert base(writer, flow, half=1)[0] is Completeness.COMPLETE
+    revisions = counts(writer)
+    start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert counts(writer) == revisions
+    # 照合できない部分取得では解除しない。
+    removed = document.pop(key)
+    start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert states(writer, flow, *FEE_IDS) == {Completeness.MISMATCH}
+    assert base(writer, flow)[0] is Completeness.MISMATCH
+    # 保存済みの値と一致し、照合も成立した再取得で両方の窓を解除する。
+    document[key] = type(removed)(int(original))
+    assert start(writer, chain).adopt(HeightRange(1, 60), FINALIZED).conflict_heights == ()
+    assert states(writer, flow, *FEE_IDS) == {Completeness.COMPLETE}
+    assert {metric_id: metric(writer, flow, metric_id).value for metric_id in FEE_IDS} == before
+    assert base(writer, flow)[:2] == (Completeness.COMPLETE, ())
+
+
+def test_supplement_that_enables_reconciliation_detects_mismatch(writer, chain):
+    """初回は照合できず、不足項目の補完で初めて不一致が分かる場合。"""
+    chain.blocks[10]["meta"].pop("totalFee")
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    assert metric(writer, flow, "fee.total").completeness is Completeness.PARTIAL
+    chain.blocks[10]["meta"]["totalFee"] = Int64(7)
+    assert start(writer, chain).adopt(HeightRange(1, 60), FINALIZED).conflict_heights == ()
+    for metric_id in FEE_IDS:
+        fee = metric(writer, flow, metric_id)
+        assert fee.completeness is Completeness.MISMATCH and fee.codes == ("fee_mismatch",)
+    assert base(writer, flow)[0] is Completeness.MISMATCH
+
+
+def test_finalized_initial_fee_mismatch_is_not_released_without_approval(writer, chain):
+    """確定済みの不一致は、取得元が照合の成立する値に変わっても自動で訂正・解除しない。"""
+    original = chain.blocks[10]["meta"]["totalFee"]
+    chain.blocks[10]["meta"]["totalFee"] = Int64(7)
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 60), FINALIZED)
+    before, revisions = metric(writer, flow, "fee.total"), counts(writer)
+    start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    assert metric(writer, flow, "fee.total") == before and counts(writer) == revisions
+
+    chain.blocks[10]["meta"]["totalFee"] = original
+    assert start(writer, chain).adopt(HeightRange(1, 60), FINALIZED).conflict_heights == (10,)
+    total = metric(writer, flow, "fee.total")
+    assert total.value == before.value and int(stored_fee(writer, 10)) == 7
+    assert total.completeness is Completeness.MISMATCH
+    assert set(total.codes) == {"fee_mismatch", CONFLICT}
+    assert set(base(writer, flow)[1]) == {"fee_mismatch", CONFLICT}
+
+    # 元の値の再取得では矛盾の記録だけが消え、照合の不一致は残る。
+    chain.blocks[10]["meta"]["totalFee"] = Int64(7)
+    start(writer, chain).adopt(HeightRange(1, 60), FINALIZED)
+    total = metric(writer, flow, "fee.total")
+    assert (total.completeness, total.codes) == (Completeness.MISMATCH, ("fee_mismatch",))
+
+
+def test_provisional_fee_mismatch_is_released_by_reconciled_refetch(writer):
+    """暫定は最新の見え方なので、照合の成立する再取得で解除する。部分取得では解除しない。"""
+    chain = FakeChain()
+    original = chain.blocks[22]["meta"]["totalFee"]
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 20), FINALIZED)
+    flow.adopt(HeightRange(21, 25), PROVISIONAL)
+    expected = metric(writer, flow, "fee.total", PROVISIONAL)
+    assert "fee_mismatch" not in expected.codes
+
+    chain.blocks[22]["meta"]["totalFee"] = Int64(7)
+    start(writer, chain).adopt(HeightRange(21, 25), PROVISIONAL)
+    total = metric(writer, flow, "fee.total", PROVISIONAL)
+    assert total.completeness is Completeness.MISMATCH and "fee_mismatch" in total.codes
+    assert total.value == expected.value - int(original) + 7
+    # 高22は後半の15分窓に入る。確定系列には影響しない。
+    assert base(writer, flow, half=1, finality=PROVISIONAL)[0] is Completeness.MISMATCH
+    assert "fee_mismatch" not in metric(writer, flow, "fee.total").codes
+
+    chain.blocks[22]["meta"].pop("totalFee")
+    start(writer, chain).adopt(HeightRange(21, 25), PROVISIONAL)
+    assert "fee_mismatch" in metric(writer, flow, "fee.total", PROVISIONAL).codes
+
+    chain.blocks[22]["meta"]["totalFee"] = original
+    start(writer, chain).adopt(HeightRange(21, 25), PROVISIONAL)
+    total = metric(writer, flow, "fee.total", PROVISIONAL)
+    assert (total.value, total.completeness, total.codes) == (
+        expected.value,
+        expected.completeness,
+        expected.codes,
+    )
+    assert "fee_mismatch" not in base(writer, flow, half=1, finality=PROVISIONAL)[1]
+
+
+def test_provisional_fee_mismatch_is_released_by_reconciled_finalization(writer):
+    chain = FakeChain()
+    chain.blocks[22]["meta"]["totalFee"] = Int64(7)
+    flow = begin(writer, chain)
+    flow.adopt(HeightRange(1, 20), FINALIZED)
+    flow.adopt(HeightRange(21, 25), PROVISIONAL)
+    assert "fee_mismatch" in metric(writer, flow, "fee.total", PROVISIONAL).codes
+    later = FakeChain(finalized=25)
+    adoption = start(writer, later).adopt(HeightRange(21, 25), FINALIZED)
+    assert adoption.conflict_heights == ()
+    for finality in (FINALIZED, PROVISIONAL):
+        assert "fee_mismatch" not in metric(writer, flow, "fee.total", finality).codes
+        assert "fee_mismatch" not in base(writer, flow, half=1, finality=finality)[1]
 
 
 # ---- 指摘6: 暫定の部分取得・再取得でのcoverageと明細の整合 -----------------------------------------

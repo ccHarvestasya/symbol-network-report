@@ -14,6 +14,7 @@ from ..core.canonical import domain_digest
 from ..core.quality import Completeness
 from .basic import (
     EMBEDDED,
+    FEE_RECONCILIATION,
     TOP_LEVEL,
     BlockWindow,
     DifficultyWindow,
@@ -370,9 +371,22 @@ def _capacity(kind: str) -> Callable[[TransactionWindow], Computed]:
 
 
 def _fee_total(w: FeeWindow) -> Computed:
+    """ブロック手数料の総和。原値は取引別実支払で補正しない。
+
+    照合の不一致は依存結果として明示する。照合できないだけなら原値は有効で、件数だけを記録する
+    （統計設計3.5）。
+    """
     state, codes = _subset(w.fee_valid_count, w.block_count, "field_missing")
-    value = _known(w.fee_total, w.fee_valid_count, w.block_count)
-    return value, state, codes, {"blocks": w.block_count, "valid": w.fee_valid_count}
+    if w.fee_mismatch_block_count:
+        state, codes = Completeness.MISMATCH, (*codes, "fee_mismatch")
+    population = {
+        "blocks": w.block_count,
+        "valid": w.fee_valid_count,
+        "detail_blocks": w.detail_block_count,
+        "fee_mismatch_blocks": w.fee_mismatch_block_count,
+        "fee_unverified_blocks": w.fee_unverified_block_count,
+    }
+    return _known(w.fee_total, w.fee_valid_count, w.block_count), state, codes, population
 
 
 def _paid(kind: str) -> Callable[[FeeWindow], Computed]:
@@ -450,7 +464,7 @@ def _definition(
 
 
 _COUNT_FIELDS = ("top_level_count", "total_transaction_count", "transactions")
-_PAID_FIELDS = ("total_fee", "fee_multiplier", *_COUNT_FIELDS)
+_PAID_FIELDS = ("total_fee", "fee_multiplier", FEE_RECONCILIATION, *_COUNT_FIELDS)
 _DEPENDS: Mapping[str, tuple[str, ...]] = {
     "block.count": (),
     "block.count_by_type": ("block_type",),
@@ -484,7 +498,7 @@ _DEPENDS: Mapping[str, tuple[str, ...]] = {
     "transaction.capacity_utilization_max": ("block_type", *_COUNT_FIELDS),
     "transaction.capacity_full_block_count": ("block_type", *_COUNT_FIELDS),
     "transaction.capacity_full_block_ratio": ("block_type", *_COUNT_FIELDS),
-    "fee.total": ("total_fee",),
+    "fee.total": ("total_fee", FEE_RECONCILIATION),
     "fee.transaction_paid_total": _PAID_FIELDS,
     "fee.transaction_mean": _PAID_FIELDS,
     "fee.multiplier_distribution_all": ("fee_multiplier",),
@@ -655,3 +669,25 @@ def compute_metric(
         codes=tuple(dict.fromkeys((*window_codes, *codes))),
         population=population,
     )
+
+
+def accumulator_quality(
+    accumulator: str,
+    accumulated: object,
+    boundary: Completeness,
+    boundary_codes: tuple[str, ...],
+) -> tuple[Completeness, tuple[str, ...]]:
+    """基礎窓の中間値の品質。時刻境界の品質に、中間値から求める指標の不一致を加える。
+
+    項目の欠損・未照合は中間値の母数で示し、ここでは不一致だけを加える。指標の計算には、無関係な指標へ
+    波及させないため、この結果ではなく時刻境界の品質を使う。
+    """
+    state, codes = boundary, boundary_codes
+    for metric in METRICS:
+        if metric.accumulator != accumulator:
+            continue
+        value = compute_metric(metric, accumulated, (), ())
+        if value.completeness is Completeness.MISMATCH:
+            state = worst((state, Completeness.MISMATCH))
+            codes = (*codes, *value.codes)
+    return state, tuple(dict.fromkeys(codes))

@@ -32,6 +32,7 @@ from ..statistics.basic import (
     CAPACITY_UNVERIFIED,
     CAPACITY_VALID,
     EMBEDDED,
+    FEE_RECONCILIATION,
     TOP_LEVEL,
     BlockFact,
     TxFact,
@@ -513,6 +514,9 @@ def _compare(
     assert isinstance(old_statements, dict) and isinstance(new_statements, dict)
     if old_statements["complete"] is True and new_statements["complete"] is False:
         conflicts.add("statements")
+    if conflicts and before["fee_verified"] is not False and after["fee_verified"] is False:
+        # 採用済みの明細では照合が成立していても、再取得した内容では成立しない。
+        conflicts.add(FEE_RECONCILIATION)
     return frozenset(conflicts), lost
 
 
@@ -523,6 +527,9 @@ def _verified_again(name: str, candidate: BlockCandidate) -> bool:
     if name == "statements":
         statements = candidate.evidence["statements"]
         return isinstance(statements, dict) and statements["complete"] is True
+    if name == FEE_RECONCILIATION:
+        transactions = candidate.evidence["transactions"]
+        return isinstance(transactions, dict) and transactions["fee_verified"] is True
     return candidate.columns[name] is not None
 
 
@@ -539,6 +546,8 @@ def _conflicted(
         observed[name] = candidate.columns[name]
     for name in found & {"transactions", "statements"}:
         observed[name] = candidate.evidence[name]
+    if FEE_RECONCILIATION in found:
+        observed[FEE_RECONCILIATION] = False
     evidence = {
         **old.evidence,
         "conflict": {"fields": sorted(found | pending), "observed": observed},
