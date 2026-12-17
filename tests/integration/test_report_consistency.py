@@ -343,6 +343,70 @@ def test_empty_windows_follow_new_heights_when_time_order_is_reversed(writer):
         assert stored.head.coverage["previous"][0] == "24"
 
 
+def distant_chain(finalized, height=30):
+    """高23と高18の時刻が空の30分窓SECONDを挟み、間の高19〜22の時刻がさらに後（THIRDの次）にあるチェーン。"""
+    chain = FakeChain(height=height, finalized=finalized)
+    for number in range(18, height + 1):
+        offset = 2 * HALF_HOUR if number == 18 else 3 * HALF_HOUR
+        timestamp = 22 * 30_000 if number == 23 else offset + number * 1000
+        chain.blocks[number]["block"]["timestamp"] = Int64(timestamp)
+    return chain
+
+
+def distant_windows(writer, flow, finality):
+    """空の2つの15分窓と30分統計が、時刻不明の高を理由に持つか、再計算待ちか。"""
+    halves = [
+        base(writer, flow, finality=finality, start_ms=start)
+        for start in (SECOND, SECOND + HALF_HOUR // 2)
+    ]
+    for half in halves:
+        coverage = half.head.coverage
+        assert (coverage["previous"][0], coverage["following"][0]) == ("23", "18")
+    period = metric(writer, flow, "block.count", finality, SECOND)
+    assert all(item.head.completeness is not Completeness.COMPLETE for item in halves)
+    assert period.completeness is not Completeness.COMPLETE
+    return (
+        [
+            "time_unassigned" in codes
+            for codes in (*(half.head.coverage["codes"] for half in halves), period.codes)
+        ],
+        [item.pending for item in (*halves, period)],
+    )
+
+
+@pytest.mark.parametrize("limit", [None, 0])
+@pytest.mark.parametrize("finality", [FINALIZED, PROVISIONAL])
+def test_distant_empty_windows_follow_assigned_time(writer, finality, limit):
+    """時刻が不明だった高の時刻を補完したら、その高を確認範囲に含む離れた空の窓も更新する。"""
+    chain = distant_chain(30 if finality is FINALIZED else 17)
+    block = chain.blocks[21]["block"]
+    original, block["timestamp"] = block["timestamp"], Int64(-1)
+    flow = begin(writer, chain)
+    if finality is PROVISIONAL:
+        flow.adopt(HeightRange(1, 17), FINALIZED)
+    flow.adopt(HeightRange(1 if finality is FINALIZED else 18, 25), finality)
+    assert distant_windows(writer, flow, finality) == ([True] * 3, [False] * 3)
+    block["timestamp"] = original
+    flow.adopt(HeightRange(21, 21), finality, window_limit=limit)
+    if limit == 0:
+        assert distant_windows(writer, flow, finality)[1] == [True] * 3
+        while recompute_pending(writer, flow.context, 1, 100):
+            pass
+    assert distant_windows(writer, flow, finality) == ([False] * 3, [False] * 3)
+
+
+def test_distant_empty_windows_follow_new_height_without_time(writer):
+    """時刻が不明な高を新たに採用したときも、離れた空の窓へ反映する。"""
+    chain = distant_chain(30)
+    chain.blocks[21]["block"]["timestamp"] = Int64(-1)
+    flow = begin(writer, chain)
+    for chunk in (HeightRange(1, 17), HeightRange(22, 25), HeightRange(18, 20)):
+        flow.adopt(chunk, FINALIZED)
+    assert distant_windows(writer, flow, FINALIZED) == ([False] * 3, [False] * 3)
+    flow.adopt(HeightRange(21, 21), FINALIZED)
+    assert distant_windows(writer, flow, FINALIZED) == ([True] * 3, [False] * 3)
+
+
 def test_unverified_windows_do_not_consume_recomputation_budget(writer):
     flow = provisional_flow(writer)
     later = start(writer, FakeChain(height=70, finalized=25))

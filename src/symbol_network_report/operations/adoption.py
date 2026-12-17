@@ -373,6 +373,23 @@ def _existing_windows(
     )
 
 
+def _crossing_windows(
+    reader: HeadReader, view: HeadView, finality: Finality, ranges: Iterable[HeightRange]
+) -> set[int]:
+    """時刻不明の有無を調べる高さに `ranges` を含み得る、採用済みの窓。
+
+    時刻順が高さ順と逆転していると、範囲のheadやその前後とは時刻が離れた窓も、その高さを挟む。
+    """
+    series = base_series(reader.generation_id, ACC_BLOCK, finality)
+    return {
+        start
+        for first, last in reader.spans_crossing(view, ranges)
+        for start in period_starts(
+            reader.connection, series, None if first is None else base_window_start(first), last
+        )
+    }
+
+
 def _time(fact: BlockFact) -> int:
     assert fact.timestamp_utc_ms is not None
     return fact.timestamp_utc_ms
@@ -409,6 +426,8 @@ def _targets(
             ]
             rng = HeightRange(min(heights), max(heights))
             starts.update(_existing_windows(reader, view, finality, rng, times))
+            ranges.extend(_span(c.height for c in selected if c.assignment_changed))
+        starts |= _crossing_windows(reader, view, finality, ranges)
         targets.extend((finality, start) for start in sorted(starts))
     return targets, unassigned
 

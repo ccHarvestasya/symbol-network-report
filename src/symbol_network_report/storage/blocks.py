@@ -15,6 +15,7 @@ import sqlite3
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from heapq import merge
 from itertools import islice
 from typing import Any
 
@@ -34,6 +35,7 @@ from ..acquisition.statements import BlockRewards, BlockStatements
 from ..core.canonical import domain_digest
 from ..core.numeric import require_int
 from ..core.quality import Finality
+from ..core.ranges import HeightRange
 from ..statistics.basic import (
     CAPACITY_MISMATCH,
     CAPACITY_NOT_APPLICABLE,
@@ -331,6 +333,13 @@ class HeadChange:
     new_timestamp_utc_ms: int | None
     old_hash: bytes | None
     new_hash: bytes | None
+
+    @property
+    def assignment_changed(self) -> bool:
+        """時刻不明のheadかどうかが変わったか（headの追加・取消を含む）。"""
+        before = self.old_hash is not None and self.old_timestamp_utc_ms is None
+        after = self.new_hash is not None and self.new_timestamp_utc_ms is None
+        return before != after
 
 
 class BlockOutcome(StrEnum):
@@ -1304,6 +1313,48 @@ class HeadReader:
             if item is None or not start <= height <= end or item.fact.timestamp_utc_ms is None:
                 continue
             result.setdefault(height, set()).add(item.fact.timestamp_utc_ms)
+        return result
+
+    def spans_crossing(
+        self, view: HeadView, ranges: Iterable[HeightRange]
+    ) -> list[tuple[int | None, int | None]]:
+        """高さ範囲を挟む、時刻順で隣り合うhead同士の時刻の区間（連続する区間は結合、Noneは無制限）。
+
+        最初のheadの前は高1から、最後のheadの後はそのheadの高さまでとする。時刻順と高さ順が一致すれば範囲の
+        前後の区間だけになるが、逆転していれば離れた区間も含む。全headを時刻順に読む。
+        """
+        targets = tuple(ranges)
+        if not targets:
+            return []
+        where, params = view.predicate()
+        stored = (
+            (row[0], row[1])
+            for row in self.connection.execute(
+                "SELECT r.timestamp_utc_ms, h.height, h.finality FROM block_heads h "
+                "JOIN block_revisions r ON r.block_revision_id = h.block_revision_id "
+                f"WHERE h.generation_id = ? AND {where} AND r.timestamp_utc_ms IS NOT NULL "
+                "ORDER BY r.timestamp_utc_ms, h.height",
+                (self.generation_id, *params),
+            )
+            if (row[1], Finality(row[2])) not in self._planned
+        )
+        planned = sorted(
+            (fact.timestamp_utc_ms, fact.height)
+            for fact in self._planned_facts(view)
+            if fact.timestamp_utc_ms is not None
+        )
+        result: list[tuple[int | None, int | None]] = []
+        time: int | None = None
+        height = 1
+        for next_time, next_height in (*merge(stored, planned), (None, None)):
+            other = height if next_height is None else next_height
+            low, high = min(height, other), max(height, other)
+            if any(low <= item.end and item.start <= high for item in targets):
+                if result and time is not None and result[-1][1] == time:
+                    result[-1] = (result[-1][0], next_time)
+                else:
+                    result.append((time, next_time))
+            time, height = next_time, other
         return result
 
     def surrounding_times(
