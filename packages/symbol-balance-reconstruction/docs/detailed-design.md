@@ -96,7 +96,7 @@ BlockStatementsは次の三つの列を持つ。入力の順序は問わず、5.
 | address_resolutions | unresolved（bytes24）と、記録順の（source、resolved） |
 | mosaic_resolutions | unresolved（U64）と、記録順の（source、resolved） |
 
-Receiptは、version、typeと、種別の系統に応じた項目（基本設計5.2の種別。系統と項目は5.3の表）を持つ。
+Receiptは、version、typeと、種別の系統に応じた項目（基本設計5.2の種別。系統と項目は5.3の表）を持つ。カタログにない種別・版のReceiptは、versionとtypeだけを持たせて渡す。利用者が取り除いたり、不正入力として扱ったりしない。
 
 TransactionRecordは、index、transaction_hash、merkle_component_hash、type、version、size、signer_public_key、body、embeddedを持つ。EmbeddedRecordは、index、type、version、signer_public_key、bodyを持つ。
 
@@ -168,6 +168,7 @@ TransactionRecordは、index、transaction_hash、merkle_component_hash、type�
 - K-3〜K-6の不成立は、そのブロックより先（起点から遠い側）の全対象に影響する。K-7〜K-12の影響は5.6に従う。
 - 取引が0件であることは、K-4とK-8が成立し、transactions_hashが0の場合だけ認める。このとき、transactionsが空の列であれば保証を必要としない。
 - receipts_hashが0で、statementsに要素がある場合は `receipts_hash_mismatch` とする。verifiable_receiptsがfalseの文脈では、K-7を検査による根拠にできないため `receipts_not_verifiable`（missing）とする。初期版はStatementの利用者の保証を受け付けない。
+- カタログにない種別・版のReceiptを含むブロックは、バイト列を定められない。K-7を未実施とし、K-11の `unknown_receipt` だけを返す。`receipts_hash_mismatch` としない。
 
 ### 4.2 起点の検査
 
@@ -487,6 +488,7 @@ ResumeStateは次の全項目を持つ。基本設計6.1の引継ぎと8.3の再
 | 同上 | 状態証明の7項目を1つずつ壊す、経路の余り、非包含 | 4.2の識別子で起点不明となり、残高を返さない |
 | 同上 | 保証の5項目を1つずつ欠く。根拠が件数・手数料総額・前後のhashだけ | 欠損。照合が一致しても算出可能にならない |
 | 同上 | 件数は同じで、内部のReceipt・解決項目が1件欠落、または別フォークのもの | `receipts_hash_mismatch` |
+| 同上 | カタログにない種別・版の取引またはReceiptを含む | `unknown_transaction`、`unknown_receipt`。Merkle根の不一致とせず、そのブロックを区間に含む全対象を算出不能とする |
 | 同上 | 高さkのブロックだけが不足 | 逆算では高さk以上、順算では高さk−1以下の対象高は算出可能のまま |
 | 同上 | 未確定の起点から求めた値の再利用、2回の再利用、方向の変更、後からの確定 | 暫定を引き継ぎ、最も高い依存ブロックまでの連続を示したときだけ確定になる |
 | 同上 | 算出不能と確定根拠の不足が同時にある | 両方の理由を返し、balanceはNone |
