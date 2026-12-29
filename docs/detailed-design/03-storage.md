@@ -113,7 +113,7 @@ DBの識別はPRAGMA application_id（Report専用の固定値0x534E5250）、PR
 | networks | network_identifier I PK (0x68/0x98), active_generation_id B nullable, updated_at_ms I |
 | network_series_state | network_identifier I FK, kind T (chain/nodewatch), admin_enabled I, collection_state T, stop_reason T nullable, updated_at_ms I, PK(network_identifier,kind) |
 | chain_generations | generation_id B PK, network_identifier I FK, nemesis_hash B, generation_hash_seed B, registered_at_ms I, registration_run_id T, registration_reason T, UQ(network_identifier,nemesis_hash), UQ(network_identifier,generation_id) |
-| chain_settings | generation_id B FK NOT NULL, settings_version I NOT NULL, epoch_adjustment_seconds I nullable, currency_mosaic_id T nullable, currency_divisibility I nullable, currency_start_height I nullable, currency_duration T nullable, enable_verifiable_receipts I nullable, block_generation_target_seconds I nullable, max_transactions_per_block I nullable, protocol_version T nullable, effective_from_height I nullable, effective_to_height_exclusive I nullable, observed_at_ms I NOT NULL, evidence_json J NOT NULL, quality_json J NOT NULL, PK(generation_id,settings_version) |
+| chain_settings | generation_id B FK NOT NULL, settings_version I NOT NULL, epoch_adjustment_seconds I nullable, currency_mosaic_id T nullable, currency_divisibility I nullable, currency_start_height I nullable, currency_duration T nullable, enable_verifiable_receipts I nullable, block_generation_target_seconds I nullable, max_transactions_per_block I nullable, nemesis_signer_public_key B nullable, harvesting_mosaic_id T nullable, enable_verifiable_state I nullable, importance_grouping I nullable, voting_set_grouping I nullable, min_voter_balance T nullable, max_mosaic_atomic_units T nullable, fork_heights_json J nullable, protocol_version T nullable, effective_from_height I nullable, effective_to_height_exclusive I nullable, observed_at_ms I NOT NULL, evidence_json J NOT NULL, quality_json J NOT NULL, PK(generation_id,settings_version) |
 | settings_ranges | generation_id B, start_height I, end_height_exclusive I nullable, settings_version I, run_id T FK nullable, action_id T nullable, adopted_at_ms I, evidence_json J, PK(generation_id,start_height), FK(generation_id,settings_version)。run_idとaction_idはどちらか一方だけがNOT NULL |
 | settings_checks | check_id I PK, network_identifier I FK, generation_id B nullable, settings_version I nullable, run_id T, operation T, attempted_at_ms I, finished_at_ms I nullable, acquisition T, identity_status T, evidence_json J, quality_json J |
 
@@ -466,4 +466,5 @@ network_series_stateを系列別管理許可・停止の正本とする。全体
 | 日付 | 内容 |
 | --- | --- |
 | 2026-12-02 | 初版の確定、STEP 4・6に伴う補足（8〜11章） |
+| 2026-12-29 | 設定（3.1）に、M13・残高復元が使う項目を加えた |
 | 2026-12-29 | 再確定した基本設計6、7.4、8.7に合わせて改訂。取得根拠・採用データ・派生結果の層（2.1）、ノードと照合（3.5）、現行境界とchunk_progress（6.1）、矛盾の台帳・現行利用可否・暫定系列の境界（6.6〜6.8）、検証条件（6.9）を追加した。SQLite正本、型、改訂方式、保持期間、バックアップの契約は変えていない |

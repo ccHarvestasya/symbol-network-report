@@ -67,7 +67,7 @@ packages/symbol-balance-reconstruction/
 | nemesis_block_hash、generation_hash_seed | bytes32 | 世代 |
 | nemesis_signer_public_key | bytes32 | レンタル料が発生しない署名者の判定（5.5） |
 | harvesting_mosaic_id、currency_mosaic_id | U64 | 解決済みのID |
-| fork_heights | (名前, U64) の列 | 適用されるフォーク高の全件 |
+| fork_heights | (名前, U64の列) の列 | 適用されるフォーク高の全件。1項目に複数の高さがあり得る |
 | max_mosaic_atomic_units | U64 | 残高の上限 |
 | catapult_version | 文字列 | 適用版 |
 | verifiable_state、verifiable_receipts | bool | 検証用の設定 |
