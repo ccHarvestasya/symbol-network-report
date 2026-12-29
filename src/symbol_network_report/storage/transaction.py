@@ -48,6 +48,16 @@ def read_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connect
             connection.execute("ROLLBACK")
 
 
+@contextmanager
+def consistent_read(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """複数の読取りを同じスナップショットで行う。開始済みのトランザクションがあればそれを使う。"""
+    if connection.in_transaction:
+        yield connection
+        return
+    with read_transaction(connection):
+        yield connection
+
+
 def bump_data_revision(connection: sqlite3.Connection) -> int:
     """参照可能な状態変更と同じwriterトランザクション内でdata_revisionを1増やす（参照設計4.2/7）。"""
     if not connection.in_transaction:
@@ -60,3 +70,9 @@ def bump_data_revision(connection: sqlite3.Connection) -> int:
     if row is None:
         raise DataRevisionExhausted("data_revision_exhausted")
     return row[0]
+
+
+def current_data_revision(connection: sqlite3.Connection) -> int:
+    return connection.execute(
+        "SELECT data_revision FROM reference_state WHERE singleton = 1"
+    ).fetchone()[0]

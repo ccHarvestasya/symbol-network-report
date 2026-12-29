@@ -50,3 +50,10 @@ class CommitOutcomeUnknown(StorageError):
 
 class DataRevisionExhausted(StorageError):
     """data_revisionが上限に達した。書込みを止め、暗黙に巻き戻さない（参照設計4.4）。"""
+
+
+class AdoptionConflict(StorageError):
+    """採用候補が保存済みの採用状態と矛盾する（確定hash矛盾、世代違い、設定範囲の重複等）。
+
+    既存のheadを置換せず、呼出側は当該トランザクションをROLLBACKする（保存設計6.2/6.5）。
+    """

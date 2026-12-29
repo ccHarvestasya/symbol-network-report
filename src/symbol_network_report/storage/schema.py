@@ -7,6 +7,7 @@ DDL・索引の正本はパッケージ内 `storage/sql/` の版管理済みSQL�
 切替規則:
 - 開発中に担当PhaseがDDLを追加・変更したら `DDL_RESOURCES` を更新し `DEVELOPMENT_SCHEMA_VERSION` を増やす。
   DDLチェックサムも照合するため、版の増やし忘れも非互換として検出する。開発DBは移行せず使い捨てで再初期化する。
+- DDLが同じでも、保存する中間値等の形式に互換性がなくなる変更では版を増やす（チェックサムでは検出できない）。
 - Phase 08で全DDL・チェックサムを確定し、正式application_id（0x534E5250）とuser_version=1の
   初期化へ切り替える。開発DBを正式DBへ暗黙昇格させない。以後は追記型の明示移行とする。
 """
@@ -23,8 +24,8 @@ from .errors import SchemaMismatch
 
 RELEASE_APPLICATION_ID = 0x534E5250  # "SNRP"
 DEVELOPMENT_APPLICATION_ID = 0x534E5244  # "SNRD"
-DEVELOPMENT_SCHEMA_VERSION = 1
-DDL_RESOURCES: tuple[str, ...] = ("common.sql",)
+DEVELOPMENT_SCHEMA_VERSION = 7
+DDL_RESOURCES: tuple[str, ...] = ("common.sql", "chain.sql", "aggregate.sql")
 
 
 class SchemaState(StrEnum):

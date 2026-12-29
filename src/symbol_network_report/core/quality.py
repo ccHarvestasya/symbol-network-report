@@ -167,7 +167,23 @@ REFERENCE_REASON_CODES: frozenset[str] = frozenset(
     }
 )
 
-REASON_CODES: frozenset[str] = ACQUISITION_REASON_CODES | REFERENCE_REASON_CODES
+# 統計・保存で追加したコード（統計設計3.7/2.3、保存設計6.3）。取得・参照のコードと名前を衝突させない。
+STATISTICS_REASON_CODES: frozenset[str] = frozenset(
+    {
+        "capacity_limit_mismatch",
+        "capacity_unverified",
+        "time_unassigned",
+        "recomputation_pending",
+        "interval_invalid",
+        "empty_judgement_unknown",
+        "fee_unverified",
+        "adopted_value_conflict",
+    }
+)
+
+REASON_CODES: frozenset[str] = (
+    ACQUISITION_REASON_CODES | REFERENCE_REASON_CODES | STATISTICS_REASON_CODES
+)
 
 # Issueのラベル欄の固定語彙（取得設計7.3）。Issueは生値・接続情報・応答由来の文字列を持たないため、
 # 語彙に登録済みの値だけを受け付ける。操作名・固定フィールドパスは、その取得・検証を実装する担当Phaseが

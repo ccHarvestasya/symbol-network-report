@@ -18,7 +18,24 @@ CANONICAL_CODEC_VERSION = 1
 
 # digestの領域識別子。異なる種別のキーを同じdigest空間に置かないよう、ここで一元管理する。
 # 後続Phaseは領域を追加する場合に本表へ登録し、既存領域の意味を変えない。
-DIGEST_DOMAINS: frozenset[str] = frozenset({"config", "schema"})
+DIGEST_DOMAINS: frozenset[str] = frozenset(
+    {
+        "config",
+        "schema",
+        # Phase 03（保存設計4.4）
+        "scope_key",
+        "settings_content",
+        "block_revision",
+        "transaction_set",
+        "metric_definition",
+        "accumulator_definition",
+        "aggregate_series",
+        "aggregate_period",
+        "aggregate_input",
+        "aggregate_content",
+        "pending_target",
+    }
+)
 
 _DOMAIN = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
 _ENVELOPE_TAG = "snr-digest"
