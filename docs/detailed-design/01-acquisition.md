@@ -1,7 +1,7 @@
 # STEP 1 — 取得・正規化
 
-- 状態: 確定・凍結（2026-12-02）
-- 正本: [基本設計](../basic-design/basic-design.md) 4、4.1、5.2、5.4、7、8.1、8.2、[統計指標設計](../basic-design/metrics-design.md)、[参照契約設計](../basic-design/reference-contract.md)
+- 状態: 改訂中（2026-12-29着手。前版は2026-12-02に確定・凍結）
+- 正本: [基本設計](../basic-design/basic-design.md) 4〜4.4、5.2〜5.4、7〜7.4、8.1、8.2、8.7、10.5.4、[統計指標設計](../basic-design/metrics-design.md)、[参照契約設計](../basic-design/reference-contract.md)
 - 参考: [旧実装](../../archive/2026-12-01/src/symbol_network_report/)
 
 ## 1. 設計項目
@@ -21,12 +21,13 @@
 
 ### 2.1 構造
 
-MongoReader、RestReader、NodewatchReaderが固定の読み取り操作を提供する。取得結果を正規化し、型変換、世代・境界・親子関係の整合性、Alias解決、品質を確認して型付きデータを統計処理・観測事実抽出へ渡す。保存はSQLiteとし、内部モデルをDBテーブル構造へ直接結合しない。
+MongoReader、RestReader、NodewatchReaderが固定の読み取り操作を提供し、NodeSelector（3.8）が照会するノードを、CrossChecker（3.3・3.4）が採用境界とノード間照合の結果を決める。取得結果を正規化し、型変換、世代・境界・親子関係の整合性、Alias解決、品質を確認して型付きデータを統計処理・観測事実抽出へ渡す。保存はSQLiteとし、内部モデルをDBテーブル構造へ直接結合しない。
 
 - 取得元固有のBSON・JSON構造や接続オブジェクトを統計処理へ持ち込まない。
-- 取得元の操作を固定の読み取りに限定し、任意クエリ、書込、索引追加、自動フォールバックを行わない。
+- 取得元の操作を固定の読み取りに限定し、任意クエリ、書込、索引追加を行わない。別ノードの利用は3.8の選出と3.11の補完に限り、未知のMongoDBへ接続しない。
 - 元データを全面複製しない。全取引種別の完全なオブジェクトモデルは作らず、共通情報と指標に必要な固有フィールドのみ正規化する。
 - メッセージ本文・暗号文は永続化しない。
+- 取得した事実、照合の判断、採用を分ける。取得層は採用を行わず、照合結果と品質を付けて引き渡す。
 - 未知の取引種別でも共通情報が有効なら件数集計を継続する。一部の異常は依存する指標に限定して反映する。ただしチェーン世代・確定済みハッシュ不一致等の停止条件は基本設計7.2に従う。
 - 取得不能・欠損と正常な0件を区別する。
 
@@ -36,14 +37,20 @@ MongoReader、RestReader、NodewatchReaderが固定の読み取り操作を提�
 | --- | --- |
 | ChainIdentity | ネットワーク・チェーン世代の識別 |
 | ChainSettings | epochAdjustment・通貨設定等 |
-| ChainObservation | 最新高・確定高・ハッシュ・観測時刻 |
-| BlockRecord | ブロック明細 |
+| NodeObservation | ノードごとの報告値（最新高・確定高・ハッシュ・Epoch/Point・スコア）と観測時刻 |
+| ChainObservation | 採用境界H/F/P、ハッシュ、時刻、根拠としたNodeObservation |
+| CrossCheckResult | 照合の対象高、比較した項目、一致・不一致・根拠不足、使用ノード |
+| Contradiction | 矛盾の種類、対象、双方の値と根拠、影響範囲（3.10） |
+| BlockRecord | ブロック明細。ヘッダ全項目を含む |
 | TransactionRecord | トップレベル取引 |
 | EmbeddedTransactionRecord | Aggregate内部取引 |
 | TransferRecord | 解決済み送金先・モザイク・数量。未解決は明示 |
-| ReceiptRecord | 報酬等の集計に必要なReceipt |
+| ReceiptRecord | Receipt。M04の集計用と残高復元用（5.8） |
 | ResolutionRecord | 取引時点のAlias解決根拠 |
 | OperationRecord | モザイク・Namespace等の操作情報 |
+| KeyLinkRecord | VotingKeyLinkの登録・解除（5.8） |
+| AccountStateRecord | アカウント状態とMerkle経路（5.9） |
+| FinalizationProofRecord | Proof（6.11） |
 | NodeSnapshot | Nodewatchの観測結果 |
 | AcquisitionResult | 取得範囲・品質・失敗理由・根拠 |
 
@@ -71,7 +78,7 @@ models.py、mongo_reads.py、mongo_normalization.py、rest_normalization.py、no
 
 ## 3. STEP 1-2 チェーン世代の識別・取得境界（確定）
 
-2026-12-02: 基本設計4.1、5.2、5.4、7、7.1、7.2、8.1を具体化する通常の設計判断。方式・保証・停止条件は変更しない。旧chain_identity.pyの照合手順を参考とし、旧工程は再開しない。
+2026-12-02: 基本設計4.1、5.2、5.4、7、7.1、7.2、8.1を具体化する通常の設計判断。旧chain_identity.pyの照合手順を参考とし、旧工程は再開しない。
 
 ### 3.1 世代識別と設定
 
@@ -81,55 +88,224 @@ ChainIdentityは network_identifier、nemesis_block_hash、generation_hash_seed�
 
 ### 3.2 収集開始時の照合
 
-ネットワーク単位に以下を行う。
+ネットワーク単位に、選出したノード（3.8）を使って次を行う。通常は主ノード（管理者設定のMongoDB所属ノード。そのRESTを含む）と照合ノード（公開REST 1台）の2台とし、手順1〜3は両ノードへ同時に照会する。
 
-1. 有効な登録世代・接続設定を読み、REST /node/info からネットワーク識別子とseedを毎回確認し、登録済み世代・保存済み確認済み設定と照合する。/network/properties は6.3.1の再確認条件に該当する場合のみ取得し、取得時はその識別子・seedも照合する。REST /blocks/1 とMongoDB blocksの高1からnetworkとmeta.hashを照合し、登録済み世代と比較する。利用可能な独立seedの根拠があればそれとも比較する。
-2. REST /chain/info の1応答から最新高H、確定高F、Epoch/Point、確定ハッシュを固定し、観測時刻を記録する。1 <= F <= Hを要求する。高・ハッシュ等の型は1-6に従う。REST /blocks/H でHのハッシュ・時刻を取得する（取得不能時は欠損として記録し、確定範囲の独立処理を妨げない）。観測時刻はchain/info取得完了時とし、後続の照合時刻とは区別する。
-3. 固定したFについてREST /blocks/F、MongoDB blocksのF、MongoDB finalizedBlocksの固定Epoch/Pointの記録を照合する。network・高・ハッシュ、確定記録のEpoch/Pointが一致すること。根拠欠損は取得保留であり不一致と区別する。F=1ならnemesisと一致すること。
-4. 保存済みの最新確認済み確定アンカー（高、ハッシュ）を同じ高のREST/MongoDBと照合する。前回確認済みFを下回る場合はその回のオンチェーン収集を保留し、既存データを未確定に戻さない。保存済み確定ハッシュの不一致が確認された場合は基本設計7.2の停止に従う。
-5. 照合結果・取得境界を実行単位で記録し、その回のオンチェーン取得を開始する。実行中のH/Fの上昇によって境界を拡張しない。
+1. 有効な登録世代・接続設定・保存済み設定を読む。各ノードのREST /node/info から識別子とseed、/blocks/1 からnetworkとmeta.hashを取得し、登録済み世代と照合する。主ノードはMongoDB blocksの高1も照合する。/network/properties は6.3.1の条件に該当する場合だけ主ノードから取得し、識別子・seedも照合する。
+2. 各ノードのREST /chain/info の1応答から、最新高、確定高、確定hash、Epoch/Point、チェーンスコア（scoreHigh/scoreLow）を取得し、応答完了時刻とともに**ノード報告値**として記録する。各ノードで 1 <= 確定高 <= 最新高 を要求する。
+3. 保存済みの最新確認済み確定アンカーA（高・hash）を、各ノードの同じ高のブロックと照合する。
+4. 3.3の規則で採用境界H/F/Pを決めて固定する。固定したH・Fのブロックは両ノードからヘッダ全項目を取得し、3.4のヘッダ検査を行う。
+5. 主ノードのMongoDBについて、固定したFのblocks、およびfinalizedBlocksを照合する。Fが主ノードの報告した確定高なら、その報告のEpoch/Pointに一致する1行を求める。それ以外なら最新確定ラウンド（4.5）の高がF以上であることを確認する。F=1ならnemesisと一致すること。
+6. ノード報告値、照合結果、採用境界、使ったノードの識別子（3.8のnode_ref）を実行単位で記録し、オンチェーン取得を開始する。実行中に各ノードの高が進んでも境界を拡張しない。
 
-RESTのHがMongoDBへ反映されていないことだけでは別世代・確定不一致と判断しない。確認できない範囲は未取得または取得失敗とする。取得元の同一性を確認できない場合はオンチェーン処理を保留する。矛盾が検出された場合は当該ネットワークの当該実行を止める。世代不一致と保存済み確定ハッシュ不一致は基本設計7.2の停止・復帰規則に従う。
+照合結果に応じた処理は次のとおり。停止と復帰は基本設計7.2に従う。
 
-### 3.3 境界の固定
+| 事象 | 処理 |
+| --- | --- |
+| 公開RESTの候補が他ネットワーク・他世代 | 候補を除外し別の候補を選ぶ。ネットワークは停止しない |
+| 主ノードの識別が登録世代と不一致 | 当該ネットワークのオンチェーン処理を停止 |
+| 照合ノードだけがアンカーAと異なるhashを返す | そのノードを除外し3台目へ照会する |
+| 主ノードがアンカーAと異なるhashを返す | 確定チェーンの矛盾として停止する。他ノードの一致で上書きしない |
+| 主ノードを使わない実行で、照会した2台以上がAと異なる同じhashを返す | 確定チェーンの矛盾として停止する |
+| 根拠の取得失敗、ノードの最新高がAに満たない | そのノードを当該実行で使わない。不一致とは区別する |
+| 主ノードのMongoDBだけがH・Fに未到達 | 未到達の高を未取得とし、別世代・不一致と判断しない |
 
-P = max(0, H - 5) とする。高の範囲は両端を含む。
+主ノードのRESTが使えない場合は、公開REST 2台で境界を決める。主ノードのMongoDBが使えるなら、採用境界とhashが一致する範囲の明細をMongoDBから取得してよい。MongoDBも使えない場合は3.11の範囲でRESTから取得する。
+
+照会に応じるノードが1台だけの場合は、ノード報告値と、暫定・確定の対象範囲のブロックヘッダを**未照合の候補**として保存する（保存設計3.5）。採用、coverage、カーソルの更新は行わない。取引等の明細は取得しない。2台目の復帰後は、候補のhashとヘッダを採用境界へ照合し、一致したものだけを通常のチャンク処理の入力に使う。
+
+### 3.3 境界の決定と固定
+
+ノード報告値と採用境界を別に扱う。2ノードをX・Y、報告された最新高をH_x・H_y、確定高をF_x・F_yとする。
+
+**最新高H**
+
+1. h0 = min(H_x, H_y) のhashを両ノードで比較し、一致すればH = h0とする。
+2. 一致しなければ3台目に照会する。次をすべて満たす2台がある場合は、その2台を選出し直して1からやり直す（やり直しは1回まで）。
+   - 2台がアンカーAのhashに一致する。
+   - 2台のh0付近のhashが互いに一致する。
+   - 2台とも、同じ照会時点のチェーンスコアが残る1台以上である。
+   - 2台が同一ノード・同一運営者と判明していない。
+3. 満たさない場合は、照会した全ノードでhashが一致する最も高い高をHとする。探索は max(A, h0−4096) からh0までの二分探索（各ノード最大13回）とし、この範囲に一致がなければ暫定部分を保留する。
+
+**確定高F**
+
+1. f0 = min(F_x, F_y) とする。報告の低いノードの確定hashが、もう一方のノードの同じ高のブロックhashと一致し、両方のアンカー照合が成立している場合に、Fの候補をf0とする。報告の高い側だけが確定と示す範囲は、ブロックhashが一致しても確定としない。
+2. f0がA未満なら、Aの高で両ノードのhash一致を確認できた場合に限りF = Aとし、新しい確定範囲なしとして続ける。報告の後退は`finalization_regressed`として記録し、保存済みの確定範囲を未確定に戻さない。
+3. hashが一致しない場合は確定根拠の矛盾とし、3台目に照会する。3台目と、アンカーから連続する一方の確定hashが一致する場合だけ、その2台で1をやり直す。それ以外は当該実行の新規確定処理を保留する。
+4. Epoch/Pointは、Fを報告したノードの値を使う。同じ高を異なるEpoch/Pointで報告した場合は、両方を記録し、小さい組を採用境界に使う。
+
+**同期差**: 最新高の差が20ブロックを超える、または確定高の差が40ブロックを超える場合は3台目に照会する。進んでいる側と3台目が互いに差の範囲内で一致するなら、その2台へ選出し直し、遅い側に`node_sync_lag`を記録する。範囲内の差は正常であり、不一致としない。判定値は設定可能な初期値とする。
+
+P = max(0, H − 5) とする。高の範囲は両端を含む。
 
 | 系統 | 対象 |
 | --- | --- |
 | 確定 | 1..Fの未処理・欠損・補完・再取得対象 |
 | 暫定部分 | F+1..P（P <= Fなら空） |
 | 先端除外 | 未確定かつPより大きい高 |
-| 最新観測 | H、F、各ブロックの時刻等（取得できたもの） |
+| 最新観測 | ノード報告値、採用境界、各ブロックの時刻等（取得できたもの） |
 
-H-5は基本設計5.4の暫定統計の制限であり、既にファイナライズ済みのブロックは確定系として扱う。確定系・暫定系の高を重複させない。暫定統計として確定部分を含む集計を生成する場合もPを上限とし、全体を暫定とする。確定のみの結果と区別する。FがP以上なら新規の暫定部分は存在しない。
+既にファイナライズ済みのブロックは確定系として扱い、確定系・暫定系の高を重複させない。確定部分を含む暫定統計もPを上限とし、全体を暫定とする。
 
-初回補完の目安は実行時のJST当日開始から120暦日前以降。前方差分の起点と過去補完の範囲を区別し、ジェネシスからの一括取得は行わない。期間→高さの検索は固定索引による時刻境界検索を使用し、対象時間と固定した高さ境界の両方で制限する。同一時刻のブロックを取りこぼさず、生成間隔に必要な直前高のブロックを別途取得する。検索・境界の具体的なクエリは1-3で定める。
+実行中にノードを替える場合は、新しいノードについて手順1〜3（識別、アンカー）と固定H・Fのhash一致を確認する。成立しなければその範囲を保留し、固定境界は変えない。**処理しなかった実行、保留した実行は、既存の採用境界と、それに基づく現行の暫定結果を変更しない。**
+
+初回補完の目安は実行時のJST当日開始から120暦日前以降とし、ジェネシスからの一括取得は行わない。期間から高さへの検索は開始候補を探すためだけに使い、対象時間と固定した高さ境界の両方で制限する。同一時刻のブロックを取りこぼさず、生成間隔に必要な直前高のブロックを別途取得する。
 
 ### 3.4 取得チャンクの整合性
 
-基本設計7.1の取得単位・予算に従う。ブロック取得で対象高の存在・一意性、network、ハッシュ、previousBlockHashによる連続性を確認し、取得前のブロックのハッシュを境界根拠にする。取引・Receipt・解決Statement等を取得した後、コミット前に同じ高のハッシュを固定の軽量projectionで再取得し、変化・欠損を確認する。前後のハッシュ照合は観測上の整合性確認であって、元DBの全内容の暗号学的検証・完全なスナップショット保証ではない。取引件数・親子関係・Receipt等の品質検証は別途行う。
+基本設計7.1の取得単位・予算に従う。1チャンク[L, U]について次を確認する。
 
-- 保存済み確定ブロックのハッシュ相違が確認された場合は停止。未保存の確定チャンクに矛盾がある場合は採用せず、当該実行のオンチェーン処理を中断して次回再確認する。
-- 暫定チャンク内の変化・欠損は採用せず、予算内の再取得または次回へ繰り越す。同一実行中もH/Fの上限は固定する。暫定部分が収集中に確定されても次回の確定系処理で確定する。
-- 欠損区間を超えたデータを保存する場合は個別区間の連続性と照合可能な境界を記録し、未確認の接続部分を明示する。連続処理済みカーソルを欠損越しに進めない。欠損・未確認を期間の完全性に反映する。
-- 実行終了時に登録済み世代・固定Fのハッシュを再確認し、失敗は実行状態に反映する。既に原子的に保存した整合チャンクは一律削除せず、矛盾が検出された場合は停止状態から既存結果を参照できるようにする。全期間を再読込しない。
+1. 対象高の存在・一意性、network、previousBlockHashによる連続性。Lの直前高のhashが採用済み、または今回確認した範囲と接続すること。
+2. **ヘッダ検査**: ヘッダ全項目からブロックhashを再計算し、取得したhashと一致すること。直列化は[パッケージ詳細設計](../../packages/symbol-balance-reconstruction/docs/detailed-design.md)5.1と同じ定義を使う。Reportは独自に実装し、M01〜M12をパッケージに依存させない。
+3. **ノード間照合**: Uのhashを、採用境界に使ったもう一方のノードの同じ高のhashと比較する。1・2と合わせ、チャンク内の全ヘッダ項目（時刻を含む）が照合済みのhashに結び付く。チャンクが採用済み範囲と採用境界の双方に連続するなら、同じ照合を省略できる。
+4. 取引・Receipt・解決Statement等を取得した後、採用前に主ノードから同じ高のhashを再取得し、変化・欠損がないこと。
+5. 明細の照合（4.7、5.2、5.8）。
+
+ヘッダ項目の欠損や未知のブロック版で2を実施できない場合は、チャンク内の各高のヘッダを照合ノードと比較できた範囲だけを採用し、できない高は`header_unverified`として採用しない。4は取得中の変化を見つけるための確認であり、元DBの内容の証明とはしない。
+
+| 結果 | 処理 |
+| --- | --- |
+| 暫定チャンク内のhash変化・欠損 | 採用せず、予算内の再取得または次回へ繰り越す |
+| 未保存の確定チャンクのhash不一致 | 採用せず、範囲を保留し3台目へ照会する。当該ネットワークのほかの確定範囲の採用も当該実行では進めない |
+| 保存済み確定ブロックのhash相違 | 3.2の確定チェーンの矛盾として停止 |
+| 同一hashで時刻・ヘッダ項目・明細が異なる | 3.10の矛盾として記録し、依存範囲を不一致とする。正常なロールバックとして扱わない |
+
+欠損区間を超えたデータを保存する場合は、個別区間の連続性と照合できた境界を記録し、未確認の接続部分を明示する。連続処理済みカーソルを欠損越しに進めない。
+
+実行終了時に登録済み世代・固定Fのhashを再確認し、失敗は実行状態に反映する。既に原子的に保存した整合チャンクは一律削除しない。矛盾が検出された場合は停止状態から既存結果を参照できるようにする。
 
 ### 3.5 暫定差分・再取得
 
-暫定対象は新しい側から最大2,000ブロック（基本設計7.1）。保存済み暫定と取得元の高別ハッシュを照合し、相違・未取得・過去に不完全だった高だけ必要明細を再取得する。ハッシュが同じでも品質不良や未取得フィールドは再取得対象となる。
+暫定対象は新しい側から最大2,000ブロック（基本設計7.1）。保存済み暫定と取得元の高別hashを照合し、相違・未取得・過去に不完全だった高だけ必要明細を再取得する。hashが同じでも品質不良や未取得フィールドは再取得対象となる。
 
-同一高で異なる有効なハッシュが確認された場合は旧暫定値・事実を取消/置換し、旧版と新しい根拠を保持する。低いHや一時的な欠損だけでは取消を確定しない。以前の暫定高が今回のPを超えた場合は今回の統計対象外とし、旧観測の履歴を保持して再確認待ちとする。F以下へ移った暫定高は確定系で独立して取得・品質確認し、旧暫定との対応と差を記録する。単なる暫定値の昇格は行わない。予算超過範囲は部分・未取得として明示する。
+同一高で異なる有効なhashが採用境界と連続して確認された場合は、旧暫定値・事実を取消/置換し、旧版と新しい根拠を保持する。低いHや一時的な欠損だけでは取消を確定しない。以前の暫定高が今回のPを超えた場合は今回の統計対象外とし、旧観測の履歴を保持して再確認待ちとする。F以下へ移った暫定高は確定系で独立して取得・品質確認し、旧暫定との対応と差を記録する。単なる暫定値の昇格は行わない。予算超過範囲は部分・未取得として明示する。
+
+暫定統計に入れるのは、**現在の採用境界を決めた実行で照合が成立した暫定ブロック**だけとする。過去の実行で保存され、今回の境界と照合していない暫定ブロックは入力に使わず、未照合の高として不足に数える。照合は、同じhashが今回の範囲の連続に含まれることの確認で足り、明細の再取得を必要としない。
 
 ### 3.6 取得層の引継ぎ契約
 
-ChainObservation/AcquisitionResultには少なくとも run_id、network_identifier、generation_id（未確認時はnullまたは候補と区別）、設定版、観測・照合時刻、H/F/P、H/Fのハッシュ（欠損はnull）、Epoch/Point、H/Fのブロック時刻、取得要求高範囲、実取得高範囲、連続性・照合結果、依存データ別品質、理由コードを持たせる。観測されたH/Fと確認済みアンカー、取得済み高と集計済み高を別管理する。確認できない値は補完しない。正式なフィールド名・状態コード・保存キーは1-6・STEP 3・4で決定する。
+ChainObservation/AcquisitionResultには少なくとも run_id、network_identifier、generation_id（未確認時はnullまたは候補と区別）、設定版、node_ref、観測・照合時刻、ノード報告値（最新高・確定高・hash・Epoch/Point）、採用境界H/F/Pとそのhash・時刻、取得要求高範囲、実取得高範囲、連続性・ヘッダ検査・ノード間照合の結果、依存データ別品質、理由コードを持たせる。ノード報告値、採用境界、確認済みアンカー、取得済み高、採用済み高を別管理する。確認できない値は補完しない。フィールド名・状態コードは7章、保存キーは保存設計で定める。
 
-世代不一致・確定済みハッシュ不一致では当該ネットワークの確定・暫定集計を停止する。元の識別・ハッシュに再一致し、必要な照合が揃った場合のみ自動復帰する。異なる世代や保存済み確定記録の変更は管理者承認が必要。チェーン状態・Nodewatchは世代未確認の観測として独立継続し、既存確定値は無断で変更しない。
+世代不一致・確定チェーンの矛盾では当該ネットワークの確定・暫定集計を停止する。元の識別・hashに再一致し、必要な照合が揃った場合のみ自動復帰する。異なる世代や保存済み確定記録の変更は管理者承認が必要。チェーン状態・Nodewatchは世代未確認の観測として独立継続し、既存確定値は無断で変更しない。
 
 ### 3.7 残る確認事項
 
-具体的なMongoDB索引・フィールドの型、RESTの設定・divisibility取得方法、時間境界クエリ、状態コード、原子的保存単位は後続項目で具体化する。現時点では旧実装と凍結文書で本項目を設計可能であり、実機確認・実装・試験は行わない。
+照合・探索の動作は公開仕様と既存実装から設計しており、実機での動作・所要時間は確認していない。実装時に固定データとテストダブルで3.12の条件を確認する。
+
+### 3.8 ノードの選出・除外・復帰
+
+ノードは、内部で発行した不透明なID（node_ref、UUID）で識別する。origin・名前解決結果はnode_refの内部属性とし、参照結果・ログに出さない。由来は次の二つに分け、混在させない。
+
+| 由来 | 接続先 | アドレスの制限 |
+| --- | --- | --- |
+| configured | 管理者が設定した主ノードのREST・MongoDB、および任意設定の照合用REST | 設定値に従う。非公開アドレスを許可する |
+| discovered | 自動探索した公開REST | 6.10の制限を常に適用する |
+
+**候補の収集**: 保存済みの最新のNodewatch api scope（6.5）を使い、探索専用の追加取得は、24時間以内の成功した観測がない場合だけ行う。次をすべて満たす行を候補とする。
+
+- endpointが6.10の形式を満たす。HTTPSを優先し、HTTPは不足時だけ使う。
+- rolesにAPIビットがあり、isHealthyがfalseでない。
+- heightが同じscopeの有効なheightの中央値から20ブロック以内にある。
+- node公開鍵・main公開鍵が主ノードと一致しない（主ノードの/node/infoの公開鍵と比較する）。
+
+候補からは無作為に選ぶ。同じ条件で高い順に選ぶことはしない。
+
+**適格確認**: /node/info（network、seed）、/blocks/1（nemesis hash）、/chain/info、アンカーAのブロックhash、/node/healthを確認し、すべて成立したノードを適格とする。取得能力はREST版と必要な固定操作の応答で判定する。
+
+**運営者の独立性**: 登録可能ドメイン、main公開鍵、名前解決したアドレスの範囲（IPv4は/24、IPv6は/48）のいずれかが一致する候補は、同じ運営者の可能性があるものとして同時に選ばない。候補が不足する場合は選んでよいが`operator_shared_suspected`を記録する。一致しないことは独立の証明ではないため、独立性は、管理者が設定で示した場合を除き`unverified`とする。
+
+**実行ごとの選出**: 適格ノードを最大8台保持し、実行ごとに無作為に1台（主ノード不能時は2台）を照合ノードとする。適格が3台以上あるときは、前回の照合ノードを避ける。管理者設定の照合用RESTも同じ母集団に加える。
+
+**除外と復帰**
+
+| 理由 | 除外する条件 | 除外期間（初期値） |
+| --- | --- | --- |
+| identity | network・seed・nemesisの不一致 | 7日 |
+| anchor | 保存済み確定アンカーと不一致 | 24時間 |
+| failure | 連続3回の取得失敗 | 1時間から倍増し最大24時間 |
+| lag | 連続3回の`node_sync_lag` | 1時間 |
+| minority | 3台照会で採用されなかった側 | 6時間 |
+
+- 除外期間が過ぎたノードは、適格確認に再び成功した場合だけ復帰する。正常な照合が成功すると連続回数を0に戻す。
+- 主ノードは除外せず、当該実行で使わないだけとする。
+- 選出・除外・復帰は、理由、判定時刻、判定に使った観測とともに記録する。
+
+**探索の予算**: 適格ノードが4台未満、または最後の探索から6時間を超えた場合に、ネットワークごとに1回の実行で最大4候補・合計15秒まで適格確認を行う。通信は接続5秒・読取5秒とし、全体の実行予算に含める。3台目の照会は1回の実行・ネットワークにつき最大2台とする。
+
+既存symbol-nem-node-pickerの評価: Nodewatchの観測からAPIノードを高さとSSLで絞り、無作為に選ぶ考え方を採用する。TypeScript製で実行環境が異なること、接続先の安全性・世代・独立性・除外を扱わないことから、実行時の依存には加えない。最大高以上だけに絞る条件は、正常な同期差を排除するため採用しない。
+
+### 3.9 時刻順の判定
+
+高さiのブロック時刻をt(i)とする。i < j なら t(i) < t(j) でなければならない。判定の対象は、同じ世代について保持する次のすべての時刻とする。
+
+- 採用済みブロック（確定・現行暫定）。隣接高に限らず、欠損を挟んだ離れた高を含む。
+- 現在の採用境界H・Fと、保存済みの過去の境界の観測。
+- 未解決の矛盾（3.10）が保持する観測。
+
+新しいチャンク[L, U]については、チャンク内の隣接高に加え、保持する時刻のうち高がL未満のものの最大値がt(L)未満、Uを超えるものの最小値がt(U)を超えることを確認する。境界の観測を記録するときも同じ確認を行う。
+
+逆転を見つけた場合は`time_order`の矛盾を登録する。影響範囲は次の和とし、時刻に依存する結果を完全としない。
+
+- 逆転した各ブロックの時刻が属する基礎窓。
+- 逆転した組より低い側で最後に整合する高の時刻から、高い側で最初に整合する高の時刻までと重なる全基礎窓。整合する高がない側は、取得済み範囲の端までとする。
+- これらに依存する合成・比較・観測事実。
+
+時刻を必要としない高さ基準の件数・連続性には影響させない。
+
+### 3.10 矛盾の種類と解消
+
+欠損（根拠がない）、矛盾（根拠が食い違う）、停止（ネットワークの処理を止める）を区別する。矛盾は次の単位で登録し、保存設計6.6の台帳で持続させる。
+
+| 種類 | 内容 | 解消の条件 |
+| --- | --- | --- |
+| fork | 未確定の同一高に異なるhash | 採用境界と連続する一方が照合で定まる |
+| anchor | 保存済み確定hashと異なるhash | 主ノードを含む2ノードで保存値との再一致。記録の訂正は管理者 |
+| identity | 登録世代との不一致 | 元の識別に戻る。新世代は管理者が登録 |
+| same_hash | 同一高・同一hashで時刻・ヘッダ項目・明細が異なる | ヘッダ項目は、hash再計算に一致する値が一つに定まり、別ノードでも同じ値を確認する。明細は、同じhashについて全照合に成功した再取得が得られ、食い違う値が誤りだった根拠が残る |
+| time_order | 3.9の逆転 | 逆転した両側の時刻をヘッダ検査で確認し直し、順序が正常になる |
+| details | 件数・親子・手数料・Statement・Merkle根の不一致 | 同じhashの再取得で、当該照合を含む関係する照合がすべて成功する |
+| settings | 設定の適用根拠の食い違い | 6.3.1の再確認で根拠が一意になる。適用範囲の訂正は管理者 |
+
+- 検出した矛盾は、値を採用しなかった場合も登録する。双方の値、取得元のnode_ref、観測時刻、対象の高・hash、影響範囲を残す。
+- 実行境界の変更、固定Fの更新、再取得の失敗、値の欠落、該当ブロックが今回の取得範囲から外れたことでは解消しない。
+- 一部のデータ種別だけの再取得では、その種別に関係する照合だけを再評価する。例えば取引だけを再取得した場合も、手数料総額（ヘッダ・Receiptを含む）の照合を再評価し、不一致なら登録し、すべて一致した場合だけ解消する。
+- 解消時は、解消根拠と時刻を記録し、影響範囲を再計算待ちにする。登録と解消の履歴は消さない。
+- 管理者の訂正は運用設計4.3に従う。
+
+### 3.11 REST補完
+
+取得失敗または照合不一致は、同じノードで有限回再試行した後、原因と予算に応じて選出済みの別ノードのRESTで補完する。論理的な取得1件の試行は、補完を含めて最大3回とする。3.3のノード間照合と3台目の照会はこの回数に数えない。
+
+| データ | RESTでの補完 |
+| --- | --- |
+| ブロックヘッダ・件数・手数料 | 可。3.4の検査を適用する |
+| 取引（Embeddedを含む）、送金、操作 | 可。6.2の操作で1高ずつ全ページを取得し、4.7の照合が揃った場合に限る |
+| Receipt・解決Statement | 可。`height`を1高ずつ指定し、返却された全件の高を確認する |
+| 元の`meta.addresses`（M07の関連件数、M08の関与識別子） | 不可。RESTの応答から同じ集合を得られないため欠損とする |
+| finalizedBlocks | 不可。REST /chain/infoの報告値と区別する |
+| M13・残高復元の取引内容の保証 | 不可（基本設計10.5.1）。通常統計に採用できても復元用の保証には使わない |
+
+- 1ブロックの明細を複数のノードから組み合わせる場合は、すべてのデータ種別が同じ高・hashに帰属し、必要な照合が揃うことを要する。揃わないデータ種別だけを欠損または矛盾とする。
+- 補完は1回の実行・ネットワークにつき最大50ブロック・200要求とし、チャンク間隔100msと並列1を守る。使ったノードと照合結果をデータ種別ごとの根拠に残す。
+- 現在の状態を過去の値の代わりに使わない。
+
+### 3.12 検証条件（取得境界・照合）
+
+固定データとテストダブルで確認する。基本設計8.7に対応する。
+
+| 条件 | 期待結果 |
+| --- | --- |
+| 高さの差が正常範囲、確定高だけが異なる | 低い側までを採用し、不一致としない |
+| 一方の確定高がアンカー未満 | F=Aで継続し、確定範囲を戻さない |
+| 先端のフォーク、2対1の一致、3台すべて不一致 | 条件を満たす2台の範囲、または全ノード共通の範囲だけを採用する |
+| 2対1の多数派がアンカーと不一致、またはスコアが低い | 多数派を採用しない |
+| 1台だけ応答し、後に2台目が復帰 | 候補だけを保存し、復帰後に照合できた範囲だけを採用する |
+| 候補ノードの世代不一致 | 候補だけを除外し、ネットワークを停止しない |
+| 固定Fと後から取得した同じ高・hashの明細で時刻が異なる。その後にFを更新 | 矛盾が残り、解消条件を満たすまで依存窓を完全としない |
+| 欠損を挟んだ離れた高との時刻逆転 | 影響範囲の全窓を完全としない |
+| 取引だけの再取得で手数料照合が不一致、次の再取得で一致 | 登録され、関係する照合がすべて成功した時点だけで解消する |
+| 保留した実行の後の参照 | 既存の境界と暫定結果が変わらない |
+| RESTで補完した取引 | M07の関連件数・M08の関与識別子は欠損、他の指標は照合に応じて採用する |
 
 ## 4. STEP 1-3 MongoDBフィールド対応・取得クエリ（確定）
 
@@ -137,9 +313,9 @@ ChainObservation/AcquisitionResultには少なくとも run_id、network_identif
 
 ### 4.1 取得対象と責務
 
-DBはcatapultを対象とする。blocks、transactions、finalizedBlocksは本節で取得契約を具体化する。transactionStatements、addressResolutionStatements、mosaicResolutionStatementsはM04/M06/M07等に必要な取得対象とするが、具体的なフィールド・索引・Receipt Source・解決規則は1-4で定める。現行accounts/mosaics/namespacesの状態、unconfirmedTransactions、partialTransactions、その他のコレクションは定型収集対象外。現在のリンクや残高を過去の取引の根拠にしない。
+DBはcatapultを対象とする。blocks、transactions、finalizedBlocksは本節で取得契約を具体化する。transactionStatements、addressResolutionStatements、mosaicResolutionStatementsはM04/M06/M07等に必要な取得対象とするが、具体的なフィールド・索引・Receipt Source・解決規則は1-4で定める。accountsはM13の候補の絞り込みと起点（5.9）に限り、アドレスを指定して取得する。現行mosaics/namespacesの状態、unconfirmedTransactions、partialTransactions、その他のコレクションは定型収集対象外。現在のリンクや残高を過去の取引・統計の根拠にしない。
 
-MongoReaderは固定の読み取りメソッドのみを提供し、MongoClient/Database/Collectionを外部に渡さない。無認証は同一ホストのloopbackへ固定し、認証時は読取専用アカウントを使用する。接続先自動発見・自動切替を行わない。設定値は管理者の設定からのみ受け付ける。固定find、必要な索引メタデータ・接続確認の読み取りだけを許可し、全件走査・書込・索引追加・任意コマンド・任意集約を行わない。
+MongoReaderは固定の読み取りメソッドのみを提供し、MongoClient/Database/Collectionを外部に渡さない。無認証は同一ホストのloopbackへ固定し、認証時は読取専用アカウントを使用する。MongoDBの接続先は管理者設定の1台だけとし、自動発見・自動切替を行わない（別ノードによる補完はRESTに限る。3.11）。設定値は管理者の設定からのみ受け付ける。固定find、必要な索引メタデータ・接続確認の読み取りだけを許可し、全件走査・書込・索引追加・任意コマンド・任意集約を行わない。
 
 ### 4.2 blocksのフィールド対応
 
@@ -165,7 +341,20 @@ BSON longは64bit符号付き、intは32bit符号付き、binはgeneric binary s
 
 1-1のブロック時刻はUTCミリ秒を正規化後の時刻とし、取得根拠としてSymbol原時刻も保持可能とする。型の名前は内部契約候補であり、保存列名はSTEP 3で決める。BlockRecordに必要な共通フィールドのprojectionは上表。_idは不要。Normal=0x8143、Importance=0x8243、Nemesis=0x8043。高1とNemesisを対応させ、Nemesisは通常・Importanceとは別分類として扱う。未知種別は高・ハッシュ等が有効なら一般のブロック件数には残し、種別依存指標の品質に反映する。
 
-旧Importance固有のharvestingEligibleAccountsCount、votingEligibleAccountsCount、totalVotingBalance、previousImportanceBlockHashは現在のM01〜M12の必須指標に直接必要でないため初期projection・保存の必須項目としない。meta.generationHashも取得必須としない。generationHashSeedとは別のフィールドである。
+ヘッダ検査（3.4）と残高復元（5.8）のため、次の項目を追加で取得・保存する。上表の項目の意味と、既存指標での使い方は変えない。
+
+| MongoDBフィールド | BSON | 正規化名・型 | 用途 |
+| --- | --- | --- | --- |
+| block.signature | bin64 | signature: bytes | ヘッダ検査 |
+| block.proofGamma / proofVerificationHash / proofScalar | bin32 / bin16 / bin32 | 同名のsnake_case: bytes | ヘッダ検査 |
+| block.transactionsHash / receiptsHash / stateHash | bin32 | 同名のsnake_case: bytes | ヘッダ検査、明細・状態の照合 |
+| block.votingEligibleAccountsCount | int | U32。Importance・Nemesisだけ | ヘッダ検査、M13の網羅性確認 |
+| block.harvestingEligibleAccountsCount | long | U64。同上 | ヘッダ検査 |
+| block.totalVotingBalance | long | U64。同上 | ヘッダ検査、M13の網羅性確認 |
+| block.previousImportanceBlockHash | bin32 | bytes。同上 | ヘッダ検査 |
+| meta.stateHashSubCacheMerkleRoots | array of bin32 | bytesの順序付き配列 | 状態証明（5.9） |
+
+NormalブロックでImportance固有項目がないことは正常とし、欠損としない。meta.generationHashは取得必須としない（世代のgenerationHashSeedとは別のフィールドである）。meta.transactionMerkleTree・statementMerkleTreeは、明細から再計算するため取得しない。
 
 ### 4.3 transactionsの共通フィールド
 
@@ -179,6 +368,7 @@ BSON longは64bit符号付き、intは32bit符号付き、binはgeneric binary s
 | transaction.network | int | network_identifier: int | 全行 |
 | transaction.signerPublicKey | bin32 | signer_public_key: bytes | 全行 |
 | meta.hash | bin32 | transaction_hash: bytes | トップレベル |
+| meta.merkleComponentHash | bin32 | merkle_component_hash: bytes | トップレベル、取引集合の照合（4.7） |
 | transaction.size | int | size: int (正の値) | トップレベル |
 | transaction.maxFee | long | max_fee: U64 | トップレベル、実支払と区別 |
 | meta.addresses | array of bin24（既存関与アドレスの意味に従う） | involved_addresses: set[bytes] | トップレベル、M07/M08 |
@@ -191,7 +381,7 @@ meta.addressesは既存日次集計における関与アドレスの意味を維
 
 ### 4.4 finalizedBlocks
 
-block.height (long→正のint)、block.finalizationEpoch (int→U32)、block.finalizationPoint (int→U32)、block.hash (bin32→bytes) のみ。RESTの固定Epoch/Pointと一致する1行を取得し、固定F・ハッシュと照合する。Heightは非一意のため、高だけで確定記録を1件と仮定しない。観測時刻はReport側のREST観測時刻を使用し、確定が生じた時刻と同一視しない。
+block.height (long→正のint)、block.finalizationEpoch (int→U32)、block.finalizationPoint (int→U32)、block.hash (bin32→bytes) のみ。RESTの固定Epoch/Pointと一致する1行を取得し、固定F・ハッシュと照合する。採用境界Fが別ノードの報告による場合は、最新確定ラウンドの高がF以上であることを照合する（3.2）。Heightは非一意のため、高だけで確定記録を1件と仮定しない。観測時刻はReport側のREST観測時刻を使用し、確定が生じた時刻と同一視しない。
 
 ### 4.5 固定読み取りクエリ
 
@@ -205,10 +395,12 @@ L/Uは1-2の固定境界内のチャンク開始・終了高（両端含む）�
 | 時刻境界の直後 | block.timestamp >= S | block.timestamp:1 | block.timestamp_-1 | 1 |
 | 時刻境界の直前 | block.timestamp < S | block.timestamp:-1 | block.timestamp_-1 | 1 |
 | 確定ラウンド | block.finalizationEpoch=E AND block.finalizationPoint=Pnt | なし | block.finalizationEpoch_-1_block.finalizationPoint_-1 | 2 |
+| 最新確定ラウンド | なし（上位1件だけ） | block.finalizationEpoch:-1, block.finalizationPoint:-1 | 同上 | 1 |
+| アカウント状態 | account.address in [最大100件] | なし | account.address_1 | 件数+1 |
 
 range条件は $gte/$lte を使う。hash再照合のprojectionはblock.height、block.network、meta.hashに限定する。期間境界のprojectionはblock.height、block.timestamp、block.network、meta.hash、block.previousBlockHash。確定ラウンドのU32は対応するBSON int32ビット表現に変換し、等値検索を用いる。DB側でmeta.indexを含む複合ソートを要求しない。ブロック内の並び・親子結合はPython側で処理する。
 
-期間[start,end)を確定完全と判定するためには、各時刻境界の前後の隣接高・ハッシュ・時刻を確認する。終端以降の最初のブロックまでF以下で確認できること（終端と同時刻のブロックを含む）。Fの時刻より後の期間を完全扱いしない。開始が世代開始以前なら高1を境界として世代開始前を対象外と明示する。完全な空期間は連続した前後ブロックに挟まれ、その範囲が確認できた場合のみ0件とする。境界候補が固定H/F/Pを超えるときは集計対象に含めず、必要な確定・暫定範囲の境界が不足している場合は完全としない。時刻順序に矛盾があれば時刻境界に依存する集計を未確認とする。旧記録のtimestamp索引は一意であるが、同一時刻の取りこぼしを避ける条件は維持する。
+期間[start,end)を確定完全と判定するためには、各時刻境界の前後の隣接高・ハッシュ・時刻を確認する。終端以降の最初のブロックまでF以下で確認できること（終端と同時刻のブロックを含む）。Fの時刻より後の期間を完全扱いしない。開始が世代開始以前なら高1を境界として世代開始前を対象外と明示する。完全な空期間は連続した前後ブロックに挟まれ、その範囲が確認できた場合のみ0件とする。境界候補が固定H/F/Pを超えるときは集計対象に含めず、必要な確定・暫定範囲の境界が不足している場合は完全としない。時刻順序は3.9に従い、保持する離れた高と固定境界の時刻を含めて判定する。矛盾があれば、影響範囲の時刻境界に依存する集計を完全としない。旧記録のtimestamp索引は一意であるが、同一時刻の取りこぼしを避ける条件は維持する。
 
 ### 4.6 取得上限とエラー
 
@@ -216,7 +408,7 @@ range条件は $gte/$lte を使う。hash再照合のprojectionはblock.height�
 
 ### 4.7 チャンク内の照合・指標依存
 
-高さごとにT=トップレベル数、E=Embedded数、V=T+Eとし、対応版でT=meta.transactionsCount、V=meta.totalTransactionsCountを確認する。未知プラグイン等でメタデータの意味が保証できない場合は該当照合を未確認とし、共通構造の有効な件数は品質付きで保持可能とする。実支払手数料は各トップレベルsize×block.feeMultiplierの和をmeta.totalFeeと照合する。maxFeeを実支払としない。ブロック内全取引の取得が不完全なときは件数・手数料の照合を完全としない。符号なし整数の合計・積はPython intで計算する。
+高さごとにT=トップレベル数、E=Embedded数、V=T+Eとし、対応版でT=meta.transactionsCount、V=meta.totalTransactionsCountを確認する。未知プラグイン等でメタデータの意味が保証できない場合は該当照合を未確認とし、共通構造の有効な件数は品質付きで保持可能とする。実支払手数料は各トップレベルsize×block.feeMultiplierの和をmeta.totalFeeと照合する。maxFeeを実支払としない。ブロック内全取引の取得が不完全なときは件数・手数料の照合を完全としない。トップレベル取引のmerkleComponentHashをindex順に並べたMerkle根を計算し、block.transactionsHashと照合する（計算規則はパッケージ詳細設計5.2と同じ）。不一致は3.10のdetailsの矛盾とする。merkleComponentHashが取得できず照合できない場合は根拠に未実施と残すが、件数・親子・手数料の照合が成立する既存指標の品質は下げない。取引が0件なら根が32バイトの0であることを確認する。符号なし整数の合計・積はPython intで計算する。
 
 | 指標 | 主入力・依存 |
 | --- | --- |
@@ -231,7 +423,7 @@ range条件は $gte/$lte を使う。hash再照合のprojectionはblock.height�
 | M11 | Nodewatch/REST（1-5）、MongoDB独自ノード集計なし |
 | M12 | 上記指標の保存済み結果・中間データ |
 
-取得不良は高・フィールド・データ種別ごとに識別し、依存しない有効な指標を一律に失敗にしない。個別指標の完全性判定はSTEP 2で定める。既存の確定済みハッシュ・世代の不一致は1-2の停止規則を優先する。
+取得不良は高・フィールド・データ種別ごとに識別し、依存しない有効な指標を一律に失敗にしない。個別指標の完全性判定はSTEP 2で定める。手数料総額の照合は、ブロックヘッダ、全トップレベル取引、およびReceipt（5.5）に依存する。いずれかを再取得したときは再評価する（3.10）。既存の確定済みハッシュ・世代の不一致は1-2の停止規則を優先する。
 
 ### 4.8 残る事項
 
@@ -239,7 +431,7 @@ range条件は $gte/$lte を使う。hash再照合のprojectionはblock.height�
 
 ## 5. STEP 1-4 Alias解決・Receipt・取引固有情報（確定）
 
-2026-12-02: 統計指標設計M03/M04/M06/M07/M08/M10に必要な範囲を通常の詳細設計判断として確定する。取得元の現行状態に依存せず、ブロックに帰属する取引・Statementを根拠とする。旧Importance固有フィールドを定期収集しない方針は、Finalization停滞時にAI側が直接調査する責務分離についてのユーザー了承を維持する。
+2026-12-02: 統計指標設計M03/M04/M06/M07/M08/M10に必要な範囲を通常の詳細設計判断として確定する。取得元の現行状態に依存せず、ブロックに帰属する取引・Statementを根拠とする。Importanceブロック固有の項目は、ヘッダ検査とM13のために収集する（4.2）。Finalization停滞の原因を利用側が直接調査する責務分離は変えない。
 
 ### 5.1 根拠資料と適用範囲
 
@@ -247,21 +439,22 @@ range条件は $gte/$lte を使う。hash再照合のprojectionはblock.height�
 
 - [Statement mapper](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/TransactionStatementMapper.cpp)、[Resolution mapper](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/ResolutionStatementMapper.cpp)、[Block mapper](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/BlockMapper.cpp)
 - [MongoDB索引定義](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/scripts/mongo/mongoDbPrepare.js)、[Receipt mapper factory](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/MongoReceiptPluginFactory.cpp)、[HarvestFeeObserver](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/plugins/coresystem/src/observers/HarvestFeeObserver.cpp)
+- [Account state mapper](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/AccountStateMapper.cpp)、[EntityHasher](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/EntityHasher.cpp)、[Block.h](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/Block.h)、[KeyLink mapper](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/KeyLinkTransactionMapper.cpp)、[Finalization proof route](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/rest/src/routes/finalizationRoutes.js)
 - [Transfer mapper](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/plugins/transfer/src/TransferMapper.cpp)、[Transaction mapper](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/extensions/mongo/src/mappers/TransactionMapper.cpp)、同版mosaic/namespace各mapper、[ResolutionStatement](https://github.com/symbol/symbol/blob/client/catapult/v1.0.3.11/client/catapult/src/catapult/model/ResolutionStatement.cpp)
 
 旧資料でStatementコレクションの存在は確認済みだが、下記追加索引・フィールドの実機での存在・全履歴の対応は今回未検証。対応版ソースから固定クエリを設計できるため事前実機検証は行わない。実行時に索引・型・件数を照合し、差異は品質に反映する。未知版を既知版と推定して解釈しない。
 
 ### 5.2 Statementの一括取得
 
-4.2のblocks projectionにmeta.statementsCount（BSON int、非負、OptionalStatementの存在に依存）を追加する。4.5の固定読取に以下を追加する。各findはstatement.heightのBSON long範囲 $gte L / $lte U、sort statement.height:1、固定projection、maxTimeMS=10秒とする。_idは不要。下記のキー順を持つ既存索引をhintし、索引名はメタデータから対応キーを選択する（名前だけで互換としない）。すべての高さに対して3種類を取得し、件数の独立した根拠を確保する。対象外のReceiptの内容や未使用Aliasの値は永続化しない。取引ごとの追加問い合わせは行わない。
+4.2のblocks projectionにmeta.statementsCount（BSON int、非負、OptionalStatementの存在に依存）を追加する。4.5の固定読取に以下を追加する。各findはstatement.heightのBSON long範囲 $gte L / $lte U、sort statement.height:1、固定projection、maxTimeMS=10秒とする。_idは不要。下記のキー順を持つ既存索引をhintし、索引名はメタデータから対応キーを選択する（名前だけで互換としない）。すべての高さに対して3種類を取得し、件数の独立した根拠を確保する。M04・M06・M07では、対象外のReceiptの内容や未使用Aliasの値を使わない。残高復元のための保存は5.8に従う。取引ごとの追加問い合わせは行わない。
 
 | コレクション | 既存索引キー（対応版の定義） | projection |
 | --- | --- | --- |
-| transactionStatements | statement.height:1, statement.source.primaryId:1, statement.source.secondaryId:1 | statement.height、statement.source、statement.receipts.version/type/mosaicId/amount/targetAddress |
+| transactionStatements | statement.height:1, statement.source.primaryId:1, statement.source.secondaryId:1 | statement.height、statement.source、statement.receipts.version/type/mosaicId/amount/targetAddress/senderAddress/recipientAddress/artifactId |
 | addressResolutionStatements | statement.height:1, statement.unresolved:1 | statement.height、statement.unresolved、statement.resolutionEntries.source/resolved |
 | mosaicResolutionStatements | statement.height:1, statement.unresolved:1 | 同上 |
 
-statement.source.primaryId/secondaryIdはBSON int→U32。statement.receiptsとresolutionEntriesは配列であり、行数は配列要素数ではなくStatement文書数。Address系unresolved/resolvedはbin24、Mosaic系はBSON long→U64。Transaction Statementの一意キーは高＋source、Resolution Statementは高＋種類＋unresolved。受領データはそのチャンクのblock_hashと対応付ける。3種の文書総数を高ごとにmeta.statementsCountと照合し、重複・範囲外・不正source・配列構造を検査する。カウントは元DB内の整合性確認であり暗号学的検証ではない。対象版でblock mapperが出力しない場合や件数不一致時は完全性未確認・欠損等を明示し、空の検索結果を無条件に0とみなさない。全3種の正常終了と有効なcountが一致した場合に、存在しないStatement/Receiptを不存在と判定できる。既知の正の値は部分的な根拠として扱い得るが、総額・完全な件数・0件等には品質条件を適用する。ブロックハッシュ前後照合は3.4に従う。
+statement.source.primaryId/secondaryIdはBSON int→U32。statement.receiptsとresolutionEntriesは配列であり、行数は配列要素数ではなくStatement文書数。Address系unresolved/resolvedはbin24、Mosaic系はBSON long→U64。Transaction Statementの一意キーは高＋source、Resolution Statementは高＋種類＋unresolved。受領データはそのチャンクのblock_hashと対応付ける。3種の文書総数を高ごとにmeta.statementsCountと照合し、重複・範囲外・不正source・配列構造を検査する。カウントは元DB内の整合性確認であり暗号学的検証ではない。全Statementのhashから求めたMerkle根をblock.receiptsHashと照合できる場合（5.8）は、その結果も根拠に残し、不一致は3.10のdetailsの矛盾とする。対象版でblock mapperが出力しない場合や件数不一致時は完全性未確認・欠損等を明示し、空の検索結果を無条件に0とみなさない。全3種の正常終了と有効なcountが一致した場合に、存在しないStatement/Receiptを不存在と判定できる。既知の正の値は部分的な根拠として扱い得るが、総額・完全な件数・0件等には品質条件を適用する。ブロックハッシュ前後照合は3.4に従う。
 
 取得上限（設定可能な初期値）は3種類合計20,000文書、Receipt/Resolution entry合計100,000要素、BSON合計32MiB（取引側とは別の予算）、カーソルbatchSize 500。超過時は4.6の縮小・繰越規則を使用し、3種類の完全性を偽らない。共通データや直接解決可能な値等は独立に保持可能。実行時間の共通予算は拡張しない。
 
@@ -299,7 +492,7 @@ meta.addressesは対象版TransactionMapperでUnresolvedAddressSetを出力し�
 
 ### 5.5 ハーベスト・インフレReceipt（M04）
 
-対象版のReceipt version=1。type=0x2143 (Harvest_Fee)、0x5143 (Inflation) を解釈する。version/typeはBSON int、mosaicId/amountはlong→U64、Harvest_FeeのtargetAddressはbin24。sourceと配列内位置を記録し、通常はブロック起因(0,0)を期待する。ReceiptRecordの識別は世代＋block_hash＋source＋receipt_index（配列の0始まり）とする。受取先・金額が同じ別Receiptを重複と見なさない。その他のtypeは対象外として数・構造の検査に必要な情報だけ扱い、ロック返却、レンタル料等を報酬に加えない。
+対象版のReceipt version=1。type=0x2143 (Harvest_Fee)、0x5143 (Inflation) を解釈する。version/typeはBSON int、mosaicId/amountはlong→U64、Harvest_FeeのtargetAddressはbin24。sourceと配列内位置を記録し、通常はブロック起因(0,0)を期待する。ReceiptRecordの識別は世代＋block_hash＋source＋receipt_index（配列の0始まり）とする。受取先・金額が同じ別Receiptを重複と見なさない。その他のtypeはM04の対象外とし、ロック返却、レンタル料等を報酬に加えない。
 
 HarvestFeeObserverでは、手数料と当該高のインフレ発行額を合算した後、ハーベスター、受益者、ネットワークへ配分し、実際の入金先へのHarvest_Fee Receiptを生成する。そのためHarvest_Feeを純粋な取引手数料として扱わない。転送先のアカウント処理もあるため、ReceiptのtargetAddressから受取主体の役割を決めつけない。
 
@@ -310,7 +503,7 @@ HarvestFeeObserverでは、手数料と当該高のインフレ発行額を合�
 - Receiptの配分を手数料分/インフレ分へ按分して事実としない。F、I、実受取総額を別に保持する。受取主体の役割が別根拠で確認できないときは宛先別総額のみ。
 - インフレ額が確認できた連続高を比較し、変更高・前後値・差を記録。欠損をまたいだ場合は変更範囲のみを示し、高を確定しない。
 
-根拠保存は必要なReceiptの正規化情報・照合状態とし、全ReceiptやMerkle treeの全面複製はしない。完全性判定はSTEP 2で具体化する。
+M04の根拠は必要なReceiptの正規化情報・照合状態とする。完全性判定はSTEP 2で具体化する。
 
 ### 5.6 モザイク・Namespace操作（M10）
 
@@ -332,13 +525,65 @@ OperationRecordは取引識別子・高・ブロックハッシュ・type/versio
 
 1-5でenableVerifiableReceipts、世代別通貨設定等の取得元と適用根拠を具体化する。1-6で型・未知版・欠損の品質コードを定める。STEP 2では正のTransfer件数・自己送金・報酬総額・変更イベント等の依存関係と集計品質、STEP 3では根拠の保持形式を決める。旧実装の試験・実機検証・新規実装は行わない。
 
+### 5.8 残高復元とM13のための明細
+
+基本設計10.5.4の追加項目を次のとおり取得する。4.5と5.2の読み取りに含め、同じ範囲を別に読み直さない。
+
+**Receipt**: version・type・sourceと、種別ごとの次の全項目を正規化する。
+
+| 種別の系統 | type | 項目 |
+| --- | --- | --- |
+| BalanceTransfer | 0x124D、0x134E | senderAddress、recipientAddress、mosaicId、amount |
+| BalanceChange | 0x2143、0x3148、0x2248、0x2348、0x3152、0x2252、0x2352 | targetAddress、mosaicId、amount |
+| Inflation | 0x5143 | mosaicId、amount |
+| ArtifactExpiry | 0x414D、0x414E、0x424E | artifactId |
+
+解決Statementは、unresolvedと、resolutionEntriesのsource・resolvedの全件を順序どおり正規化する。未知のtype・versionは識別情報を残し、残高復元には非対応として渡す。
+
+**取引**: 5.3と5.6に加え、通常・Embeddedの両方で次を取得する。全トップレベル取引のsize・signer_public_key・merkle_component_hash（4.3）も復元の入力とする。
+
+| 種別 | type | transaction以下の項目 | 用途 |
+| --- | --- | --- | --- |
+| Hash Lock | 0x4148 | mosaicId、amount、duration、hash | Receiptとの照合 |
+| Secret Lock | 0x4152 | mosaicId、amount、recipientAddress、secret、hashAlgorithm、duration | Receiptとの照合 |
+| Secret Proof | 0x4252 | recipientAddress、secret、hashAlgorithm | Receiptとの照合。proofは取得しない |
+| Mosaic Supply Revocation | 0x434D | sourceAddress、mosaicId、amount | 残高変動 |
+| Voting Key Link | 0x4143 | linkedPublicKey、startEpoch、endEpoch、linkAction | M13の鍵履歴 |
+
+linkActionは0=解除、1=登録。startEpoch・endEpochはU32。Embeddedの署名者は、親ではなくEmbedded自身のsignerPublicKeyを使う。
+
+**検査**: 全Statementのhashとその順序からMerkle根を計算し、block.receiptsHashと照合する（規則はパッケージ詳細設計5.3と同じ）。Transferを含む各種の取引内容について、基本設計10.5.1の保証条件を高さごとに評価し、`content_assurance`として次を残す。
+
+| 条件 | 成立の判定 |
+| --- | --- |
+| source_registered | 取得元の登録（運用設計4.6）が有効で、観測したノード版が登録とパッケージの対応表に一致する |
+| complete_read | 取得元が主ノードのMongoDBで、4.6の上限で打ち切られず、カーソルが正常に完了した |
+| block_bound | 取引集合のMerkle根、ヘッダ検査、Embeddedの親の両キーが一致した |
+| fields_complete | 種別・版が既知で、上記の全項目が正しい型で存在し、Embeddedの番号と総数が一致した |
+
+四つすべてが成立した高さだけを保証の対象とする。取引のない高さは、transactionsHashが空を示すことを確認できれば保証を必要としない。成立しない高さは理由とともに欠損または矛盾として渡す。M01〜M12の採否には、この保証を使わない。
+
+### 5.9 アカウント状態と状態証明
+
+M13の候補の絞り込みには、MongoDB accountsの現在状態をアドレス指定で最大100件ずつ取得する。この値は証明されていないため、絞り込み以外に使わない。
+
+起点には次の三つを組で取得する。
+
+1. アカウント状態の全項目: address、addressHeight、publicKey、publicKeyHeight、accountType、supplementalPublicKeys（linked、node、vrf、voting.publicKeysのpublicKey/startEpoch/endEpoch）、importances（value、height）、activityBuckets（startHeight、totalFeesPaid、beneficiaryCount、rawScore）、mosaics（id、amount）。配列の順序を保持する。
+2. REST `/accounts/{address}/merkle` のraw（Merkle経路）。解析済みのtreeは使わない。
+3. 起点候補のブロックのヘッダ全項目とstateHashSubCacheMerkleRoots。
+
+取得は1アカウントずつ、1、2の順に行う。経路の根が、直近10ブロックのいずれかのルート一覧の先頭と一致する高さを起点高Hとする。一致する高がない、または状態のhashが葉と一致しない場合は、取得中にブロックが進んだものとして組の全体を取り直す（最大3回）。成立しなければ`state_proof_unmatched`とし、起点にしない。
+
+照合そのものはパッケージの検査層が行う。Reportは入力を欠かずに渡し、結果を保存する。起点の3項目は、証明で採用ブロックに結び付くため、主ノードのほか選出済みの公開RESTからも取得できる。起点として使うのは、Hが採用境界P以下になり、そのhashが採用済みの連続に含まれることを確認した後とする。取得時にPより上であれば、3項目を保存して次回以降の実行で確認する。
+
 ## 6. STEP 1-5 REST・Nodewatch取得仕様（確定）
 
 2026-12-02: 基本設計4、5.2、5.5、7.1、7.2およびM05/M11を具体化する通常の詳細設計判断。旧http_reads.py、rest_normalization.py、nodewatch_normalization.py、profile_data/symbol-rest.json、profile_data/nodewatch.json、旧P0-03/06の記録を参照。追加の実機検証は行わない。旧Nodewatchプロファイルのruntime_enabled=false等の旧工程状態は現行設計の採否を拘束しない。
 
 ### 6.1 HTTP共通取得契約
 
-RESTはネットワーク別の管理者設定の固定origin、Nodewatchは6.5の固定originを利用する。GETのみ、固定パスと固定パラメータを使用し、URL・任意クエリを参照CLIから受け付けない。接続先の自動切替・リダイレクト・環境変数によるプロキシ経由・Nodewatchが返したendpointへのアクセスを行わない。TLS使用時は証明書検証を必須とする。httpx.Client相当の接続再利用、同時接続1を採用する。
+RESTの接続先は3.8で選出したノードのoriginに限り、管理者が設定したものと自動探索したものを区別する。自動探索したoriginには6.10を適用する。Nodewatchは6.5の固定originを利用する。GETのみ、固定パスと固定パラメータを使用し、URL・任意クエリを参照CLIから受け付けない。リダイレクト・環境変数によるプロキシ経由の接続を行わない。Nodewatchが返したendpointは、3.8と6.10の確認を通ったものだけを接続先に使う。認証情報・Cookieを公開ノードへ送らない。TLS使用時は証明書検証を必須とする。httpx.Client相当の接続再利用を採用する。明細の取得は同時接続1とし、3.2・3.3の軽量な照合だけは、異なるノードへ各1接続の同時照会を認める。
 
 基本設計7.1に従い接続5秒・読取15秒、初回含め最大3試行、実行全体の開始停止・強制終了予算を維持する。追加の通常設計値として1応答の受信上限16MiB、応答全体の期限30秒（残り実行予算との小さい方）、Nodewatch各一覧の行上限20,000行を設定可能な初期値とする。受信はストリームで上限を検査し、超過時は正常な部分一覧として採用しない。Accept: application/json、Accept-Encoding: identityを使用する。想定外の圧縮、HTTP 200以外、JSONの不正な型・構造、重複キー、非有限数を区別して拒否する。raw responseをログ・永続データに残さない。取得開始/完了UTC時刻、HTTPステータス、必要な取得メタデータ、理由コードのみ保持する。経過時間・予算はmonotonic clockで判定する。
 
@@ -351,16 +596,24 @@ RESTはネットワーク別の管理者設定の固定origin、Nodewatchは6.5�
 | 固定GET | 正規化フィールド | 取得タイミング |
 | --- | --- | --- |
 | /chain/info | height、latestFinalizedBlock.height/hash/finalizationEpoch/finalizationPoint | 各収集開始（H/F固定）、必要な終了時再確認 |
-| /node/info | networkIdentifier、networkGenerationHashSeed、version | 各収集開始・終了時の世代照合 |
+| /node/info | networkIdentifier、networkGenerationHashSeed、version、publicKey、nodePublicKey | 各収集開始・終了時の世代照合 |
+| /chain/info（追加項目） | scoreHigh、scoreLow（U64の十進文字列） | 同上。3.3の比較に使う |
 | /network/properties | 6.3の項目 | 24時間ごと（最終確認成功から）、初回・変更等の6.3.1の条件成立時 |
-| /blocks/{height} | block.height/network/timestamp/previousBlockHash、meta.hash | 3.2/3.4で要求する高1・H・F・保存済みアンカー等 |
+| /blocks/{height} | meta.hashと、4.2のヘッダ全項目・件数・手数料・stateHashSubCacheMerkleRoots | 3.2〜3.4の照合、3.11の補完、5.9の起点 |
 | /mosaics/{mosaicId} | mosaic.id/divisibility/startHeight（適用根拠）、必要時duration | 世代登録・通貨設定変化・根拠不足時 |
 | /node/health | status.apiNode/db | 各収集開始、診断用 |
+| /transactions/confirmed | height=1高、embedded=true、pageSize=100、pageNumber=1から順に、order=asc。4.3・5.3・5.6・5.8の項目 | 3.11の補完だけ |
+| /statements/transaction | height=1高、pageSize=100、pageNumber、order=asc。5.8の項目 | 同上 |
+| /statements/resolutions/{address,mosaic} | height=1高、pageSize=100、pageNumber、order=asc。5.8の項目 | 同上 |
+| /accounts/{address}、/accounts/{address}/merkle | 5.9の項目 | M13の起点取得 |
+| /finalization/proof/epoch/{epoch} | 6.11の項目 | M13のProof取得 |
 | /node/server | serverInfo.restVersion | 24時間ごと、初回・変更等の6.3.1の条件成立時、診断用 |
 
 高は正の1..2^63-1の整数または厳密な10進整数文字列、timestampは0..2^63-1のSymbol epoch ms、epoch/point/versionはU32のJSON整数、networkIdentifierはU8、ハッシュ/seedは64桁16進→bytes32。REST versionは文字列、Catapult versionはU32の4バイトを上位から十進のドット区切りに変換する。healthはup/downをboolへ変換し未知値はnullとする。block要求高と返却高・networkの一致を確認する。H/Fの時刻は同一高のハッシュと組にし、観測時刻を付す。RESTのHのブロックはchain/info取得と同時点の原子的スナップショットとはみなさない。Fの時刻は3.2の照合結果と結び付ける。RESTのchain/infoやhealthが正常でもMongoDBの整合性を保証しない。取得した値からネットワーク全体の最新高やノード稼働を断定しない。
 
-/network/fees/transaction、ノードピア一覧、個々のアカウント・全モザイク一覧等は初期定型取得に含めない。手数料はMongoDBから算出し、原因調査等は利用側に委ねる。
+ページ取得は、返却件数がpageSize未満になるまで続け、全件の高さが要求と一致することを確認する。解決Statementはheightを必ず指定する（fromHeight/toHeightは無視され全履歴が返る）。/finalization/proof/height/{height}は使わない。
+
+/network/fees/transaction、ノードピア一覧、アカウント一覧の検索・全モザイク一覧等は初期定型取得に含めない。手数料はMongoDBから算出し、原因調査等は利用側に委ねる。
 
 ### 6.3 世代別設定
 
@@ -375,6 +628,14 @@ RESTはネットワーク別の管理者設定の固定origin、Nodewatchは6.5�
 | chain.enableVerifiableReceipts | bool、文字列true/falseを厳密解釈（明示的なJSON boolも許可） |
 | chain.blockGenerationTargetTime | 秒単位の正整数、補助的な設定値 |
 | chain.maxTransactionsPerBlock | U32の正整数。適用高・設定版とともに保存。M03容量使用率用（2026-12-02追加） |
+| network.nemesisSignerPublicKey | bytes32。残高復元用 |
+| chain.harvestingMosaicId | U64の非ゼロ実MosaicId。M13・残高復元用 |
+| chain.enableVerifiableState | bool。同上 |
+| chain.importanceGrouping、chain.votingSetGrouping | U64の正整数。M13用 |
+| chain.minVoterBalance、chain.maxMosaicAtomicUnits | U64、最小単位。M13・残高復元用 |
+| fork_heights.* | 項目名ごとのU64の列（1項目に複数の高さがあり得る）。応答にある全項目を、未知の名前も含めて保持する。残高復元の対応範囲の判定用 |
+
+M13・残高復元用の項目は、M13が有効なときだけ必須とする。欠損・不正・未知の項目があっても、M01〜M12の設定確認の成否を変えない。finalization設定（Size、Threshold、除外条件）はこの応答に含まれないため、管理者の登録（運用設計4.5）から得る。
 
 設定文字列は対応版の秒接尾辞s、十進/16進と正しいアポストロフィ桁区切りを項目ごとに解釈する。空欄、float、未知単位・表現を0に補正しない。ネットワーク識別情報の欠損・矛盾は3.2の世代照合失敗として処理する。その他の設定項目が不明な場合は項目別にnullと理由を付し、登録世代が確認できる部分設定を候補として保存できる型とする。設定項目の値確認・対象高への適用確認は別に記録し、既知の項目を一括して破棄しない。保存設計3.1のNULL・品質・適用範囲の契約に従う。epochAdjustmentは同じnemesis/seedで確認した世代の起点情報として扱う。変更・不一致を通常の設定更新として無断採用しない。
 
@@ -404,6 +665,8 @@ SQLiteに世代別の確認済み設定、設定版、適用範囲と根拠、�
 
 ### 6.4 チェーン状態の観測（M05）
 
+観測はノードごとに記録する。M05の系列は主ノードの報告値から作り、照合ノードの観測は照合の根拠として別に保存する。主ノードが使えない実行では、公開RESTの観測を別系列とし、主ノードの系列につなげない（統計設計5.2）。
+
 各実行でchain/infoの応答完了時刻を観測基準とし、H/F/epoch/point/hash、対応するH/Fの時刻、各照合結果を別フィールドとして保持する。H-F、H時刻-F時刻、観測UTC時刻-F時刻の計算入力を区別する。観測から観測へのFの差と停滞の観測時間を得られるようにする。欠測を補間せず、停滞の正確な開始/終了時刻を断定しない。集計方法はSTEP 2で決める。
 
 保存済み確定ハッシュ不一致・世代不一致による停止中も、取得できるchain/info等を観測として保持する。登録世代との対応が確認できない観測を当該世代の確認済み確定アンカーや統計に昇格しない。M05のオンチェーン確定軸は対象外（snapshot）とし、観測中のFが示す確定性とスナップショットの品質を区別する。
@@ -417,7 +680,7 @@ SQLiteに世代別の確認済み設定、設定版、適用範囲と根拠、�
 | Mainnet | https://nodewatch.symbol.tools |
 | Testnet | https://nodewatch.symbol.tools/testnet |
 
-各originから GET /api/symbol/nodes/api と GET /api/symbol/nodes/peer を順次呼び出す。共通queryは only_ssl=false、limit=0、order省略。limit=0は提供元契約の全件要求であり、ネットワーク全体の網羅性を保証しない。ページングは初期対応しない。/api/symbol/height と /api/symbol/nodes/count の提供元集計値は定型収集対象外。個別ノードへのアクセス・DNSによる重複判定・現在値による過去観測補完を行わない。
+各originから GET /api/symbol/nodes/api と GET /api/symbol/nodes/peer を順次呼び出す。共通queryは only_ssl=false、limit=0、order省略。limit=0は提供元契約の全件要求であり、ネットワーク全体の網羅性を保証しない。ページングは初期対応しない。/api/symbol/height と /api/symbol/nodes/count の提供元集計値は定型収集対象外。M11の観測のために個別ノードへアクセスせず、DNSによる重複判定・現在値による過去観測補完も行わない。照合ノードの候補としての利用は3.8に従い、M11の値に影響させない。
 
 Nodewatch収集周期は独立の設定で初期30分とする。各scopeの取得開始/完了時刻を保存し、同一収集グループIDで関連付ける。二つのHTTP応答を同一瞬間の原子的観測とみなさない。片方が失敗した場合、成功したscopeの観測だけ保存し、結合結果は部分または利用不能とする。前回成功したscopeを今回の観測へ混ぜない。空の正常応答は当該scopeの観測行数0であり、全ノード数0ではない。
 
@@ -427,7 +690,7 @@ Nodewatch収集周期は独立の設定で初期30分とする。各scopeの取�
 | --- | --- |
 | mainPublicKey | bytes32またはnull、診断用の鍵集合 |
 | nodePublicKey | bytes32またはnull、診断用の鍵集合 |
-| endpoint | HTTP(S) URI文字列またはnull、観測レコードの区別に利用。接続先に使用しない |
+| endpoint | HTTP(S) URI文字列またはnull、観測レコードの区別に利用。照合ノードの候補には3.8・6.10の確認後だけ使う |
 | version | 版文字列またはnull |
 | roles | U32 bitmaskまたはnull。Peer=1/API=2/Voting=4 |
 | height | 正の整数またはnull |
@@ -454,6 +717,43 @@ Nodewatchは取得元が表明するネットワーク別に保存する。旧Op
 ### 6.9 引継ぎ
 
 1-6でREST/Nodewatchの厳密な型変換、品質理由コード、未知構造の扱いを統一する。STEP 2でM05/M11の算出と母集団、STEP 3で設定履歴・スナップショット・scope別保持、STEP 5で独立実行と予算配分を設計する。新規追加REST /mosaics/{mosaicId}・chain.enableVerifiableReceiptsは公開仕様に基づく設計であり、現行実機の応答は今回未検証。Nodewatchの内部識別・網羅性・元データ鮮度は未確認として扱えるため追加の実機検証を前提としない。基本設計変更・実装・試験は行わない。
+
+### 6.10 自動探索した接続先の安全性
+
+自動探索したorigin（discovered）には、管理者設定の接続と別のHTTPクライアントを使い、次を常に適用する。
+
+| 段階 | 規則 |
+| --- | --- |
+| 形式 | schemeはhttp/https。userinfo・query・fragment・ルート以外のpathを拒否。portは80・443・3000・3001だけ。ホスト名はASCIIの253文字以内で、末尾のドットや単一ラベルを拒否 |
+| 名前解決 | 自前で解決し、得られた全アドレスを検査する。1件でも不許可のアドレスがあれば接続しない |
+| 不許可のアドレス | グローバルに到達可能でないもの（ループバック、プライベート、リンクローカル、共有アドレス、予約、文書用、マルチキャスト、未指定）。IPv4射影・NAT64・6to4・Teredoは、埋め込まれたIPv4も検査する。IPアドレス表記のホストも同じ検査をする |
+| 接続 | 検査したアドレスへ直接接続し、HostとTLSのSNI・証明書検証には元のホスト名を使う。接続後に相手アドレスが検査済みのものと一致することを確認する |
+| 再接続 | 新しい接続のたびに名前解決と検査をやり直す。過去の合格を流用しない |
+| 要求 | 6.2の固定操作だけ。パスの変数は型検証済みの整数・hash・アドレスから組み立てる。リダイレクト応答は失敗とする |
+| 応答 | 照合・適格確認の操作は1応答1MiB、補完の明細は6.1の上限。文字列はデータとして扱い、制御文字を拒否する |
+| 記録 | originやアドレスを、参照結果・ログ・例外文に出さない。node_refと理由コードだけを出す |
+
+httpで接続した相手の応答は、経路上で書き換えられ得る。照合に使えるが、TLSを使わなかったことを根拠に残し、同時に選ぶ2台がともにhttpになる場合は採用境界を決めず候補として扱う。
+
+検証条件: 上表の各拒否条件、検査後に名前解決の結果が変わる場合、許可・不許可のアドレスが混在する場合、リダイレクトを返す場合に、不許可の接続が発生しないこと。管理者設定の非公開アドレスには接続できること。
+
+### 6.11 Finalization Proof（M13）
+
+GET /finalization/proof/epoch/{epoch} を使う。epochは正のU32。応答を次のとおり正規化し、原順序を保つ。
+
+| 項目 | 型 |
+| --- | --- |
+| version | U32。既知版は1 |
+| finalizationEpoch、finalizationPoint | U32 |
+| height、hash | 正の高、bytes32 |
+| messageGroups[].stage | U32。0=Prevote、1=Precommit。それ以外は値のまま残し、評価に使わない |
+| messageGroups[].height、hashes[] | 先頭hashの高、bytes32の配列。i番目のhashの高はheight+i |
+| messageGroups[].signatures[].root / bottom | parentPublicKey（bytes32）、signature（bytes64） |
+
+- 返却されたepochが要求と異なる場合は`invalid_response`とする。404は当該Epochの未収録・未保持とし、通信失敗と区別する。
+- 上限（設定可能な初期値）は1応答4MiB、groups 1,000、署名合計20,000、hash合計20,000とし、超過時は部分値を採用しない。
+- 取得元は主ノードのRESTを優先し、失敗時は選出済みの公開RESTで補完できる。取得元のnode_refを記録し、異なるノードのProofを一つに合成しない。
+- 構造の検証、採用、評価は[M13詳細設計](07-voting-finalization.md)に従う。
 
 ## 7. STEP 1-6 型変換・取得品質・異常データ（確定）
 
@@ -515,10 +815,12 @@ finalizedはF以下という条件だけで付与せず、世代・ハッシュ�
 | 型・構造 | field_missing, field_null, invalid_type, invalid_range, invalid_binary, invalid_address, invalid_structure, duplicate_record, duplicate_index, unsupported_version, unknown_type, unknown_role_bits |
 | チェーン整合性 | identity_evidence_missing, network_mismatch, generation_mismatch, seed_mismatch, finalized_evidence_missing, finalized_hash_mismatch, finalization_regressed, anchor_evidence_missing, block_missing, block_link_mismatch, block_hash_changed, timestamp_order_mismatch |
 | 依存データ | transaction_count_mismatch, aggregate_parent_mismatch, fee_mismatch, statement_count_missing, statement_count_mismatch, receipt_mismatch, resolution_missing, resolution_ambiguous, settings_unverified, settings_mismatch |
+| ノード選出・照合 | node_unavailable, node_sync_lag, node_excluded, node_disagreement, cross_check_missing, single_node_only, operator_shared_suspected, endpoint_rejected, header_hash_mismatch, header_unverified, same_hash_conflict, transactions_hash_mismatch, receipts_hash_mismatch, rest_supplement_unsupported |
+| M13・残高復元 | state_proof_unmatched, content_assurance_missing, source_not_registered, proof_not_available, proof_structure_invalid |
 | 観測品質 | coverage_unverified, source_observation_time_unknown, source_freshness_unknown, chain_identity_unverified, scope_missing, invalid_node_height |
 | 鮮度 | collection_delay, source_delay, awaiting_finalization |
 
-Issueはcode、source（mongo/rest/nodewatch）、operation/data_kind、network、generation_id（確認できた場合）、対象高/範囲またはsnapshot/scope、field（固定フィールドパス）、対象識別子（安全な正規化済み根拠がある場合）、affected_count、severity、dispositionを持つ。severityはdiagnostic/warning/error、dispositionはcontinue/defer/discard/stop_network。生値・接続情報・メッセージ内容・秘密情報を含めない。理由の深刻度だけで停止判断しない。コードと対象範囲・照合段階から1-2の規則を適用する。
+Issueはcode、source（mongo/rest/nodewatch）、node_ref（該当する場合）、operation/data_kind、network、generation_id（確認できた場合）、対象高/範囲またはsnapshot/scope、field（固定フィールドパス）、対象識別子（安全な正規化済み根拠がある場合）、affected_count、severity、dispositionを持つ。severityはdiagnostic/warning/error、dispositionはcontinue/defer/discard/stop_network。生値・接続情報・メッセージ内容・秘密情報を含めない。理由の深刻度だけで停止判断しない。コードと対象範囲・照合段階から1-2の規則を適用する。
 
 | 異常 | 処理単位 |
 | --- | --- |
@@ -527,8 +829,11 @@ Issueはcode、source（mongo/rest/nodewatch）、operation/data_kind、network�
 | 取引親子・件数・Receipt照合不一致 | 当該ブロックと依存する指標。取得元の矛盾を隠さない |
 | ブロック高/ハッシュ/世代を特定不能 | 当該レコードの採用不可、連続性の欠損を記録 |
 | 暫定ハッシュ変化 | 該当チャンク再取得、旧暫定の取消判断は3.5 |
-| 登録済み世代・保存済み確定ハッシュ不一致 | 該当ネットワークのオンチェーン処理停止 |
-| 確定アンカーの根拠不足・F後退 | 当該実行のオンチェーン処理保留、保存済み確定値維持 |
+| 登録済み世代・保存済み確定ハッシュ不一致 | 該当ネットワークのオンチェーン処理停止（公開RESTの候補だけの不一致は候補の除外。3.2） |
+| 同一hashの項目・明細の矛盾、時刻順の逆転 | 矛盾を登録し、影響範囲だけを不一致とする（3.9・3.10） |
+| 2台目の照合が得られない | 候補として保存し、採用を保留。既存の採用値は維持 |
+| 確定アンカーの根拠不足 | 当該実行のオンチェーン処理保留、保存済み確定値維持 |
+| 報告された確定高の後退 | 3.3に従いF=Aで継続できる場合は継続し、診断を記録 |
 | Nodewatchの一部不正行・scope失敗 | 行・フィールド・scope別に品質を付与。他取得元を止めない |
 
 異常値を0に置換しない。欠損と仕様で省略可能な空値を区別する（例: 既知版Transferのmessage省略は5.3に従う）。未知種別・未知versionでも共通構造と意味が確認できる件数は保持可能だが、未知の固有bodyを既知版と同一視しない。未知の追加フィールドは使用しない。未取得・不正な型はnullと理由を返し、フィールドごとに有効性を保持する。
@@ -543,10 +848,13 @@ Issueはcode、source（mongo/rest/nodewatch）、operation/data_kind、network�
 
 | 要素 | 主なフィールド |
 | --- | --- |
-| RunContext | run_id, network_identifier, generation_id, identity_status, settings_version, started_at_ms, H/F/P, H/F hashes, verified_anchor |
+| RunContext | run_id, network_identifier, generation_id, identity_status, settings_version, started_at_ms, H/F/P, H/F hashes・時刻, verified_anchor, boundary_nodes（node_ref）, boundary_status（adopted/held/single_node） |
 | AcquisitionResult | run_id, source, operation, requested_range/scope, acquisition, requested_finality, started_at_ms, finished_at_ms, source_observed_at_ms, source_freshness, records, coverage, issues |
-| Coverage | data_kind, requested_height_ranges, received_height_ranges, validated_height_ranges, missing_height_ranges, mismatched_height_ranges, expected_count, received_count, valid_count, invalid_count, count_verified, continuity_verified |
+| Coverage | data_kind（blocks/transactions/statements/key_links/balance_details）, requested_height_ranges, received_height_ranges, validated_height_ranges, missing_height_ranges, mismatched_height_ranges, expected_count, received_count, valid_count, invalid_count, count_verified, continuity_verified |
 | TypedRecord | generation_id, block identityまたはsnapshot identity, 固有の正規化値、field_issues、source evidence |
+| CrossCheckResult | node_ref, height, block_hash, compared_fields, result（match/mismatch/evidence_missing）, checked_at_ms |
+| Contradiction | kind（3.10）, generation_id, heights, block_hash, field_group, sides（値・node_ref・観測時刻）, affected_scope |
+| ContentAssurance | height, block_hash, 5.8の四条件の結果, source_registration_id |
 | Issue | 7.3の固定コード・適用対象・件数・処置 |
 
 高さ範囲は両端を含む整数区間の正規化リストとする。未確認のexpected_count等はnull、正常な0件は0。received/validated/集計採用の各範囲を同一視しない。countはdata_kind・対象範囲ごとに意味を明示する。連続性・件数照合が適用外または根拠不足の場合はnullで理由を記録する。Nodewatchは高さ範囲の代わりにsnapshot/scope・行数・有効/不正件数を持つ。field_issuesは必要な欠損・矛盾だけを疎に記録し、全フィールドに同じ品質構造を複製する必要はない。
@@ -555,8 +863,15 @@ Issueはcode、source（mongo/rest/nodewatch）、operation/data_kind、network�
 
 ### 7.6 STEP 1の完了と残る限定確認
 
-1-1〜1-6の取得・正規化設計を完了とし、STEP 2へ進む。凍結基本設計、旧実装・資料、対象版ソースで設計できる範囲を確定した。追加Statement索引と実機フィールド、追加RESTモザイク/Receipt設定、過去の設定適用根拠、Nodewatchの網羅性・元観測時刻は現行実機では未確認。これらは取得契約・品質として扱い、情報が実際に必要になった時点で資料から判断不能なものだけ限定確認する。実装・試験・旧Phase 0/1の再開は行わない。統計・保存・参照・運用の設計と統合レビューが済むまでは詳細設計全体を凍結しない。
+1-1〜1-6の取得・正規化設計は、凍結基本設計、旧実装・資料、対象版ソースで設計できる範囲を定めた。追加Statement索引と実機フィールド、追加RESTモザイク/Receipt設定、過去の設定適用根拠、Nodewatchの網羅性・元観測時刻は現行実機では未確認。これらは取得契約・品質として扱い、情報が実際に必要になった時点で資料から判断不能なものだけ限定確認する。旧Phase 0/1の試験は再開しない。
 
 ### 7.7 容量使用率追加に伴う取得契約の追補（2026-12-02）
 
 ユーザー指示（基本設計8.5）によりChainSettingsにmax_transactions_per_blockを追加する。/network/propertiesのchain.maxTransactionsPerBlockを6.3/7.1の十進設定文字列規則で正のU32へ正規化し、設定版・適用高の根拠とともに保持する。旧P0-03記録の2026-11-28時点では両ネットワーク6,000だが固定値としない。現在取得した値だけで過去の適用範囲を断定せず、世代設定資料・確認済み設定履歴等から適用範囲を特定する。適用根拠不足なら容量指標のみsettings_unverifiedとする。BlockRecordのtype、meta.totalTransactionsCount、取引の親子・件数照合は既存取得を利用する。対象版プラグインのDeepCountが確認できない場合は容量用の計数を未確認とする。追加のMongoDB問い合わせ・実機検証は不要。6.3.1の独立した設定再確認周期で設定を確認する。保持中のブロック明細には検証済み容量計数、適用上限・設定版・品質（または同等の再現可能な根拠）を残し、取引明細削除後も容量指標を再計算できるようSTEP 3に引き継ぐ。
+
+### 7.8 変更記録
+
+| 日付 | 内容 |
+| --- | --- |
+| 2026-12-02 | 初版の確定、容量使用率の取得契約（7.7）の追加 |
+| 2026-12-29 | 再確定した基本設計4.2〜4.4、5.3、7.2、7.4、8.7、10.5.4・10.9に合わせて改訂。3章を2ノード照合・採用境界・ノード選出・時刻順・矛盾・補完へ再構成し、4.2・4.3・5.8・5.9・6.10・6.11の取得項目を追加した。既存指標の取得項目の意味、取得上限、型変換規則は変えていない |

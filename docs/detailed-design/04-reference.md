@@ -1,8 +1,8 @@
 # 参照詳細設計
 
-- 状態: 確定・凍結（2026-12-02）
+- 状態: 改訂中（2026-12-29着手。前版は2026-12-02に確定・凍結）
 - 正本: [参照契約](../basic-design/reference-contract.md)、[基本設計](../basic-design/basic-design.md)
-- 依存: [取得](01-acquisition.md)、[統計](02-statistics.md)、[保存](03-storage.md)
+- 依存: [取得](01-acquisition.md)、[統計](02-statistics.md)、[保存](03-storage.md)、[M13](07-voting-finalization.md)
 
 | STEP | 項目 | 状態 |
 | --- | --- | --- |
@@ -33,6 +33,8 @@ Pythonパッケージの独立console scriptとして symbol-network-report（�
 | get-reference | get_reference | reference_id |
 | status | status | network, generation, metrics（任意） |
 
+M13には、上の9操作とは別に9章の専用固定操作を加える。9操作の意味と要求は変えない。
+
 引数の厳密な必須性・許容組合せは4-2/4-3、ページと変更モードは4-4。status/list-networksは全ネットワークの明示的な一覧を許容し、統計/観測事実の検索は単一network必須。generation省略は指定networkの現行登録世代を選択する。ただしM05/M11の時点観測およびstatusの観測部分は、登録世代がなくてもnetwork単位の世代未確認系列を参照可能とする。解決済み系列は7に従い明示する。旧世代は明示指定。世代未確認の時点観測は指定networkの観測系列として明示し、現行世代の確定データに帰属させない。異なる世代やネットワークを暗黙に混ぜない。確定系の既定はfinalized、暫定は明示要求、M05/M11はnot_applicable。混在する指標要求では指標別に適用し、矛盾する指定は非対応として返す。
 
 ### 1.3 呼出方式
@@ -54,7 +56,7 @@ symbol-network-report aggregate --request-json '{"network":"mainnet","metrics":[
 
 ### 2.1 カタログ
 
-list-metricsは統計設計3〜6の全metric_idを正本とする。初期定義版1。M12はcompareの比較契約であり独立した指標群を複製しない。旧17系列は比較互換プロファイルとして対応表を公開し、別の意味の指標を同じIDに混ぜない。各項目にmetric_id、definition_version、description、unit、value_type、operations、filters（型、既定、組合せ制約）、granularities、finalities、composition_kind、availability、limitationsを持たせる。定義上の対応と実データの取得/保持/品質を区別する。network未指定時は定義のみ、指定時は世代・利用可能範囲・欠損の概要も返す。詳細な区間はstatusで取得する。定義はコードと保存定義版に照合し、利用者の要求で自動追加しない。
+list-metricsは統計設計3〜6とM13詳細設計8章の全metric_idを正本とする。M13の指標は、operationsに9章の操作だけを示し、latest・aggregate・timeseries・compareでは`unsupported_condition`とする。初期定義版1。M12はcompareの比較契約であり独立した指標群を複製しない。旧17系列は比較互換プロファイルとして対応表を公開し、別の意味の指標を同じIDに混ぜない。各項目にmetric_id、definition_version、description、unit、value_type、operations、filters（型、既定、組合せ制約）、granularities、finalities、composition_kind、availability、limitationsを持たせる。定義上の対応と実データの取得/保持/品質を区別する。network未指定時は定義のみ、指定時は世代・利用可能範囲・欠損の概要も返す。詳細な区間はstatusで取得する。定義はコードと保存定義版に照合し、利用者の要求で自動追加しない。
 
 ### 2.2 指標別許可条件
 
@@ -145,7 +147,37 @@ dataの操作別必須構造: list_networks={networks:[]}; list_metrics={metrics
 
 ### 3.5 品質と根拠
 
+次の三つを、互いに別の項目で返す。どれかを他の値から推測させない。
+
+| 項目 | 内容 |
+| --- | --- |
+| quality | 下記の状態と理由 |
+| adoption | 現行の値として使えるか（3.6） |
+| outcome | 呼出しの結果 |
+
 qualityは acquisition(acquired/not_acquired/failed/out_of_retention), completeness(complete/partial/gap/mismatch/not_computable/unverified), finality(finalized/provisional/revoked/not_applicable、採用なしnull), requested_finality, freshness(normal/delayed/unknown), source_freshness, reasons（取得設計7.3のコード配列）を持つ。鮮度判定時刻はevaluated_at、収集時刻・元観測時刻・最終成功時刻を区別し不明null。outcomeは呼出の軸でありqualityに混ぜない。結果単位で必要ならoutcomeも付与する。coverageはrequested_period、対象/採用/欠損/未確認/保持範囲外の区間、母集団別expected/valid/missing/invalid/not_applicable件数（不明null）、確定/暫定内訳、lower_boundフラグを持つ。区間は時刻または高さの半開区間で型を明示し、重複計上しない。evidenceはsource_kind、run_idまたは入力manifest識別、設定版、条件版、H/F/Pと確認hash、入力改訂/範囲の要約を持つ。取得根拠のない項目はnull。巨大な入力一覧は応答上限に従い要約し、根拠省略を明示する。完全空集合の件数/総量は"0"、未取得や未定義値はnull。部分値を完全値として返さない。動的鮮度は採用改訂を変更しない。
+
+evidenceには、値が依存した採用境界と、照合に使ったノードのnode_ref、照合の状態（matched / evidence_missing / single_node / mismatched）、照合した項目を含める。node_refは不透明なIDとし、接続先・運営者・名前を返さない。ノードごとの報告値（M05、statusのノード観測）は、採用境界と別の項目に置き、どのノードの値かをnode_refで示す。完全性の判定は統計設計2.7.1に従い、参照層で独自に緩めない。
+
+### 3.6 現行採用状態
+
+結果の行ごとに `adoption` を付ける。判定は保存設計6.7の順とし、値・head・再計算待ち・矛盾・coverage・境界を同じ読取りトランザクションで読む。
+
+| state | 条件 | value |
+| --- | --- | --- |
+| current | 現行の採用値、または安全な現行入力から動的に計算した値 | 返す |
+| unavailable | 未照合、再計算待ち、矛盾、境界外のため、現行値として使えない | null。reasonsとblocking_rangesを返す |
+| past_revision | get_referenceで過去の改訂を明示して指定した | 当時の値。現在の状態をcurrent_statusに分けて返す |
+| none | 採用した値がない | null |
+
+- 項目は `{state, reasons, blocking_ranges, computed}` とする。computedは、保存済み（stored）か動的（dynamic）かを示す。past_revisionだけは、current_statusと、存在すれば現行の参照IDも返す。
+- unavailableの値を、直前の改訂、別の期間、別のノードの値で埋めない。過去の改訂が存在することと、その参照IDは示してよい。
+- 一部の範囲だけが使えない期間統計は、統計設計2.7に従い、使える範囲から正確に計算できる場合だけ部分値を返す。このときstateはcurrent、completenessはpartialとし、使えない範囲をblocking_rangesに示す。範囲に矛盾があれば、completenessはmismatchとし、値を返さない。
+- 停止中でも、影響を受けない保存済みの値はcurrentとして返し、停止の理由をissuesに示す。
+- 正常な0件、未取得、算出不能、復元できない欠損、訂正できない欠損は、completenessとreasonsで区別する。取得元に残っていないために訂正できない範囲は `source_missing` を付け、再試行できるものと区別する。
+- 理由コード `not_cross_checked`、`recomputation_pending`、`open_contradiction`、`boundary_changed` をadoptionに使う。
+
+statusは、これに加えて、ノード別の最終報告（高、確定高、観測時刻）、採用境界、照合の状態、解消していない矛盾（種類、範囲、検出時刻、影響するデータ種別）、再計算待ちの件数と範囲、作業区分ごとの未処理と最後に処理した時刻を返す。
 
 通常の詳細設計判断として正準整数文字列、既約有理数、UTC日時、共通応答形式を採用。実際のschema作成・検証は実装工程、基本設計変更・実機検証・試験は行わない。次は4-4。
 
@@ -153,7 +185,7 @@ qualityは acquisition(acquired/not_acquired/failed/out_of_retention), completen
 
 ### 4.1 不変参照
 
-保存設計4.4の正準符号化を使用する。公開IDは snr1.<kind>.<payload>.<digest> とする。kindは aggregate/event/chain/node/dynamic/comparison の固定値、payloadは正準JSONのbase64url（paddingなし）、digestは領域識別子・codec版・kind・payloadの正準内容をSHA-256した64桁小文字hex。payloadは安定論理キー、定義版、採用改訂番号（動的はnull）、入力digest、内容digestを含む。論理キーは世代・指標・期間・確定区分・正規化条件、事実ではevent_id、観測ではnetworkと不変観測識別子。観測識別子は収集runのUUIDとscope/観測種別を用い、内部連番単独に依存しない。動的は正規化された単一結果要求と入力manifest digestを含む。比較は方式・両期間・比較契約版を含む。複数結果には行ごとにIDを付け、応答全体のIDを必須にしない。内容digestは値・静的品質・coverage・意味のある根拠を含み、評価時刻・動的鮮度・ページ位置を除く。欠損区間も入力manifestに含む。採用なしはIDなし。IDは認証・署名ではない。
+保存設計4.4の正準符号化を使用する。公開IDは snr1.<kind>.<payload>.<digest> とする。kindは aggregate/event/chain/node/dynamic/comparison/voting の固定値、payloadは正準JSONのbase64url（paddingなし）、digestは領域識別子・codec版・kind・payloadの正準内容をSHA-256した64桁小文字hex。payloadは安定論理キー、定義版、採用改訂番号（動的はnull）、入力digest、内容digestを含む。論理キーは世代・指標・期間・確定区分・正規化条件、事実ではevent_id、観測ではnetworkと不変観測識別子、votingでは世代・結果の種類・対象（M13詳細設計6.3のsubject）。観測識別子は収集runのUUIDとscope/観測種別を用い、内部連番単独に依存しない。動的は正規化された単一結果要求と入力manifest digestを含む。比較は方式・両期間・比較契約版を含む。複数結果には行ごとにIDを付け、応答全体のIDを必須にしない。内容digestは値・静的品質・coverage・意味のある根拠を含み、評価時刻・動的鮮度・ページ位置を除く。欠損区間も入力manifestに含む。採用なしはIDなし。IDは認証・署名ではない。
 
 get-referenceは形式・長さ・digest・正準性を検証し、固定検索で論理キーと改訂を解決し、保存内容と入力digestを照合する。保存済み旧改訂は現行headに置換せず返す。動的結果は保持された現行入力で同一manifestと内容を再現できる場合に限り返す（旧入力の探索や全改訂組合せ探索は初期非対応）。再現不能はtemporarily_unavailableではなくout_of_retention（削除確認時）またはnot_acquired（復元等で当該改訂不存在）、理由reference_unavailable/input_revision_unavailableを付す。形式不正はinvalid_input。旧定義を再計算する実装がなければunsupported_condition。保存済み旧結果は定義版を付して返す。現在の鮮度・取消状態は別欄で示し、当時の値・確定状態を改変しない。復元で同じ改訂番号に異なる内容が採用されてもdigest不一致により別IDとなる。参照時に永続化しない。ハッシュ衝突が確認された場合は失敗とし別内容を同一視しない。
 
@@ -259,3 +291,98 @@ STEP 4完了。通常の詳細設計判断として任意の管理側静的出�
 ## 8. STEP 6-4 実装範囲の限定
 
 参照処理は固定操作・指標カタログ・許可条件による分岐と共通の型/品質/集計処理で実現する。汎用クエリ言語、動的プラグイン、任意式評価、サーバー側セッション、全統計の変更feedを設けない。静的出力は既存参照処理を再利用し、別の集計実装を持たない。保存済み採用結果と動的結果の参照ID契約は維持する。
+
+## 9. M13の参照（Voting・Finalization健全性）
+
+### 9.1 操作
+
+参照契約6章の論理機能を、次の専用固定操作で提供する。いずれも保存済みの結果だけを読み、取得、再計算、シナリオの登録・実行を行わない。
+
+| CLI名 / 論理操作 | 必須 | 任意 | 返す内容 |
+| --- | --- | --- | --- |
+| voting-accounts / voting_accounts | network | generation, address, epoch, observed_start, observed_end, key_basis, page | 台帳、鍵、鍵期限、ノード対応、初回・最終の観測、資格の履歴 |
+| voting-epoch / voting_epoch | network | generation, epoch, address, basis, scenario_id, scenario_version, page | 参照高、W、T、有資格数、網羅性、アカウント別の資格・重み、復元の根拠 |
+| voting-proofs / voting_proofs | network | generation, epoch, point, stage, target, address, page | Proofの観測、4指標、証拠の状態、アカウント別の収録・鍵対応 |
+| voting-evaluations / voting_evaluations | network | generation, epoch, epoch_start, epoch_end, evaluated_start, evaluated_end, stage, scenario_id, scenario_version, basis, page | A・N・U、上下限、余力、不足、区分、仮定、分類の根拠 |
+
+- epochは正のU32。省略時は、各操作の最新の対象Epochを選び、`resolved_epoch` と、選んだ理由（active_round_epoch、最後に採用したEpoch）を返す。現在Epochの採用値がない場合に、直前のEpochの値を現在の値として返さない。直前の採用Epochは `last_adopted_epoch` に番号と参照IDだけを示す。
+- basisは `adopted`（既定）または `projected`。projectedではscenario_idを必須とする。key_basisは `voting_set` または `latest_registered`（既定）。
+- scenario_versionを省略すると、有効な最新版を選んで版を返す。未登録のシナリオは `unsupported_condition` とする。
+- stageは `prevote` / `precommit`、targetは `{height, hash}`、または既定の `finalized_block`。
+- epoch_startとepoch_endは対で指定する。両端を含む。
+
+### 9.2 応答
+
+3.4の共通形式を使い、dataは `{results: [...], resolved_epoch, collection}` とする。各行は次を持つ。
+
+| 項目 | 内容 |
+| --- | --- |
+| subject | network、generation、対象Epoch、Point、段階、投票対象、アドレスのうち該当するもの |
+| times | 評価対象時点、評価の実行時刻、入力の観測時刻。不明はnull |
+| applied | 参照高・hash、h+Iの高さ・hash、network設定版、finalization設定版、シナリオIDと版、指標定義版 |
+| metrics | 指標ID、定義版、単位、値、quality、adoptionの列 |
+| proof_state | 9.3の5項目 |
+| coverage_check | (a)・(b)それぞれの状態、件数差、残高差、調べた高さの範囲 |
+| evaluation | 区分と理由。仮定は、登録した固定項目をそのまま返す |
+| restoration | 直接取得か復元か、起点の由来・高さ・hash、対象高・hash、復元区間、確定状態、明細の根拠の種別、保証の識別子、不足理由、パッケージの4つの版 |
+| evidence、reference_id、revision | 3.4・4章と同じ |
+
+- 重み・余力・不足は符号付きを含む正準十進文字列とし、単位atomic_unitとharvesting mosaicのIDを付ける。W・Tが不明なら、依存するすべての値をnullとする。0で返さない。
+- 件数と重みのqualityは別々に付ける。`signature_verified_key_matched` の2指標は、常にカタログと応答に載せ、値をnull、署名検証を `not_performed` とする。
+- `proof_recorded_key_matched` の2指標には、`source_trusted=true` と署名検証の状態を付ける。
+- 復元の根拠が利用者の保証を含む場合は `includes_asserted` とし、検査済みと表示しない。
+- collectionは、有効化の時刻・高・Epoch、最初の成功、取得可能な範囲、最終成功、最終試行、欠損の範囲と理由を返す。データ元は種類とnode_refだけで示す。
+- 鮮度、収集の欠損、未収録、鍵対応の不明、ノードの消失は、別の項目で返す。最後に成功した観測を、現在確認済みの状態として返さない。
+
+### 9.3 証拠の状態
+
+| 項目 | 値 |
+| --- | --- |
+| proof_acquisition | acquired、not_acquired、failed、source_unavailable、confirmed_absent、existence_unknown |
+| proof_structure | consistent、invalid、unverified |
+| inclusion | recorded、not_recorded、undetermined、not_applicable |
+| key_match | confirmed、unknown（理由付き）、unconfirmed |
+| signature_verification | not_performed、succeeded、unavailable_insufficient、unavailable_unsupported、failed |
+
+意味と条件はM13詳細設計4章に従う。not_recordedには、不投票を意味しないことをlimitationsで示す。inclusionのnot_applicableは、対象Epochに適用鍵がないアカウントだけに使う。
+
+### 9.4 既存操作との接続
+
+| 操作 | M13の扱い |
+| --- | --- |
+| list_metrics | M13詳細設計8章の全指標。4つの固定IDは参照契約6.1のIDと定義版1を変えずに載せる。M13の無期限の保持が、取引明細の120日保証と別であることを示す |
+| events | M13詳細設計5.6の種別を加える。改訂・変更順・cursorは既存と同じ |
+| get_reference | kind=votingの改訂を返す。旧定義版・旧パッケージ版の結果は、当時の版を付けて返す |
+| status | M13の有効・無効、有効化の記録、Epochごとの作業状態、欠損、停止理由、最終成功 |
+| 静的出力 | 初期対象に含めない |
+
+### 9.5 上限・順序・エラー
+
+- ページ、処理時間、応答の大きさ、同時実行数は5章と同じとする。epoch_startからepoch_endまでは最大400 Epoch、観測期間は最大366日とする。
+- 順序は、Epochの降順、Point、段階、投票対象、アドレス、評価対象時点、シナリオ、改訂の昇順とし、cursorは4.2と同じ条件で失効する。
+- 終了コードとoutcomeは5.1に従う。数値評価ができないだけの場合は、理由と鍵期限等の利用可能な部分を付けて `partial_result` とする。M13が無効で保存済みの結果もなければ `not_acquired`、保守中は `temporarily_unavailable` とする。
+- 秘密鍵、ノードの接続先・内部ファイル、管理者が登録した根拠の原文は返さない。根拠は識別子で示す。
+
+## 10. 検証条件（改訂分）
+
+| 条件 | 期待結果 |
+| --- | --- |
+| 値があり、依存範囲が再計算待ち・矛盾・境界外 | stateがunavailable、値がnullで、旧値を現行値として返さない |
+| 同じ旧改訂を参照IDで指定 | 当時の値と根拠を返し、現在の状態を別に示す |
+| 読取り中に採用・矛盾の登録・解消が起きる | 1応答の中の値、adoption、coverageが、同じ時点の状態になる |
+| 影響のない範囲の停止・矛盾 | 値はcurrentのまま |
+| 参照操作の前後 | DBの内容が変わらず、外部通信・収集・再計算が起きない |
+| node_ref・根拠・エラーの出力 | 接続先、認証情報、内部パスを含まない |
+| M13の値が不明（網羅性未確認、設定未登録、W=0） | W・T・余力がnullで、0にならない |
+| 現在Epochが未採用で、直前のEpochが採用済み | 現在Epochは採用値なしとし、直前のEpochは番号と参照IDだけを示す |
+| 4つの固定ID | カタログのID・定義版が参照契約6.1と一致し、署名検証の2指標がnullと未実施を返す |
+| 証拠の5項目の全組合せ | 一つの値にまとめず、M13詳細設計4章の条件と一致する |
+| 9操作への既存の要求 | adoptionなど追加した項目を除き、要求・意味・終了コードが前版と同じ |
+
+## 11. 変更記録
+
+| 日付 | 内容 |
+| --- | --- |
+| 2026-12-02 | 初版の確定 |
+| 2026-12-11 | 世代未確認の観測の扱い（1.2、2.4、6.1、7）を補正 |
+| 2026-12-29 | 再確定した参照契約3.2・6に合わせて改訂。現行採用状態（3.6）、照合とノード別観測の根拠（3.5）、M13の操作・応答・証拠状態（9章）、検証条件（10章）を追加。CLI契約v1は未公開のため、版を上げずに応答へ項目を加える。既存9操作、5軸、参照ID形式、上限は変えていない |
